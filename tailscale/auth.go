@@ -218,15 +218,15 @@ type Authorizer struct {
 var _ ociserver.Authorizer = (*Authorizer)(nil)
 
 // NewAuthorizer constructs a Tailscale WhoIs authorizer. If capKey is empty, it
-// defaults to config.DefaultTailscaleCapability.
+// defaults to DefaultTailscaleCapability.
 func NewAuthorizer(client WhoIsClient, capKey string, enforceCapabilities bool, logger *slog.Logger) (*Authorizer, error) {
 	if client == nil {
 		return nil, errors.New("whois client must not be nil")
 	}
 	if capKey == "" {
-		capKey = config.DefaultTailscaleCapability
+		capKey = DefaultTailscaleCapability
 	}
-	if err := config.ValidateTailscaleCapability(capKey); err != nil {
+	if err := ValidateTailscaleCapability(capKey); err != nil {
 		return nil, err
 	}
 	if logger == nil {

@@ -41,7 +41,7 @@ func TestResolveSettingsDefaults(t *testing.T) {
 		got.Ephemeral ||
 		!got.TLS ||
 		got.Listen != ":443" ||
-		got.Capability != config.DefaultTailscaleCapability ||
+		got.Capability != DefaultTailscaleCapability ||
 		got.EnforceCapabilities {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
@@ -55,7 +55,7 @@ func TestResolveSettingsYAMLOverridesDefaults(t *testing.T) {
 	}
 
 	flags, visited := parseTestFlags(t)
-	tsCfg := &config.TailscaleConfig{
+	tsCfg := &TailscaleConfig{
 		Hostname:            "corp-reg",
 		StateDir:            "/data/custom-tsnet",
 		AuthKeyFile:         keyPath,
@@ -96,7 +96,7 @@ func TestResolveSettingsCLIOverridesYAMLAndEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tsCfg := &config.TailscaleConfig{
+	tsCfg := &TailscaleConfig{
 		Hostname:            "yaml-host",
 		StateDir:            "/yaml/state",
 		AuthKeyFile:         yamlKeyPath,
@@ -155,7 +155,7 @@ func TestResolveSettingsAuthKeyPrecedenceAndErrors(t *testing.T) {
 
 	t.Run("explicit empty CLI authkey-file overrides YAML and falls back to env", func(t *testing.T) {
 		flags, visited := parseTestFlags(t, "-ts-authkey-file", "")
-		tsCfg := &config.TailscaleConfig{AuthKeyFile: "/nonexistent/yaml-key"}
+		tsCfg := &TailscaleConfig{AuthKeyFile: "/nonexistent/yaml-key"}
 		got, err := resolveSettings(flags, visited, tsCfg, envMap(map[string]string{
 			"TS_AUTHKEY": "tskey-auth-env-override",
 		}))
@@ -214,5 +214,94 @@ func TestResolveSettingsRejectsInvalidFlags(t *testing.T) {
 		if _, err := resolveSettings(flags, visited, nil, envMap(nil)); err == nil {
 			t.Errorf("accepted invalid flags %v", args)
 		}
+	}
+}
+
+func TestLoadTailscaleConfig(t *testing.T) {
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "tailscale.yaml")
+	if err := os.WriteFile(filename, []byte(`
+version: 1
+upstreams:
+  - name: mirror
+    host: registry.example
+    match: ["mirror/**"]
+    username: puller
+    password_file: secrets/upstream-pass
+tailscale:
+  hostname: oci-reg
+  state_dir: /data/tsnet
+  auth_key_file: secrets/ts-authkey
+  control_url: https://headscale.example.com
+  ephemeral: true
+  tls: false
+  listen: ":8080"
+  capability: example.com/cap/registry
+  enforce_capabilities: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tailscale == nil {
+		t.Fatal("expected tailscale config")
+	}
+	ts := cfg.Tailscale
+	if ts.Hostname != "oci-reg" || ts.StateDir != "/data/tsnet" || ts.ControlURL != "https://headscale.example.com" || !ts.Ephemeral || ts.TLS == nil || *ts.TLS || ts.Listen != ":8080" || ts.Capability != "example.com/cap/registry" || !ts.EnforceCapabilities {
+		t.Fatalf("unexpected tailscale config: %+v", ts)
+	}
+	wantKeyFile := filepath.Join(dir, "secrets", "ts-authkey")
+	if ts.AuthKeyFile != wantKeyFile {
+		t.Fatalf("auth_key_file = %q; want %q", ts.AuthKeyFile, wantKeyFile)
+	}
+	wantUpstreamPass := filepath.Join(dir, "secrets", "upstream-pass")
+	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].PasswordFile != wantUpstreamPass {
+		t.Fatalf("upstreams = %+v; want password_file %q", cfg.Upstreams, wantUpstreamPass)
+	}
+
+	emptyCfg, err := loadConfig("")
+	if err != nil || emptyCfg.Version != 1 || emptyCfg.Tailscale != nil {
+		t.Fatalf("empty loadConfig: %+v, %v", emptyCfg, err)
+	}
+}
+
+func TestTailscaleConfigValidation(t *testing.T) {
+	tests := []struct{ name, yaml string }{
+		{"unknown tailscale field", "tailscale:\n  bogus: true"},
+		{"unsupported auth section", "version: 1\nauth:\n  basic:\n    htpasswd_file: htpasswd\n"},
+		{"invalid capability no cap", "tailscale:\n  capability: ohseeeye.dev/registry"},
+		{"invalid capability no dot", "tailscale:\n  capability: localhost/cap/registry"},
+		{"invalid capability scheme", "tailscale:\n  capability: https://ohseeeye.dev/cap/registry"},
+		{"invalid capability empty name", "tailscale:\n  capability: ohseeeye.dev/cap/"},
+		{"invalid capability trailing slash", "tailscale:\n  capability: ohseeeye.dev/cap/registry/"},
+		{"invalid control url scheme", "tailscale:\n  control_url: ftp://headscale.example.com"},
+		{"invalid control url no host", "tailscale:\n  control_url: https://"},
+		{"invalid control url bare host", "tailscale:\n  control_url: headscale.example.com"},
+		{"invalid listen no port", "tailscale:\n  listen: '443'"},
+		{"invalid listen empty port", "tailscale:\n  listen: '127.0.0.1:'"},
+		{"invalid hostname slash", "tailscale:\n  hostname: bad/name"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "tailscale.yaml")
+			if err := os.WriteFile(filename, []byte(tt.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadConfig(filename); err == nil {
+				t.Fatal("accepted invalid tailscale configuration")
+			}
+		})
+	}
+}
+
+func TestBaseLoadRejectsTailscaleSection(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "tailscale.yaml")
+	if err := os.WriteFile(filename, []byte("version: 1\ntailscale:\n  hostname: oci-reg\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(filename); err == nil {
+		t.Fatal("base config.Load accepted tailscale section")
 	}
 }

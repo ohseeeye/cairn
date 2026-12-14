@@ -4,6 +4,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,11 +15,138 @@ import (
 )
 
 const (
+	// DefaultTailscaleCapability is the default Tailscale peer capability name
+	// checked in ACL grants when capability enforcement is enabled.
+	DefaultTailscaleCapability = "ohseeeye.dev/cap/registry"
+
 	defaultHostname    = "registry"
 	defaultDataDir     = "./data"
 	defaultListenTLS   = ":443"
 	defaultListenPlain = ":80"
 )
+
+// FileConfig extends the shared config.Config with the tailscale section
+// supported by the tailscale binary.
+type FileConfig struct {
+	config.Config `yaml:",inline"`
+	Tailscale     *TailscaleConfig `yaml:"tailscale"`
+}
+
+// TailscaleConfig configures the tsnet listener and Tailscale capability auth.
+type TailscaleConfig struct {
+	Hostname            string `yaml:"hostname"`
+	StateDir            string `yaml:"state_dir"`
+	AuthKeyFile         string `yaml:"auth_key_file"`
+	ControlURL          string `yaml:"control_url"`
+	Ephemeral           bool   `yaml:"ephemeral"`
+	TLS                 *bool  `yaml:"tls"`
+	Listen              string `yaml:"listen"`
+	Capability          string `yaml:"capability"`
+	EnforceCapabilities bool   `yaml:"enforce_capabilities"`
+}
+
+func loadConfig(filename string) (FileConfig, error) {
+	cfg := FileConfig{Config: config.Config{Version: 1}}
+	if filename == "" {
+		return cfg, nil
+	}
+	if err := config.DecodeFile(filename, &cfg); err != nil {
+		return FileConfig{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return FileConfig{}, err
+	}
+	baseDir := filepath.Dir(filename)
+	cfg.ResolvePaths(baseDir)
+	if cfg.Tailscale != nil && cfg.Tailscale.AuthKeyFile != "" && !filepath.IsAbs(cfg.Tailscale.AuthKeyFile) {
+		cfg.Tailscale.AuthKeyFile = filepath.Join(baseDir, cfg.Tailscale.AuthKeyFile)
+	}
+	return cfg, nil
+}
+
+func (cfg FileConfig) Validate() error {
+	if err := cfg.Config.Validate(); err != nil {
+		return err
+	}
+	if cfg.Tailscale != nil {
+		if err := cfg.Tailscale.Validate(); err != nil {
+			return fmt.Errorf("tailscale: %w", err)
+		}
+	}
+	return nil
+}
+
+// Validate checks optional Tailscale configuration fields when present.
+func (ts TailscaleConfig) Validate() error {
+	if ts.Hostname != "" {
+		if strings.TrimSpace(ts.Hostname) != ts.Hostname || strings.ContainsAny(ts.Hostname, " \t\r\n/") {
+			return fmt.Errorf("invalid hostname %q", ts.Hostname)
+		}
+	}
+	if ts.ControlURL != "" {
+		if err := ValidateTailscaleControlURL(ts.ControlURL); err != nil {
+			return err
+		}
+	}
+	if ts.Listen != "" {
+		if err := ValidateTailscaleListen(ts.Listen); err != nil {
+			return err
+		}
+	}
+	if ts.Capability != "" {
+		if err := ValidateTailscaleCapability(ts.Capability); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateTailscaleControlURL validates an optional Tailscale coordination server URL.
+func ValidateTailscaleControlURL(raw string) error {
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("invalid control_url %q: leading or trailing whitespace", raw)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
+		return fmt.Errorf("invalid control_url %q: must be an http or https URL with a host", raw)
+	}
+	return nil
+}
+
+// ValidateTailscaleListen validates a host:port listen address for tsnet.
+func ValidateTailscaleListen(listen string) error {
+	if strings.TrimSpace(listen) != listen {
+		return fmt.Errorf("invalid listen address %q", listen)
+	}
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return fmt.Errorf("invalid listen address %q: must be host:port (for example :443)", listen)
+	}
+	return nil
+}
+
+// ValidateTailscaleCapability validates a Tailscale peer capability name of the
+// form <domain>/cap/<name> (for example ohseeeye.dev/cap/registry).
+func ValidateTailscaleCapability(capKey string) error {
+	if capKey == "" || strings.TrimSpace(capKey) != capKey || strings.ContainsAny(capKey, " \t\r\n") || strings.Contains(capKey, "://") {
+		return fmt.Errorf("invalid capability %q: must have format <domain>/cap/<name>", capKey)
+	}
+	domain, name, ok := strings.Cut(capKey, "/cap/")
+	if !ok || domain == "" || name == "" {
+		return fmt.Errorf("invalid capability %q: must have format <domain>/cap/<name>", capKey)
+	}
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") || strings.Contains(domain, "/") {
+		return fmt.Errorf("invalid capability %q: domain must contain a dot", capKey)
+	}
+	parsed, err := url.Parse("https://" + domain)
+	if err != nil || parsed.Host != domain || parsed.Hostname() != domain || parsed.Port() != "" {
+		return fmt.Errorf("invalid capability %q: invalid domain %q", capKey, domain)
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
+		return fmt.Errorf("invalid capability %q: invalid capability path %q", capKey, name)
+	}
+	return nil
+}
 
 type cliFlags struct {
 	dataDir             string
@@ -60,7 +189,7 @@ func parseFlags(fs *flag.FlagSet, args []string) (cliFlags, map[string]bool, err
 	fs.BoolVar(&f.ephemeral, "ts-ephemeral", false, "register as an ephemeral Tailscale node")
 	fs.BoolVar(&f.tls, "tls", true, "serve HTTPS using Tailscale automatic certificates")
 	fs.StringVar(&f.listen, "listen", "", "tailnet listen address (default :443 with -tls, :80 without)")
-	fs.StringVar(&f.capability, "ts-capability", config.DefaultTailscaleCapability, "Tailscale peer capability name for ACL grants")
+	fs.StringVar(&f.capability, "ts-capability", DefaultTailscaleCapability, "Tailscale peer capability name for ACL grants")
 	fs.BoolVar(&f.enforceCapabilities, "ts-enforce-capabilities", false, "require matching Tailscale ACL capability grants for all requests")
 	fs.BoolVar(&f.uiEnabled, "ui", true, "serve the embedded ociui web interface alongside /v2")
 	fs.BoolVar(&f.uiAllowManage, "ui-allow-manage", true, "enable tag/manifest management actions in the web UI")
@@ -75,12 +204,12 @@ func parseFlags(fs *flag.FlagSet, args []string) (cliFlags, map[string]bool, err
 	return f, visited, nil
 }
 
-func resolveSettings(flags cliFlags, visited map[string]bool, tsCfg *config.TailscaleConfig, getenv func(string) string) (tailscaleSettings, error) {
+func resolveSettings(flags cliFlags, visited map[string]bool, tsCfg *TailscaleConfig, getenv func(string) string) (tailscaleSettings, error) {
 	settings := tailscaleSettings{
 		Hostname:   defaultHostname,
 		StateDir:   filepath.Join(flags.dataDir, "tsnet"),
 		TLS:        true,
-		Capability: config.DefaultTailscaleCapability,
+		Capability: DefaultTailscaleCapability,
 	}
 
 	var authKeyFile string
@@ -150,7 +279,7 @@ func resolveSettings(flags cliFlags, visited map[string]bool, tsCfg *config.Tail
 	if settings.StateDir == "" {
 		return tailscaleSettings{}, errors.New("tailscale state directory must not be empty")
 	}
-	resolvedCfg := config.TailscaleConfig{
+	resolvedCfg := TailscaleConfig{
 		Hostname:   settings.Hostname,
 		ControlURL: settings.ControlURL,
 		Listen:     settings.Listen,

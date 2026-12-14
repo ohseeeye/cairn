@@ -16,7 +16,6 @@ import (
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocisqlite"
 	"github.com/ohseeeye/oci/ociui"
-	"github.com/ohseeeye/registry/internal/config"
 	"github.com/ohseeeye/registry/internal/server"
 	"tailscale.com/tsnet"
 )
@@ -36,7 +35,7 @@ func run() error {
 	if err := server.ValidateTimeout(flags.shutdownTimeout); err != nil {
 		return err
 	}
-	cfg, err := config.Load(flags.configFile)
+	cfg, err := loadConfig(flags.configFile)
 	if err != nil {
 		return err
 	}

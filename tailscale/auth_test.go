@@ -20,7 +20,6 @@ import (
 	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/ociui"
-	"github.com/ohseeeye/registry/internal/config"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
@@ -95,8 +94,8 @@ func TestNewAuthorizerValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if auth.capKey != tailcfg.PeerCapability(config.DefaultTailscaleCapability) {
-		t.Fatalf("default capKey = %q; want %q", auth.capKey, config.DefaultTailscaleCapability)
+	if auth.capKey != tailcfg.PeerCapability(DefaultTailscaleCapability) {
+		t.Fatalf("default capKey = %q; want %q", auth.capKey, DefaultTailscaleCapability)
 	}
 }
 
@@ -180,7 +179,7 @@ func TestAuthorizerOpenMode(t *testing.T) {
 }
 
 func TestAuthorizerCapabilityRules(t *testing.T) {
-	capKey := config.DefaultTailscaleCapability
+	capKey := DefaultTailscaleCapability
 
 	check := func(t *testing.T, who *apitype.WhoIsResponse, customCapKey string, repo string, access ocimiddleware.AccessKind) error {
 		t.Helper()
@@ -276,7 +275,7 @@ func TestAuthorizerCapabilityRules(t *testing.T) {
 }
 
 func TestDiscoveryEndpointEnforcement(t *testing.T) {
-	capKey := config.DefaultTailscaleCapability
+	capKey := DefaultTailscaleCapability
 
 	run := func(t *testing.T, who *apitype.WhoIsResponse, method string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -309,7 +308,7 @@ func TestDiscoveryEndpointEnforcement(t *testing.T) {
 }
 
 func TestOCIServerIntegration(t *testing.T) {
-	capKey := config.DefaultTailscaleCapability
+	capKey := DefaultTailscaleCapability
 
 	peers := map[string]*apitype.WhoIsResponse{
 		"100.64.0.1:1000": peerWhoIs("admin@example.com", "admin-box", capKey, `{"role":"admin"}`),
@@ -481,7 +480,7 @@ func TestOCIServerIntegration(t *testing.T) {
 }
 
 func TestTailscaleUICapabilityEnforcement(t *testing.T) {
-	capKey := config.DefaultTailscaleCapability
+	capKey := DefaultTailscaleCapability
 
 	peers := map[string]*apitype.WhoIsResponse{
 		"100.64.0.1:1000": peerWhoIs("admin@example.com", "admin-box", capKey, `{"role":"admin"}`),
