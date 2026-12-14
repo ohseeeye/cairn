@@ -14,26 +14,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Config holds configuration shared across all registry binaries.
+// Binaries that accept additional top-level YAML sections embed Config with
+// `yaml:",inline"` and decode through DecodeFile so unsupported sections fail
+// closed at startup.
 type Config struct {
-	Version   int         `yaml:"version"`
-	Auth      *AuthConfig `yaml:"auth"`
-	UI        *UIConfig   `yaml:"ui"`
-	Upstreams []Upstream  `yaml:"upstreams"`
-}
-
-type AuthConfig struct {
-	Realm string           `yaml:"realm"`
-	Basic *BasicAuthConfig `yaml:"basic"`
-}
-
-type BasicAuthConfig struct {
-	HtpasswdFile string       `yaml:"htpasswd_file"`
-	Users        []UserConfig `yaml:"users"`
-}
-
-type UserConfig struct {
-	Username     string `yaml:"username"`
-	PasswordHash string `yaml:"password_hash"`
+	Version   int        `yaml:"version"`
+	UI        *UIConfig  `yaml:"ui"`
+	Upstreams []Upstream `yaml:"upstreams"`
 }
 
 type Upstream struct {
@@ -49,6 +37,39 @@ type Upstream struct {
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// DecodeFile decodes a single-document YAML configuration file into dst with
+// strict unknown-field checking. When filename is empty, DecodeFile is a no-op.
+func DecodeFile(filename string, dst any) error {
+	if filename == "" {
+		return nil
+	}
+	f, err := os.Open(filename)
+	if err != nil {
+		return fmt.Errorf("open config: %w", err)
+	}
+	defer f.Close()
+	decoder := yaml.NewDecoder(f)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode config: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("config must contain exactly one YAML document")
+	}
+	return nil
+}
+
+// ResolvePaths resolves relative file paths in Config against baseDir.
+func (cfg *Config) ResolvePaths(baseDir string) {
+	for i := range cfg.Upstreams {
+		u := &cfg.Upstreams[i]
+		if u.PasswordFile != "" && !filepath.IsAbs(u.PasswordFile) {
+			u.PasswordFile = filepath.Join(baseDir, u.PasswordFile)
+		}
+	}
+}
+
 // Load returns a local-only configuration when filename is empty. Relative
 // password paths are resolved against the YAML file, not the working directory.
 func Load(filename string) (Config, error) {
@@ -56,43 +77,19 @@ func Load(filename string) (Config, error) {
 	if filename == "" {
 		return cfg, nil
 	}
-	f, err := os.Open(filename)
-	if err != nil {
-		return Config{}, fmt.Errorf("open config: %w", err)
-	}
-	defer f.Close()
-	decoder := yaml.NewDecoder(f)
-	decoder.KnownFields(true)
-	if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return Config{}, fmt.Errorf("decode config: %w", err)
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return Config{}, errors.New("config must contain exactly one YAML document")
+	if err := DecodeFile(filename, &cfg); err != nil {
+		return Config{}, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
-	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
-		cfg.Auth.Basic.HtpasswdFile = filepath.Join(filepath.Dir(filename), cfg.Auth.Basic.HtpasswdFile)
-	}
-	for i := range cfg.Upstreams {
-		u := &cfg.Upstreams[i]
-		if u.PasswordFile != "" && !filepath.IsAbs(u.PasswordFile) {
-			u.PasswordFile = filepath.Join(filepath.Dir(filename), u.PasswordFile)
-		}
-	}
+	cfg.ResolvePaths(filepath.Dir(filename))
 	return cfg, nil
 }
 
 func (cfg Config) Validate() error {
 	if cfg.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (want 1)", cfg.Version)
-	}
-	if cfg.Auth != nil {
-		if err := validateAuth(cfg.Auth); err != nil {
-			return err
-		}
 	}
 	if cfg.UI != nil {
 		if err := cfg.UI.Validate(); err != nil {
@@ -117,7 +114,7 @@ func (cfg Config) Validate() error {
 			return fmt.Errorf("%s: match must contain at least one repository glob", label)
 		}
 		for _, pattern := range u.Match {
-			if err := validateRepositoryPattern(pattern); err != nil {
+			if err := ValidateRepositoryPattern(pattern); err != nil {
 				return fmt.Errorf("%s: invalid repository glob %q: %w", label, pattern, err)
 			}
 		}

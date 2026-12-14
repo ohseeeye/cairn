@@ -31,10 +31,10 @@ func TestRepositoryPatterns(t *testing.T) {
 		{"team/[ab]*", "team/nginx", false},
 	} {
 		t.Run(tt.pattern+"/"+tt.repo, func(t *testing.T) {
-			if err := validateRepositoryPattern(tt.pattern); err != nil {
+			if err := ValidateRepositoryPattern(tt.pattern); err != nil {
 				t.Fatal(err)
 			}
-			if got := matchRepository(tt.pattern, tt.repo); got != tt.want {
+			if got := MatchRepository(tt.pattern, tt.repo); got != tt.want {
 				t.Fatalf("match(%q, %q) = %t; want %t", tt.pattern, tt.repo, got, tt.want)
 			}
 		})
@@ -43,7 +43,7 @@ func TestRepositoryPatterns(t *testing.T) {
 
 func TestUnsupportedRepositoryPatterns(t *testing.T) {
 	for _, pattern := range []string{"", "/team/*", "/**", "[", "team/[/image", "team/**/image", "**/image", "team/**/**", "team/***", "{team,library}/**"} {
-		if err := validateRepositoryPattern(pattern); err == nil {
+		if err := ValidateRepositoryPattern(pattern); err == nil {
 			t.Errorf("accepted unsupported pattern %q", pattern)
 		}
 	}

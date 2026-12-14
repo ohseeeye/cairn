@@ -13,7 +13,7 @@ import (
 )
 
 func TestAuthorizerDisabledWhenOmitted(t *testing.T) {
-	cfg, err := Load("")
+	cfg, err := LoadWithAuth("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,14 +52,24 @@ auth:
     users:
       - username: alice
         password_hash: %q
+upstreams:
+  - name: mirror
+    host: registry.example
+    match: ["mirror/**"]
+    username: puller
+    password_file: secrets/upstream-pass
 `, aliceHash))
 
-	cfg, err := Load(cfgPath)
+	cfg, err := LoadWithAuth(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Auth.Basic.HtpasswdFile != htpasswdPath {
 		t.Fatalf("htpasswd_file = %q; want %q", cfg.Auth.Basic.HtpasswdFile, htpasswdPath)
+	}
+	wantUpstreamPass := filepath.Join(dir, "secrets", "upstream-pass")
+	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].PasswordFile != wantUpstreamPass {
+		t.Fatalf("upstreams = %+v; want password_file %q", cfg.Upstreams, wantUpstreamPass)
 	}
 
 	authorizer, err := cfg.Authorizer()
@@ -125,16 +135,25 @@ func TestAuthConfigValidationErrors(t *testing.T) {
 		{"duplicate inline username", fmt.Sprintf("version: 1\nauth:\n  basic:\n    users:\n      - username: alice\n        password_hash: %q\n      - username: alice\n        password_hash: %q\n", validHash, validHash)},
 		{"plaintext inline password hash", "version: 1\nauth:\n  basic:\n    users:\n      - username: alice\n        password_hash: plaintext\n"},
 		{"unknown field password", "version: 1\nauth:\n  basic:\n    users:\n      - username: alice\n        password: secret\n"},
+		{"unsupported tailscale section", "version: 1\ntailscale:\n  hostname: registry\n"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filename := filepath.Join(t.TempDir(), "registry.yaml")
 			writeFile(t, filename, tt.yaml)
-			if _, err := Load(filename); err == nil {
-				t.Fatalf("Load accepted invalid auth config %q", tt.name)
+			if _, err := LoadWithAuth(filename); err == nil {
+				t.Fatalf("LoadWithAuth accepted invalid auth config %q", tt.name)
 			}
 		})
+	}
+}
+
+func TestBaseLoadRejectsAuthSection(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "registry.yaml")
+	writeFile(t, filename, "version: 1\nauth:\n  basic:\n    htpasswd_file: htpasswd\n")
+	if _, err := Load(filename); err == nil {
+		t.Fatal("base Load accepted auth section")
 	}
 }
 
@@ -156,7 +175,7 @@ auth:
       - username: alice
         password_hash: %q
 `, validHash))
-		cfg, err := Load(cfgPath)
+		cfg, err := LoadWithAuth(cfgPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +189,7 @@ auth:
 		writeFile(t, filepath.Join(dir, "htpasswd"), "# only comments\n\n")
 		cfgPath := filepath.Join(dir, "registry.yaml")
 		writeFile(t, cfgPath, "version: 1\nauth:\n  basic:\n    htpasswd_file: htpasswd\n")
-		cfg, err := Load(cfgPath)
+		cfg, err := LoadWithAuth(cfgPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -183,7 +202,7 @@ auth:
 		dir := t.TempDir()
 		cfgPath := filepath.Join(dir, "registry.yaml")
 		writeFile(t, cfgPath, "version: 1\nauth:\n  basic:\n    htpasswd_file: missing\n")
-		cfg, err := Load(cfgPath)
+		cfg, err := LoadWithAuth(cfgPath)
 		if err != nil {
 			t.Fatal(err)
 		}

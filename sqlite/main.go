@@ -44,7 +44,7 @@ func run() error {
 	if err := server.ValidateTimeout(*timeout); err != nil {
 		return err
 	}
-	cfg, err := config.Load(*configFile)
+	cfg, err := config.LoadWithAuth(*configFile)
 	if err != nil {
 		return err
 	}

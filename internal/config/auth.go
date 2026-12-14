@@ -3,10 +3,67 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/auth"
 )
+
+// AuthFileConfig extends the shared Config with the optional HTTP Basic Auth
+// section supported by the sqlite and mem binaries.
+type AuthFileConfig struct {
+	Config `yaml:",inline"`
+	Auth   *AuthConfig `yaml:"auth"`
+}
+
+type AuthConfig struct {
+	Realm string           `yaml:"realm"`
+	Basic *BasicAuthConfig `yaml:"basic"`
+}
+
+type BasicAuthConfig struct {
+	HtpasswdFile string       `yaml:"htpasswd_file"`
+	Users        []UserConfig `yaml:"users"`
+}
+
+type UserConfig struct {
+	Username     string `yaml:"username"`
+	PasswordHash string `yaml:"password_hash"`
+}
+
+// LoadWithAuth decodes a YAML configuration file containing the shared base
+// sections plus the optional auth section. Relative password and htpasswd paths
+// are resolved against the YAML file, not the working directory.
+func LoadWithAuth(filename string) (AuthFileConfig, error) {
+	cfg := AuthFileConfig{Config: Config{Version: 1}}
+	if filename == "" {
+		return cfg, nil
+	}
+	if err := DecodeFile(filename, &cfg); err != nil {
+		return AuthFileConfig{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return AuthFileConfig{}, err
+	}
+	baseDir := filepath.Dir(filename)
+	cfg.ResolvePaths(baseDir)
+	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
+		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
+	}
+	return cfg, nil
+}
+
+func (cfg AuthFileConfig) Validate() error {
+	if err := cfg.Config.Validate(); err != nil {
+		return err
+	}
+	if cfg.Auth != nil {
+		if err := validateAuth(cfg.Auth); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func validateAuth(cfg *AuthConfig) error {
 	if err := auth.ValidateRealm(cfg.Realm); err != nil {
@@ -37,7 +94,7 @@ func validateAuth(cfg *AuthConfig) error {
 
 // BasicAuthenticator builds the configured BasicAuthenticator, or returns
 // (nil, nil) when authentication is not configured.
-func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
+func (cfg AuthFileConfig) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -67,7 +124,7 @@ func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 
 // Authorizer builds the configured OCI HTTP authorizer, or returns (nil, nil)
 // when authentication is not configured.
-func (cfg Config) Authorizer() (ociserver.Authorizer, error) {
+func (cfg AuthFileConfig) Authorizer() (ociserver.Authorizer, error) {
 	authenticator, err := cfg.BasicAuthenticator()
 	if err != nil || authenticator == nil {
 		return nil, err
