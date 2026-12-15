@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="layerTop" x1="24" y1="36" x2="104" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="layerLeft" x1="24" y1="60" x2="64" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="layerRight" x1="104" y1="60" x2="64" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="capTop" x1="24" y1="14" x2="104" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="capLeft" x1="24" y1="37" x2="64" y2="75" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="capRight" x1="64" y1="37" x2="104" y2="75" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="100%" stop-color="#ea8c00"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Base isometric stone layer -->
+  <polygon points="64,54 104,77 64,100 24,77" fill="url(#layerTop)"/>
+  <polygon points="24,77 64,100 64,116 24,93" fill="url(#layerLeft)"/>
+  <polygon points="64,100 104,77 104,93 64,116" fill="url(#layerRight)"/>
+  <line x1="64" y1="100" x2="64" y2="116" stroke="#7dd3fc" stroke-opacity="0.35" stroke-width="1"/>
+
+  <!-- Middle tapered isometric stone layer -->
+  <polygon points="64,34 100,55 64,76 28,55" fill="url(#layerTop)"/>
+  <polygon points="28,55 64,76 64,91 28,70" fill="url(#layerLeft)"/>
+  <polygon points="64,76 100,55 100,70 64,91" fill="url(#layerRight)"/>
+  <line x1="64" y1="76" x2="64" y2="91" stroke="#7dd3fc" stroke-opacity="0.35" stroke-width="1"/>
+
+  <!-- Golden capstone layer -->
+  <polygon points="64,14 96,32.5 64,51 32,32.5" fill="url(#capTop)"/>
+  <polygon points="32,32.5 64,51 64,65 32,46.5" fill="url(#capLeft)"/>
+  <polygon points="64,51 96,32.5 96,46.5 64,65" fill="url(#capRight)"/>
+  <line x1="64" y1="51" x2="64" y2="65" stroke="#fef08a" stroke-opacity="0.45" stroke-width="1"/>
+</svg>
