@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Auto-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      created: ${{ steps.bump.outputs.created }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute and push next semver tag
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Look up the merged PR associated with this commit (if any) for labels and tag message.
+          pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | first // empty' || true)
+          PR_LABELS=""
+          PR_NUMBER=""
+          PR_TITLE=""
+          if [[ -n "$pr_json" ]]; then
+            PR_LABELS=$(jq -r '(.labels // []) | map(.name) | join(",")' <<< "$pr_json")
+            PR_NUMBER=$(jq -r '.number // ""' <<< "$pr_json")
+            PR_TITLE=$(jq -r '.title // ""' <<< "$pr_json")
+          fi
+
+          # Allow opting out of a release via PR label.
+          if [[ ",$PR_LABELS," == *",no-release,"* || ",$PR_LABELS," == *",skip-release,"* ]]; then
+            echo "Skipping auto-tag due to release-skip label."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch --tags origin
+
+          # Skip if this commit is already tagged.
+          if git tag --points-at "$COMMIT_SHA" | grep -q '^v[0-9]\+\.[0-9]\+\.[0-9]\+$'; then
+            echo "Commit $COMMIT_SHA is already tagged."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          latest=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          if [[ -z "$latest" ]]; then
+            next="v0.1.0"
+          else
+            ver="${latest#v}"
+            IFS='.' read -r major minor patch <<< "$ver"
+            if [[ ",$PR_LABELS," == *",major,"* ]]; then
+              major=$((major + 1))
+              minor=0
+              patch=0
+            elif [[ ",$PR_LABELS," == *",minor,"* ]]; then
+              minor=$((minor + 1))
+              patch=0
+            else
+              patch=$((patch + 1))
+            fi
+            next="v${major}.${minor}.${patch}"
+          fi
+
+          if [[ -n "$PR_NUMBER" ]]; then
+            tag_msg="Release $next (PR #$PR_NUMBER: $PR_TITLE)"
+          else
+            commit_subject=$(git log -1 --pretty=%s "$COMMIT_SHA")
+            tag_msg="Release $next ($commit_subject)"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$next" "$COMMIT_SHA" -m "$tag_msg"
+          git push origin "$next"
+
+          echo "Created tag $next on $COMMIT_SHA"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Build and push image
+    needs: tag
+    if: needs.tag.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub via OIDC
+        uses: docker/login-action@v4
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: ${{ vars.DOCKERHUB_ORGANIZATION || 'ohseeeye' }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+          DOCKERHUB_ORG: ${{ vars.DOCKERHUB_ORGANIZATION }}
+        run: |
+          image="${DOCKERHUB_ORG:-ohseeeye}/cairn"
+          ver="${RELEASE_TAG#v}"
+          major_minor="${ver%.*}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${ver}"
+            echo "${image}:${major_minor}"
+            echo "${image}:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.tag.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

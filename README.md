@@ -249,18 +249,15 @@ Optional per-upstream fields:
 | `cache_tags` | `false` | Cache tag assignments indefinitely |
 | `fallback_tags_on_error` | `false` | Fall back to saved tag assignments on upstream network errors |
 
-## Releases and image tags
+## CI and releases
 
-`.github/workflows/images.yml` runs `go test -race -count=1 ./...`, `gofmt`,
-and `go vet ./...`, then builds a multi-arch (`linux/amd64`, `linux/arm64`)
-image from `Dockerfile`. Stable `vX.Y.Z` tags publish `ohseeeye/cairn:X.Y.Z`
-and `ohseeeye/cairn:latest` to Docker Hub using **OpenID Connect (OIDC)** via
-`docker/login-action@v4` (no long-lived Docker Hub tokens stored as secrets).
+- **Pull requests (`.github/workflows/ci.yml`)**: runs `go test -race -count=1 ./...`, `gofmt`, `go vet ./...`, and `go build .`.
+- **Merge to `main` (`.github/workflows/release.yml`)**: automatically bumps and pushes the next semver tag (`vX.Y.Z` — patch by default, `minor` or `major` via PR label, or skip with `no-release`/`skip-release`), then builds and pushes the multi-arch (`linux/amd64`, `linux/arm64`) image to Docker Hub (`ohseeeye/cairn:X.Y.Z`, `ohseeeye/cairn:X.Y`, and `ohseeeye/cairn:latest`) using **OpenID Connect (OIDC)** via `docker/login-action@v4`.
 
 To configure OIDC publishing:
 
-1. In **Docker Home**, navigate to the `ohseeeye` organization → **Identity & auth** → **OIDC connections** and create a connection trusting this GitHub repository (for example matching release tags `refs/tags/v*`) with `write` access to `ohseeeye/cairn`.
-2. In this GitHub repository's **Settings → Secrets and variables → Actions → Variables**, add:
+1. In **Docker Home**, navigate to the `ohseeeye` organization → **Identity & auth** → **OIDC connections** and add a ruleset matching `repo:ohseeeye/cairn:ref:refs/heads/main` (or the immutable `@<id>` form if prompted) with `read` and `write` access to `ohseeeye/cairn`.
+2. In this GitHub repository's (or `ohseeeye` org's) **Settings → Secrets and variables → Actions → Variables**, add:
    - `DOCKERHUB_OIDC_CONNECTIONID`: the Connection ID from Docker Home.
    - `DOCKERHUB_ORGANIZATION` *(optional)*: defaults to `ohseeeye` if omitted.
 
