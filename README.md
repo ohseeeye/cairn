@@ -1,7 +1,14 @@
-# cairn
+<p align="center">
+  <img src="./assets/logo.svg" alt="cairn logo" width="96" height="96">
+</p>
 
-An opinionated, single-binary OCI registry built on
-[`ohseeeye/oci`](https://github.com/ohseeeye/oci).
+<h1 align="center">cairn</h1>
+
+<p align="center">
+  <strong>An opinionated, single-binary OCI container registry built on <a href="https://github.com/ohseeeye/oci"><code>ohseeeye/oci</code></a>.</strong>
+</p>
+
+---
 
 Cairn targets the common self-hosted case — personal, homelab, CI, and
 small-team registries — with a small, strictly validated YAML configuration:
