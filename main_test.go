@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ohseeeye/registry/internal/config"
+	"github.com/ohseeeye/cairn/internal/config"
 )
 
 func boolPtr(v bool) *bool { return &v }

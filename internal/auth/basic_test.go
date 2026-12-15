@@ -113,25 +113,25 @@ func TestBasicAuthenticatorMiddleware(t *testing.T) {
 
 	t.Run("missing credentials", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
-		checkUnauthorized(t, req, "registry")
+		checkUnauthorized(t, req, "cairn")
 	})
 
 	t.Run("malformed authorization header", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
 		req.Header.Set("Authorization", "Bearer some-token")
-		checkUnauthorized(t, req, "registry")
+		checkUnauthorized(t, req, "cairn")
 	})
 
 	t.Run("unknown user", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
 		req.SetBasicAuth("charlie", "whatever")
-		checkUnauthorized(t, req, "registry")
+		checkUnauthorized(t, req, "cairn")
 	})
 
 	t.Run("wrong password", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
 		req.SetBasicAuth("alice", "wrong")
-		checkUnauthorized(t, req, "registry")
+		checkUnauthorized(t, req, "cairn")
 	})
 
 	t.Run("valid argon2id", func(t *testing.T) {

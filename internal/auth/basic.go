@@ -13,7 +13,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const defaultRealm = "registry"
+const defaultRealm = "cairn"
 
 // Principal identifies an authenticated caller attached to a request context.
 type Principal struct {
@@ -54,7 +54,7 @@ func ValidateUsername(username string) error {
 }
 
 // ValidateRealm checks that realm is safe for a quoted WWW-Authenticate header
-// parameter. An empty realm is allowed and defaults to "registry".
+// parameter. An empty realm is allowed and defaults to "cairn".
 func ValidateRealm(realm string) error {
 	if realm == "" {
 		return nil

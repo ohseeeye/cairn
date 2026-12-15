@@ -1,4 +1,4 @@
-module github.com/ohseeeye/registry
+module github.com/ohseeeye/cairn
 
 go 1.27.4
 

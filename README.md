@@ -1,10 +1,10 @@
-# registry
+# cairn
 
 An opinionated, single-binary OCI registry built on
 [`ohseeeye/oci`](https://github.com/ohseeeye/oci).
 
-It targets the common self-hosted case — personal, homelab, CI, and small-team
-registries — with a small, strictly validated YAML configuration:
+Cairn targets the common self-hosted case — personal, homelab, CI, and
+small-team registries — with a small, strictly validated YAML configuration:
 
 - **Storage**: `sqlite` (persistent single directory, default) or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy in front for public TLS) or `tailscale` (tailnet-only via `tsnet`, automatic HTTPS on `:443`)
@@ -13,12 +13,12 @@ registries — with a small, strictly validated YAML configuration:
 
 ### Need something else?
 
-This project is intentionally opinionated and does not try to support every
-backend or auth protocol (no S3/GCS, no OIDC/token server, no distributed HA,
-no plugin system). If you need custom storage, bespoke authorization rules, or
-different middleware, wire [`ohseeeye/oci`](https://github.com/ohseeeye/oci)
-directly in Go — the components (`ociserver`, `ocisqlite`, `ocimem`,
-`ocimiddleware`, `ociui`, `ociauth`) are small and straightforward to compose.
+Cairn is intentionally opinionated and does not try to support every backend or
+auth protocol (no S3/GCS, no OIDC/token server, no distributed HA, no plugin
+system). If you need custom storage, bespoke authorization rules, or different
+middleware, wire [`ohseeeye/oci`](https://github.com/ohseeeye/oci) directly in
+Go — the components (`ociserver`, `ocisqlite`, `ocimem`, `ocimiddleware`,
+`ociui`, `ociauth`) are small and straightforward to compose.
 
 ## Run locally
 
@@ -32,15 +32,15 @@ go run .
 go run . -storage memory
 
 # With a YAML configuration file:
-go run . -config examples/registry.yaml
+go run . -config examples/cairn.yaml
 ```
 
 You can also invoke subcommands explicitly:
 
 ```sh
-registry serve -config registry.yaml
-registry validate -config registry.yaml
-registry hash-password
+cairn serve -config cairn.yaml
+cairn validate -config cairn.yaml
+cairn hash-password
 ```
 
 Verify the server:
@@ -60,27 +60,27 @@ storage. For reliable signal delivery outside development, build and run the
 binary directly:
 
 ```sh
-go build -o bin/registry .
-./bin/registry -data ./data
+go build -o bin/cairn .
+./bin/cairn -data ./data
 ```
 
 ## Docker
 
-A single static `FROM scratch` image (`ohseeeye/registry`) supports every mode:
+A single static `FROM scratch` image (`ohseeeye/cairn`) supports every mode:
 
 ```sh
-docker build -t ohseeeye/registry:dev .
+docker build -t ohseeeye/cairn:dev .
 
 # Persistent SQLite registry with web UI on localhost:5000
-docker volume create registry-data
-docker run --rm --name registry --stop-timeout 35 \
-  -p 127.0.0.1:5000:5000 -v registry-data:/data \
-  ohseeeye/registry:dev
+docker volume create cairn-data
+docker run --rm --name cairn --stop-timeout 35 \
+  -p 127.0.0.1:5000:5000 -v cairn-data:/data \
+  ohseeeye/cairn:dev
 
 # Ephemeral in-memory registry
-docker run --rm --name registry --stop-timeout 35 \
+docker run --rm --name cairn --stop-timeout 35 \
   -p 127.0.0.1:5000:5000 \
-  ohseeeye/registry:dev -listen 0.0.0.0:5000 -storage memory
+  ohseeeye/cairn:dev -listen 0.0.0.0:5000 -storage memory
 ```
 
 The image runs as UID/GID `65532:65532`. Named volumes inherit the image's
@@ -92,12 +92,12 @@ in YAML (or pass the flags you want alongside `-config`). Docker's
 
 ## Configuration
 
-Pass `-config /path/to/registry.yaml`. Explicit CLI flags override YAML values;
+Pass `-config /path/to/cairn.yaml`. Explicit CLI flags override YAML values;
 YAML values override defaults. The configuration is read once at startup —
 restart the process to apply changes or rotated secrets. Unknown fields and
 multi-document YAML files fail startup.
 
-See [`examples/registry.yaml`](examples/registry.yaml) and
+See [`examples/cairn.yaml`](examples/cairn.yaml) and
 [`examples/tailscale.yaml`](examples/tailscale.yaml) for full annotated examples.
 
 ### Storage (`storage`)
@@ -134,7 +134,7 @@ certificates on `:443` by default:
 ```yaml
 server:
   tailscale:
-    hostname: registry
+    hostname: cairn
     state_dir: /data/tsnet          # default: <sqlite.dir>/tsnet, or ./tsnet for memory
     auth_key_file: /run/secrets/ts-authkey
     # control_url: https://headscale.example.com
@@ -163,7 +163,7 @@ cookie:
 ```yaml
 auth:
   basic:
-    realm: registry # optional; defaults to "registry"
+    realm: cairn # optional; defaults to "cairn"
     htpasswd_file: /run/secrets/htpasswd
     users:
       - username: alice
@@ -173,8 +173,8 @@ auth:
 Generate hashes with the built-in subcommand (`argon2id` default, or `bcrypt`):
 
 ```sh
-registry hash-password                 # interactive prompt -> argon2id hash
-registry hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
+cairn hash-password                 # interactive prompt -> argon2id hash
+cairn hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
 ```
 
 Supported hash formats: `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`,
@@ -192,7 +192,7 @@ views to repositories the peer can pull):
 ```yaml
 auth:
   tailscale:
-    capability: ohseeeye.dev/cap/registry # optional default
+    capability: ohseeeye.dev/cap/cairn # optional default
 ```
 
 When `server.tailscale` is configured **without** `auth`, any peer reachable on
@@ -253,9 +253,16 @@ Optional per-upstream fields:
 
 `.github/workflows/images.yml` runs `go test -race -count=1 ./...`, `gofmt`,
 and `go vet ./...`, then builds a multi-arch (`linux/amd64`, `linux/arm64`)
-image from `Dockerfile`. Stable `vX.Y.Z` tags publish `ohseeeye/registry:X.Y.Z`
-and `ohseeeye/registry:latest` to Docker Hub using the `DOCKERHUB_USERNAME` and
-`DOCKERHUB_TOKEN` repository secrets.
+image from `Dockerfile`. Stable `vX.Y.Z` tags publish `ohseeeye/cairn:X.Y.Z`
+and `ohseeeye/cairn:latest` to Docker Hub using **OpenID Connect (OIDC)** via
+`docker/login-action@v4` (no long-lived Docker Hub tokens stored as secrets).
+
+To configure OIDC publishing:
+
+1. In **Docker Home**, navigate to the `ohseeeye` organization → **Identity & auth** → **OIDC connections** and create a connection trusting this GitHub repository (for example matching release tags `refs/tags/v*`) with `write` access to `ohseeeye/cairn`.
+2. In this GitHub repository's **Settings → Secrets and variables → Actions → Variables**, add:
+   - `DOCKERHUB_OIDC_CONNECTIONID`: the Connection ID from Docker Home.
+   - `DOCKERHUB_ORGANIZATION` *(optional)*: defaults to `ohseeeye` if omitted.
 
 ## Development
 

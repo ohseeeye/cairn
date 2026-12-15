@@ -173,11 +173,11 @@ func TestTailscaleConfigValidation(t *testing.T) {
 		{"invalid hostname slash", "server:\n  tailscale:\n    hostname: bad/name"},
 		{"tailscale auth without tailscale server", "auth:\n  tailscale: {}"},
 		{"tailscale auth with http server", "server:\n  http:\n    listen: ':5000'\nauth:\n  tailscale: {}"},
-		{"invalid capability no cap", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/registry"},
-		{"invalid capability no dot", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: localhost/cap/registry"},
-		{"invalid capability scheme", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: https://ohseeeye.dev/cap/registry"},
+		{"invalid capability no cap", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cairn"},
+		{"invalid capability no dot", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: localhost/cap/cairn"},
+		{"invalid capability scheme", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: https://ohseeeye.dev/cap/cairn"},
 		{"invalid capability empty name", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/"},
-		{"invalid capability trailing slash", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/registry/"},
+		{"invalid capability trailing slash", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/cairn/"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

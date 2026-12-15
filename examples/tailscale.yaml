@@ -1,4 +1,4 @@
-# Example configuration for a tailnet-only registry using Tailscale (tsnet)
+# Example configuration for a tailnet-only Cairn registry using Tailscale (tsnet)
 # with optional Tailscale ACL capability enforcement.
 version: 1
 
@@ -11,8 +11,8 @@ storage:
 server:
   shutdown_timeout: 30s
   tailscale:
-    # Tailscale node hostname on your tailnet (default: registry).
-    hostname: registry
+    # Tailscale node hostname on your tailnet (default: cairn).
+    hostname: cairn
 
     # Persistent tsnet state directory (default: <sqlite.dir>/tsnet, or ./tsnet for memory).
     # Persist this directory across restarts so the node keeps its tailnet identity
@@ -42,8 +42,8 @@ server:
 # Alternatively, auth.basic can be used over Tailscale instead of auth.tailscale.
 auth:
   tailscale:
-    # Tailscale ACL app capability name (default: ohseeeye.dev/cap/registry).
-    capability: ohseeeye.dev/cap/registry
+    # Tailscale ACL app capability name (default: ohseeeye.dev/cap/cairn).
+    capability: ohseeeye.dev/cap/cairn
 
 ui:
   enabled: true
@@ -60,9 +60,9 @@ upstreams:
 #   "grants": [
 #     {
 #       "src": ["group:eng"],
-#       "dst": ["tag:registry"],
+#       "dst": ["tag:cairn"],
 #       "app": {
-#         "ohseeeye.dev/cap/registry": [
+#         "ohseeeye.dev/cap/cairn": [
 #           {
 #             "repos": ["team/**", "library/**"],
 #             "actions": ["pull", "push"]
@@ -72,9 +72,9 @@ upstreams:
 #     },
 #     {
 #       "src": ["group:ci"],
-#       "dst": ["tag:registry"],
+#       "dst": ["tag:cairn"],
 #       "app": {
-#         "ohseeeye.dev/cap/registry": [
+#         "ohseeeye.dev/cap/cairn": [
 #           {
 #             "repos": ["library/**"],
 #             "role": "reader"
@@ -84,9 +84,9 @@ upstreams:
 #     },
 #     {
 #       "src": ["group:admins"],
-#       "dst": ["tag:registry"],
+#       "dst": ["tag:cairn"],
 #       "app": {
-#         "ohseeeye.dev/cap/registry": [
+#         "ohseeeye.dev/cap/cairn": [
 #           {
 #             "role": "admin"
 #           }
