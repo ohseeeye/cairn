@@ -18,11 +18,11 @@ server:
 # Omit auth entirely to leave the registry open to anyone who can reach it.
 # auth:
 #   basic:
-#     realm: registry # optional; defaults to "registry"
+#     realm: cairn # optional; defaults to "cairn"
 #     # Optional htpasswd-style file ("username:hash" per line; '#' comments and
 #     # blank lines are ignored). Relative paths resolve beside this YAML file.
 #     htpasswd_file: /run/secrets/htpasswd
-#     # Optional inline users. Generate hashes with `registry hash-password` or `htpasswd -nbB`.
+#     # Optional inline users. Generate hashes with `cairn hash-password` or `htpasswd -nbB`.
 #     users:
 #       - username: alice
 #         password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."

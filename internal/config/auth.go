@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/registry/internal/auth"
 )
 
 // AuthConfig configures optional authentication for /v2 and the web UI.

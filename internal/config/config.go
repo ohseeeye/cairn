@@ -20,10 +20,10 @@ const (
 	DefaultDataDir              = "./data"
 	DefaultHTTPListen           = "127.0.0.1:5000"
 	DefaultShutdownTimeout      = 30 * time.Second
-	DefaultTailscaleHostname    = "registry"
+	DefaultTailscaleHostname    = "cairn"
 	DefaultTailscaleListenTLS   = ":443"
 	DefaultTailscaleListenPlain = ":80"
-	DefaultTailscaleCapability  = "ohseeeye.dev/cap/registry"
+	DefaultTailscaleCapability  = "ohseeeye.dev/cap/cairn"
 )
 
 // Config holds the full configuration for the unified registry binary.
@@ -275,7 +275,7 @@ func ValidateListenAddress(listen string) error {
 }
 
 // ValidateTailscaleCapability validates a Tailscale peer capability name of the
-// form <domain>/cap/<name> (for example ohseeeye.dev/cap/registry).
+// form <domain>/cap/<name> (for example ohseeeye.dev/cap/cairn).
 func ValidateTailscaleCapability(capKey string) error {
 	if capKey == "" || strings.TrimSpace(capKey) != capKey || strings.ContainsAny(capKey, " \t\r\n") || strings.Contains(capKey, "://") {
 		return fmt.Errorf("invalid capability %q: must have format <domain>/cap/<name>", capKey)

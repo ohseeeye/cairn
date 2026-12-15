@@ -15,19 +15,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/config"
+	"github.com/ohseeeye/cairn/internal/server"
+	"github.com/ohseeeye/cairn/internal/tailscale"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ocisqlite"
 	"github.com/ohseeeye/oci/ociui"
-	"github.com/ohseeeye/registry/internal/auth"
-	"github.com/ohseeeye/registry/internal/config"
-	"github.com/ohseeeye/registry/internal/server"
-	"github.com/ohseeeye/registry/internal/tailscale"
 )
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		slog.Error("registry stopped", "error", err)
+		slog.Error("cairn stopped", "error", err)
 		os.Exit(1)
 	}
 }

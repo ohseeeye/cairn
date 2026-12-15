@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ohseeeye/cairn/internal/config"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/registry/internal/config"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"

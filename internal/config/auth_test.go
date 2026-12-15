@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ohseeeye/registry/internal/auth"
+	"github.com/ohseeeye/cairn/internal/auth"
 	"golang.org/x/crypto/bcrypt"
 )
 

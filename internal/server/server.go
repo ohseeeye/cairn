@@ -1,4 +1,4 @@
-// Package server provides the HTTP lifecycle shared by the registry binaries.
+// Package server provides the HTTP lifecycle for cairn.
 package server
 
 import (
@@ -75,7 +75,7 @@ func RunWithOptions(ctx context.Context, addr string, backend oci.Registry, time
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	slog.Info("registry listening", "address", listener.Addr().String())
+	slog.Info("cairn listening", "address", listener.Addr().String())
 	return serve(ctx, listener, handler, timeout)
 }
 
@@ -93,7 +93,7 @@ func Serve(ctx context.Context, listener net.Listener, backend oci.Registry, tim
 		return err
 	}
 	if addr := listener.Addr(); addr != nil {
-		slog.Info("registry listening", "address", addr.String())
+		slog.Info("cairn listening", "address", addr.String())
 	}
 	return serve(ctx, listener, handler, timeout)
 }
@@ -113,7 +113,7 @@ func serve(ctx context.Context, listener net.Listener, handler http.Handler, tim
 		return errors.Join(err, srv.Close())
 	case <-ctx.Done():
 	}
-	slog.Info("registry shutting down", "timeout", timeout)
+	slog.Info("cairn shutting down", "timeout", timeout)
 	shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil {

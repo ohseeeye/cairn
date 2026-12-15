@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/ociui"
-	"github.com/ohseeeye/registry/internal/auth"
 	"golang.org/x/crypto/bcrypt"
 )
 
