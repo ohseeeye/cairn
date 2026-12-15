@@ -186,7 +186,7 @@ func TestRoutingOrderAndCacheIsolation(t *testing.T) {
 		}
 		server := httptest.NewServer(handler)
 		t.Cleanup(server.Close)
-		return server, desc
+		return server, desc.Descriptor
 	}
 	first, firstDesc := newOrigin("first")
 	second, secondDesc := newOrigin("second")

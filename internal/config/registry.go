@@ -92,7 +92,7 @@ func (cfg Config) Wrap(local oci.Registry, newCache CacheFactory) (oci.Registry,
 	return ocimiddleware.Selector(func(repo string) oci.Registry {
 		for _, route := range routes {
 			for _, pattern := range route.patterns {
-				if matchRepository(pattern, repo) {
+				if MatchRepository(pattern, repo) {
 					return route.registry
 				}
 			}

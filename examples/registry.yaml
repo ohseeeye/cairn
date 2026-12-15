@@ -1,7 +1,42 @@
-# Optional: omit -config entirely for an empty, writable local registry.
+# Optional: omit -config entirely for a writable SQLite registry with web UI
+# on 127.0.0.1:5000.
 version: 1
+
+# Storage backend: configure at most one of sqlite or memory (default: sqlite in ./data).
+storage:
+  sqlite:
+    dir: /data
+  # memory: {}
+
+# Network listener: configure at most one of http or tailscale (default: http on 127.0.0.1:5000).
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:5000
+
+# Optional authentication: configure at most one of basic or tailscale.
+# Omit auth entirely to leave the registry open to anyone who can reach it.
+# auth:
+#   basic:
+#     realm: registry # optional; defaults to "registry"
+#     # Optional htpasswd-style file ("username:hash" per line; '#' comments and
+#     # blank lines are ignored). Relative paths resolve beside this YAML file.
+#     htpasswd_file: /run/secrets/htpasswd
+#     # Optional inline users. Generate hashes with `registry hash-password` or `htpasswd -nbB`.
+#     users:
+#       - username: alice
+#         password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
+#       - username: bob
+#         password_hash: "$2y$10$..."
+
+# Optional web UI (ociui) served alongside /v2. Enabled with management actions by default.
+ui:
+  enabled: true
+  allow_manage: true
+  session_ttl: 24h
+
+# Optional read-only pull-through caches. First matching entry wins.
 upstreams:
-  # First matching entry wins. Repository names are passed upstream unchanged.
   - name: company
     match: ["company/**"]
     host: ghcr.io

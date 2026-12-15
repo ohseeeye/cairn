@@ -8,11 +8,23 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
+
+// Options configures optional HTTP server behavior.
+type Options struct {
+	// Authorizer, when non-nil, supplies HTTP authentication and authorization
+	// for built-in /v2 OCI routes via ociserver.WithAuthorizer.
+	Authorizer ociserver.Authorizer
+
+	// UIHandler, when non-nil, serves non-/v2 HTTP requests (for example ociui).
+	// Requests to /v2 and /v2/... always route exclusively to ociserver.
+	UIHandler http.Handler
+}
 
 func ValidateTimeout(timeout time.Duration) error {
 	if timeout <= 0 {
@@ -21,15 +33,41 @@ func ValidateTimeout(timeout time.Duration) error {
 	return nil
 }
 
+func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
+	if opts != nil && opts.Authorizer != nil {
+		backend = ociserver.WithAuthorizer(backend, opts.Authorizer)
+	}
+	ociHandler, err := ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
+	if err != nil {
+		return nil, err
+	}
+	if opts == nil || opts.UIHandler == nil {
+		return ociHandler, nil
+	}
+	uiHandler := opts.UIHandler
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
+			ociHandler.ServeHTTP(w, r)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	}), nil
+}
+
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil
 // result means all active requests have finished and storage can be closed.
 // On a shutdown timeout it closes connections and returns an error; callers
 // should exit the process without closing storage still in use by handlers.
 func Run(ctx context.Context, addr string, backend oci.Registry, timeout time.Duration) error {
+	return RunWithOptions(ctx, addr, backend, timeout, nil)
+}
+
+// RunWithOptions behaves like Run while applying optional server configuration.
+func RunWithOptions(ctx context.Context, addr string, backend oci.Registry, timeout time.Duration, opts *Options) error {
 	if err := ValidateTimeout(timeout); err != nil {
 		return err
 	}
-	handler, err := ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
+	handler, err := newHandler(backend, opts)
 	if err != nil {
 		return err
 	}
@@ -38,6 +76,25 @@ func Run(ctx context.Context, addr string, backend oci.Registry, timeout time.Du
 		return fmt.Errorf("listen: %w", err)
 	}
 	slog.Info("registry listening", "address", listener.Addr().String())
+	return serve(ctx, listener, handler, timeout)
+}
+
+// Serve serves the OCI API on an existing listener until ctx is canceled or
+// the listener fails. It uses the same graceful draining lifecycle as Run.
+func Serve(ctx context.Context, listener net.Listener, backend oci.Registry, timeout time.Duration, opts *Options) error {
+	if err := ValidateTimeout(timeout); err != nil {
+		return err
+	}
+	if listener == nil {
+		return errors.New("listener must not be nil")
+	}
+	handler, err := newHandler(backend, opts)
+	if err != nil {
+		return err
+	}
+	if addr := listener.Addr(); addr != nil {
+		slog.Info("registry listening", "address", addr.String())
+	}
 	return serve(ctx, listener, handler, timeout)
 }
 

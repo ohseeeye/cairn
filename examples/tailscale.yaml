@@ -1,0 +1,97 @@
+# Example configuration for a tailnet-only registry using Tailscale (tsnet)
+# with optional Tailscale ACL capability enforcement.
+version: 1
+
+storage:
+  sqlite:
+    dir: /data
+  # Or ephemeral in-memory storage on your tailnet:
+  # memory: {}
+
+server:
+  shutdown_timeout: 30s
+  tailscale:
+    # Tailscale node hostname on your tailnet (default: registry).
+    hostname: registry
+
+    # Persistent tsnet state directory (default: <sqlite.dir>/tsnet, or ./tsnet for memory).
+    # Persist this directory across restarts so the node keeps its tailnet identity
+    # and HTTPS certificates without re-registering.
+    state_dir: /data/tsnet
+
+    # Unattended registration using a Tailscale auth key file.
+    # Relative paths resolve beside this YAML file.
+    # Omit auth_key_file (and TS_AUTHKEY) for interactive startup: on first run,
+    # tsnet prints an authorization URL in the logs to approve the node in the
+    # Tailscale admin console.
+    auth_key_file: /run/secrets/ts-authkey
+
+    # Optional: custom coordination server (for example Headscale).
+    # control_url: https://headscale.example.com
+
+    # Optional: register as an ephemeral node.
+    ephemeral: false
+
+    # Serve HTTPS on :443 using Tailscale automatic certificates (default: true).
+    # Set tls: false to serve plain HTTP (default listen address becomes :80).
+    tls: true
+    listen: ":443"
+
+# Optional fail-closed Tailscale ACL capability enforcement (requires server.tailscale).
+# Omit auth entirely to allow any peer on your tailnet (WhoIs still runs).
+# Alternatively, auth.basic can be used over Tailscale instead of auth.tailscale.
+auth:
+  tailscale:
+    # Tailscale ACL app capability name (default: ohseeeye.dev/cap/registry).
+    capability: ohseeeye.dev/cap/registry
+
+ui:
+  enabled: true
+  allow_manage: true
+
+upstreams:
+  - name: dockerhub
+    match: ["library/**"]
+    host: registry-1.docker.io
+
+# Example Tailscale ACL policy grants when auth.tailscale is configured:
+#
+# {
+#   "grants": [
+#     {
+#       "src": ["group:eng"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "repos": ["team/**", "library/**"],
+#             "actions": ["pull", "push"]
+#           }
+#         ]
+#       }
+#     },
+#     {
+#       "src": ["group:ci"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "repos": ["library/**"],
+#             "role": "reader"
+#           }
+#         ]
+#       }
+#     },
+#     {
+#       "src": ["group:admins"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "role": "admin"
+#           }
+#         ]
+#       }
+#     }
+#   ]
+# }
