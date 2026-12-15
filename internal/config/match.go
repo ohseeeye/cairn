@@ -6,10 +6,11 @@ import (
 	"strings"
 )
 
+// ValidateRepositoryPattern validates repository glob patterns.
 // Repository patterns use path.Match, plus ** and a trailing /** for subtrees.
 // Reject other globstar positions and brace alternatives rather than silently
 // treating syntax from a more general glob implementation as ordinary text.
-func validateRepositoryPattern(pattern string) error {
+func ValidateRepositoryPattern(pattern string) error {
 	if pattern == "**" {
 		return nil
 	}
@@ -21,8 +22,9 @@ func validateRepositoryPattern(pattern string) error {
 	return err
 }
 
-// matchRepository is called only after configuration validation.
-func matchRepository(pattern, repo string) bool {
+// MatchRepository reports whether repo matches a repository pattern validated
+// by ValidateRepositoryPattern.
+func MatchRepository(pattern, repo string) bool {
 	if pattern == "**" {
 		return true
 	}

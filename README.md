@@ -1,81 +1,229 @@
 # registry
 
-Runnable OCI registries assembled from
-[`ohseeeye/oci`](https://github.com/ohseeeye/oci). Each configuration has its own
-directory, `main.go`, and Dockerfile; HTTP lifecycle code lives in `internal/server`.
+An opinionated, single-binary OCI registry built on
+[`ohseeeye/oci`](https://github.com/ohseeeye/oci).
 
-| Directory | Storage | Lifetime |
-| --- | --- | --- |
-| `sqlite/` | `ocisqlite`: SQLite metadata and files for content | Persists in the data directory |
-| `mem/` | `ocimem`: everything in memory | Lost when the process exits |
+It targets the common self-hosted case — personal, homelab, CI, and small-team
+registries — with a small, strictly validated YAML configuration:
 
-Both serve plain HTTP without authentication. Local binaries bind to loopback
-by default. Put a TLS and authentication proxy in front when exposing a registry
-beyond local development.
+- **Storage**: `sqlite` (persistent single directory, default) or `memory` (ephemeral)
+- **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy in front for public TLS) or `tailscale` (tailnet-only via `tsnet`, automatic HTTPS on `:443`)
+- **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file), or `auth.tailscale` (Tailscale ACL capability grants via `WhoIs`)
+- **Batteries included**: read-only pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
+
+### Need something else?
+
+This project is intentionally opinionated and does not try to support every
+backend or auth protocol (no S3/GCS, no OIDC/token server, no distributed HA,
+no plugin system). If you need custom storage, bespoke authorization rules, or
+different middleware, wire [`ohseeeye/oci`](https://github.com/ohseeeye/oci)
+directly in Go — the components (`ociserver`, `ocisqlite`, `ocimem`,
+`ocimiddleware`, `ociui`, `ociauth`) are small and straightforward to compose.
 
 ## Run locally
 
-From this repository's root, using Go 1.25 or newer:
+From the repository root, using Go 1.27 or newer:
 
 ```sh
-go run ./sqlite -listen 127.0.0.1:5000 -data ./data
-# Or, instead of SQLite:
-go run ./mem -listen 127.0.0.1:5000
+# Zero-config: SQLite in ./data, web UI enabled, HTTP on 127.0.0.1:5000
+go run .
+
+# Ephemeral in-memory registry:
+go run . -storage memory
+
+# With a YAML configuration file:
+go run . -config examples/registry.yaml
 ```
 
-The SQLite backend creates its data directory. It contains `metadata.db`, blobs,
-and upload sessions; preserve the entire directory. Memory storage needs no files.
+You can also invoke subcommands explicitly:
+
+```sh
+registry serve -config registry.yaml
+registry validate -config registry.yaml
+registry hash-password
+```
+
+Verify the server:
 
 ```sh
 curl http://127.0.0.1:5000/v2/
 # {}
 ```
 
-Both accept `-shutdown-timeout` (default `30s`). SIGINT and SIGTERM stop accepting
-connections and let active requests finish before exiting. SQLite closes after
-requests drain. If the deadline expires, connections are closed and the process
-exits with an error. Whole-request timeouts are omitted to allow large transfers.
+The SQLite backend creates its data directory containing `metadata.db`, blobs,
+and upload sessions; preserve the entire directory. Memory storage needs no
+files.
 
-For reliable signal delivery outside development, build and run the binary directly:
+SIGINT and SIGTERM stop accepting new connections and wait up to
+`shutdown_timeout` (default `30s`) for active requests to finish before closing
+storage. For reliable signal delivery outside development, build and run the
+binary directly:
 
 ```sh
-mkdir -p bin
-go build -o bin/registry-sqlite ./sqlite
-./bin/registry-sqlite -data ./data
+go build -o bin/registry .
+./bin/registry -data ./data
 ```
 
 ## Docker
 
-Build with the repository root as the context:
+A single static `FROM scratch` image (`ohseeeye/registry`) supports every mode:
 
 ```sh
-docker build -f sqlite/Dockerfile -t ohseeeye/registry:dev-sqlite .
-docker build -f mem/Dockerfile -t ohseeeye/registry:dev-mem .
+docker build -t ohseeeye/registry:dev .
 
+# Persistent SQLite registry with web UI on localhost:5000
 docker volume create registry-data
 docker run --rm --name registry --stop-timeout 35 \
   -p 127.0.0.1:5000:5000 -v registry-data:/data \
-  ohseeeye/registry:dev-sqlite
-# Or, instead of SQLite:
+  ohseeeye/registry:dev
+
+# Ephemeral in-memory registry
 docker run --rm --name registry --stop-timeout 35 \
-  -p 127.0.0.1:5000:5000 ohseeeye/registry:dev-mem
+  -p 127.0.0.1:5000:5000 \
+  ohseeeye/registry:dev -listen 0.0.0.0:5000 -storage memory
 ```
 
-Images contain a static binary, run as UID/GID `65532:65532`, and listen on
-`0.0.0.0:5000`. Named volumes inherit the image's writable `/data` permissions;
-bind mounts must be writable by that UID. To override flags, pass the full flag
-set after the image, including `-listen 0.0.0.0:5000` and `-data /data` for SQLite.
-Docker's stop timeout should exceed `-shutdown-timeout` so it can finish draining.
+The image runs as UID/GID `65532:65532`. Named volumes inherit the image's
+writable `/data` permissions; bind mounts must be writable by UID `65532`.
+Default `CMD` is `-listen 0.0.0.0:5000 -data /data`. When passing `-config`,
+Docker replaces `CMD`, so configure `server.http.listen` / `storage.sqlite.dir`
+in YAML (or pass the flags you want alongside `-config`). Docker's
+`--stop-timeout` should exceed `shutdown_timeout` so active transfers can drain.
 
-## Optional pull-through cache configuration
+## Configuration
 
-Pass `-config /path/to/registry.yaml` to either binary. No config, an empty file,
-or `upstreams: []` keeps the original empty, writable local registry. The config
-is read once at startup; restart the process to apply changes or rotated secrets.
-An example is in [`examples/registry.yaml`](examples/registry.yaml):
+Pass `-config /path/to/registry.yaml`. Explicit CLI flags override YAML values;
+YAML values override defaults. The configuration is read once at startup —
+restart the process to apply changes or rotated secrets. Unknown fields and
+multi-document YAML files fail startup.
+
+See [`examples/registry.yaml`](examples/registry.yaml) and
+[`examples/tailscale.yaml`](examples/tailscale.yaml) for full annotated examples.
+
+### Storage (`storage`)
+
+Configure at most one of `sqlite` or `memory` (omitting `storage` defaults to
+`sqlite` at `./data`):
 
 ```yaml
-version: 1
+storage:
+  sqlite:
+    dir: /data
+  # or:
+  # memory: {}
+```
+
+### Server (`server`)
+
+Configure at most one of `http` or `tailscale` (omitting `server` defaults to
+`http` on `127.0.0.1:5000`). Making them mutually exclusive ensures a
+Tailscale-configured server never binds a host TCP port.
+
+```yaml
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:5000
+```
+
+#### Tailscale mode (`server.tailscale`)
+
+Runs exclusively on your tailnet via `tsnet`, with automatic Tailscale HTTPS
+certificates on `:443` by default:
+
+```yaml
+server:
+  tailscale:
+    hostname: registry
+    state_dir: /data/tsnet          # default: <sqlite.dir>/tsnet, or ./tsnet for memory
+    auth_key_file: /run/secrets/ts-authkey
+    # control_url: https://headscale.example.com
+    # ephemeral: false
+    tls: true                       # false defaults listen to :80
+    listen: ":443"
+```
+
+Auth key precedence: `server.tailscale.auth_key_file` (relative paths resolve
+beside the YAML file) → `TS_AUTHKEY` environment variable → interactive login
+(on first run, `tsnet` logs an authorization URL to approve the node in the
+Tailscale admin console). Persist `state_dir` across restarts to keep the
+node's tailnet identity and certificates.
+
+### Authentication (`auth`)
+
+Omit `auth` to leave the registry open to anyone who can reach its listener.
+Otherwise configure **one** of `basic` or `tailscale`:
+
+#### HTTP Basic (`auth.basic`)
+
+Works with both `server.http` and `server.tailscale`. Protects all `/v2` OCI
+routes with HTTP Basic Auth and gates the web UI behind its `/_login` session
+cookie:
+
+```yaml
+auth:
+  basic:
+    realm: registry # optional; defaults to "registry"
+    htpasswd_file: /run/secrets/htpasswd
+    users:
+      - username: alice
+        password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
+```
+
+Generate hashes with the built-in subcommand (`argon2id` default, or `bcrypt`):
+
+```sh
+registry hash-password                 # interactive prompt -> argon2id hash
+registry hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
+```
+
+Supported hash formats: `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`,
+`$2b$`, `$2y$`, compatible with `htpasswd -nbB`). Relative `htpasswd_file` paths
+resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`,
+or duplicate usernames fail startup.
+
+#### Tailscale ACL capabilities (`auth.tailscale`)
+
+Requires `server.tailscale`. Enables fail-closed authorization using Tailscale
+`WhoIs` peer capabilities on both `/v2` (via `ocimiddleware.AccessCheckerContext`
+and `ociserver.WithAuthorizer`) and the web UI (filtering `/v2/_catalog` and UI
+views to repositories the peer can pull):
+
+```yaml
+auth:
+  tailscale:
+    capability: ohseeeye.dev/cap/registry # optional default
+```
+
+When `server.tailscale` is configured **without** `auth`, any peer reachable on
+your tailnet is allowed (`WhoIs` still verifies peer identity). Adding
+`auth.tailscale: {}` switches to fail-closed capability enforcement using grants
+in your Tailscale ACL policy (see [`examples/tailscale.yaml`](examples/tailscale.yaml)
+for role/action/repository glob examples).
+
+### Web UI (`ui`)
+
+The embedded [`ociui`](https://github.com/ohseeeye/oci) web interface is served
+at `/` alongside `/v2`, enabled with tag/manifest management on by default:
+
+```yaml
+ui:
+  enabled: true
+  allow_manage: true
+  session_ttl: 24h
+```
+
+Use `-ui=false` to disable the web UI or `-ui-allow-manage=false` for read-only
+browsing.
+
+### Pull-through caches (`upstreams`)
+
+Entries are checked in order; the first match wins. Globs match the full
+repository name using Go's [`path.Match`](https://pkg.go.dev/path#Match) syntax
+plus `**` and a trailing `/**` for subtrees. Unmatched repositories stay in
+local storage.
+
+```yaml
 upstreams:
   - name: company
     match: ["company/**"]
@@ -88,111 +236,30 @@ upstreams:
     host: registry-1.docker.io
 ```
 
-Entries are checked in order; the first match wins. Globs match the entire
-repository name using Go's [`path.Match`](https://pkg.go.dev/path#Match) syntax:
-`*` matches within one path component, with `?` and character classes also
-supported. Two small extensions cover subtrees: `team/**` matches `team` and all
-its descendants, and `**` matches everything. Unmatched names use local storage.
-Recursive `**` is supported only as the entire pattern or a final `/**`;
-`team/**/image` and brace alternatives such as `{team,library}/**` are rejected.
-Use separate patterns in `match` for alternatives.
-Repository names pass upstream unchanged: pull `localhost:5000/library/alpine`,
-for example. This initial config does not rewrite names or try another upstream
-when the selected upstream returns an error.
-
-Each upstream needs a unique `name`, one or more `match` patterns, and a `host`
-(hostname or host:port, without a URL scheme or path). Omit credentials for
-anonymous access, or supply both `username` and `password_file`. Passwords are
-loaded from the mounted file into memory; a final LF or CRLF is removed, while
-spaces are preserved. Relative secret paths resolve beside the YAML file.
-Basic and bearer-token authentication use the OCI library's auth transport.
-Unknown config fields, invalid globs, and unreadable or empty secrets fail startup.
-
-Cache routes are read-only to downstream clients. The cache middleware normally
-forwards writes upstream; this project wraps it with `ReadOnly` so a pull-through
-route cannot mutate the source registry. Unmatched local repositories remain
-writable. Upstream credentials do not authenticate downstream users; anyone who
-can access this server can pull content available through those credentials.
-
-Each upstream gets dedicated sparse-capable cache storage, separate from the
-local registry and other upstreams. SQLite stores it under
-`/data/caches/<name>-<identity>/`; memory caches disappear on exit. The identity
-includes host, username, and HTTP/HTTPS selection so changing those settings
-does not reuse another upstream's cache. Renaming an upstream creates a new
-cache; old directories remain until removed manually while the server is stopped.
+Cache routes are read-only to downstream clients (`ocimiddleware.ReadOnly`) and
+each upstream uses dedicated sparse-capable cache storage (under
+`<data>/caches/<name>-<identity>/` for SQLite; ephemeral for memory). Relative
+`password_file` paths resolve beside the YAML file.
 
 Optional per-upstream fields:
 
 | Field | Default | Behavior |
 | --- | --- | --- |
-| `insecure` | `false` | Use plain HTTP for the upstream, useful for local testing; does not disable HTTPS certificate validation |
-| `cache_tags` | `false` | Cache tag assignments indefinitely; there is no TTL in these storage backends |
-| `fallback_tags_on_error` | `false` | Save successful tag assignments and use them on upstream network failures; does not fall back on HTTP errors or caller cancellation |
+| `insecure` | `false` | Use plain HTTP for the upstream (useful for local testing) |
+| `cache_tags` | `false` | Cache tag assignments indefinitely |
+| `fallback_tags_on_error` | `false` | Fall back to saved tag assignments on upstream network errors |
 
-By default, tags resolve upstream on each lookup and verified manifest/blob
-content is cached by digest. Listings always use the upstream. There is no
-automatic cache expiration or size limit. Tag caching and fallback can serve
-stale assignments indefinitely when enabled.
+## Releases and image tags
 
-Mount the YAML and secret read-only, making the secret readable by container
-UID `65532`. From the repository root, with `ghcr-password` supplied locally:
-
-```sh
-docker run --rm --name registry --stop-timeout 35 \
-  -p 127.0.0.1:5000:5000 -v registry-data:/data \
-  --mount type=bind,src="$PWD/examples/registry.yaml",dst=/etc/registry/config.yaml,readonly \
-  --mount type=bind,src="$PWD/ghcr-password",dst=/run/secrets/ghcr-password,readonly \
-  ohseeeye/registry:dev-sqlite \
-  -listen 0.0.0.0:5000 -data /data -config /etc/registry/config.yaml
-```
-
-Images include system CA certificates and writable `/tmp` space for the cache's
-temporary blob downloads. The cache implementation is `ocimiddleware.Cache`.
-Its merge revision `b9b865f9ccf1` is pinned as a Go pseudo-version because the
-newest published core tag, `v0.0.8`, does not contain it. SQLite uses `v0.0.3`.
-
-## Versions and image tags
-
-Use one Docker Hub image repository, `ohseeeye/registry`, and one project
-version shared by every configuration. This version is independent of the OCI
-library versions pinned in `go.mod`. Start at `v0.1.0`; bump the project version
-when shipping changes to any configuration or shared code.
-
-| Git release tag | Image tags |
-| --- | --- |
-| `v0.1.0` | `0.1.0-sqlite`, `0.1.0-mem` |
-| `v0.1.1` | `0.1.1-sqlite`, `0.1.1-mem` |
-
-`sqlite` and `mem` are moving aliases updated on every release. There is no bare
-`latest` tag, so users always select a storage configuration. Treat versioned
-tags as immutable; use a versioned tag or digest for deployments. Publish
-releases in increasing version order so moving aliases keep pointing forward.
-Additional configurations can use another suffix in the same image repository.
-
-`.github/workflows/images.yml` tests and builds both Linux amd64/arm64 images on
-pull requests and pushes to `main`. Separate Tests and Lint checks run race-enabled
-Go tests, `gofmt` checks, and `go vet`; image builds wait for both checks to pass.
-It publishes only on a stable `vX.Y.Z` tag,
-to `docker.io/ohseeeye/registry`. Configure these GitHub Actions repository secrets:
-
-- `DOCKERHUB_USERNAME`: the Docker Hub account used to push images.
-- `DOCKERHUB_TOKEN`: a Docker Hub access token with push access to `ohseeeye/registry`.
-
-Pull requests and pushes to `main` build without logging in or publishing.
-Nothing is published by a local build. After pushing this project to its GitHub
-repository, release with:
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+`.github/workflows/images.yml` runs `go test -race -count=1 ./...`, `gofmt`,
+and `go vet ./...`, then builds a multi-arch (`linux/amd64`, `linux/arm64`)
+image from `Dockerfile`. Stable `vX.Y.Z` tags publish `ohseeeye/registry:X.Y.Z`
+and `ohseeeye/registry:latest` to Docker Hub using the `DOCKERHUB_USERNAME` and
+`DOCKERHUB_TOKEN` repository secrets.
 
 ## Development
 
 ```sh
-go test -race ./...
+go test -race -count=1 ./...
 go vet ./...
 ```
-
-Dependencies use pinned module versions without sibling-directory replacements, so
-the checkout and Docker contexts are self-contained.

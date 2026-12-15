@@ -1,9 +1,8 @@
 *
 !go.mod
 !go.sum
+!*.go
+*_test.go
 !internal/
 !internal/**
-!sqlite/
-!sqlite/**
-!mem/
-!mem/**
+internal/**/*_test.go
