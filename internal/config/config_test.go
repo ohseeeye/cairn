@@ -57,6 +57,8 @@ func TestLoadValidation(t *testing.T) {
 		{"multiple documents", "version: 1\n---\nversion: 1"},
 		{"duplicate key", "version: 1\nversion: 1"},
 		{"both storage drivers", "storage:\n  sqlite: {}\n  memory: {}"},
+		{"sqlite and s3 storage", "storage:\n  sqlite: {}\n  s3:\n    bucket: reg"},
+		{"memory and s3 storage", "storage:\n  memory: {}\n  s3:\n    bucket: reg"},
 		{"whitespace sqlite dir", "storage:\n  sqlite:\n    dir: '   '"},
 		{"both server listeners", "server:\n  http: {}\n  tailscale: {}"},
 		{"invalid shutdown timeout", "server:\n  shutdown_timeout: nope"},

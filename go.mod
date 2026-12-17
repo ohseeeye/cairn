@@ -3,9 +3,11 @@ module github.com/ohseeeye/cairn
 go 1.27.4
 
 require (
-	github.com/ohseeeye/oci v0.2.4
+	github.com/ohseeeye/oci v0.2.7
+	github.com/ohseeeye/oci/ocis3 v0.0.3
 	github.com/ohseeeye/oci/ocisqlite v0.2.0
 	github.com/ohseeeye/oci/ociui v0.0.1
+	github.com/ohseeeye/pail-go v0.1.0
 	golang.org/x/crypto v0.59.0
 	golang.org/x/term v0.48.0
 	gopkg.in/yaml.v3 v3.0.1

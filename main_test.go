@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/config"
+	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/ociserver"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -214,6 +216,7 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 func TestResolveRuntimeSettingsValidationErrors(t *testing.T) {
 	cases := [][]string{
 		{"-storage", "s3"},
+		{"-storage", "bogus"},
 		{"-data", ""},
 		{"-listen", "5000"},
 		{"-shutdown-timeout", "0s"},
@@ -226,6 +229,94 @@ func TestResolveRuntimeSettingsValidationErrors(t *testing.T) {
 		if _, err := resolveRuntimeSettings(flags, visited, config.Config{Version: 1}, envMap(nil)); err == nil {
 			t.Errorf("accepted invalid flags %v", args)
 		}
+	}
+}
+
+func TestResolveRuntimeSettingsS3(t *testing.T) {
+	dir := t.TempDir()
+	secretFile := filepath.Join(dir, "s3-secret")
+	if err := os.WriteFile(secretFile, []byte("top-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		Version: 1,
+		Storage: &config.StorageConfig{
+			S3: &config.S3StorageConfig{
+				Bucket:      "cairn-blobs",
+				Endpoint:    "http://127.0.0.1:9000",
+				Region:      "us-east-1",
+				Prefix:      "registry",
+				PathStyle:   true,
+				PartSize:    "8MiB",
+				Concurrency: 4,
+				RedirectTTL: "5m",
+				Auth: &config.S3AuthConfig{
+					Static: &config.S3StaticAuthConfig{
+						AccessKeyID:         "minioadmin",
+						SecretAccessKeyFile: secretFile,
+					},
+				},
+			},
+		},
+		Upstreams: []config.Upstream{
+			{
+				Name:  "dockerhub",
+				Match: []string{"library/**"},
+				Host:  "registry-1.docker.io",
+			},
+		},
+	}
+
+	flags, visited, err := parseServeFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Storage != "s3" || got.S3 == nil {
+		t.Fatalf("unexpected S3 runtime settings: %+v", got)
+	}
+	if got.S3.Bucket != "cairn-blobs" || got.S3.Prefix != "registry" || got.S3.RedirectTTL != 5*time.Minute {
+		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
+	}
+
+	reg, closeBackends, err := openRegistry(got, cfg)
+	if err != nil {
+		t.Fatalf("openRegistry(s3): %v", err)
+	}
+	if reg == nil {
+		t.Fatal("expected non-nil registry")
+	}
+	rd, ok := reg.(ociserver.Redirecter)
+	if !ok {
+		t.Fatal("expected wrapped S3 registry with upstreams to implement ociserver.Redirecter")
+	}
+	const emptySHA256 = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	redirected, target, err := rd.Redirect(nil, oci.Descriptor{Digest: emptySHA256}, "team/app")
+	if err != nil {
+		t.Fatalf("Redirect(team/app): %v", err)
+	}
+	if !redirected || !strings.Contains(target, "/cairn-blobs/registry/v1/blobs/sha256/") || !strings.Contains(target, "X-Amz-Signature=") {
+		t.Fatalf("unexpected local redirect: ok=%t target=%q", redirected, target)
+	}
+	if err := closeBackends(); err != nil {
+		t.Fatalf("closeBackends: %v", err)
+	}
+
+	// CLI -storage memory overrides S3 YAML without requiring S3 secrets.
+	flags, visited, err = parseServeFlags([]string{"-storage", "memory"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveRuntimeSettings(flags, visited, cfg, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Storage != "memory" || got.S3 != nil {
+		t.Fatalf("expected CLI override to memory, got: %+v", got)
 	}
 }
 
@@ -250,6 +341,23 @@ auth:
 	}
 	if !strings.Contains(stdout.String(), "storage=memory, server=tailscale, auth=tailscale") {
 		t.Fatalf("unexpected validate output: %q", stdout.String())
+	}
+
+	s3Path := filepath.Join(dir, "s3.yaml")
+	if err := os.WriteFile(s3Path, []byte(`version: 1
+storage:
+  s3:
+    bucket: cairn-registry
+    region: us-east-1
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := run([]string{"validate", "-config", s3Path}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("validate s3 failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "storage=s3, server=http, auth=none") {
+		t.Fatalf("unexpected validate s3 output: %q", stdout.String())
 	}
 
 	invalidPath := filepath.Join(dir, "invalid.yaml")
