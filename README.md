@@ -13,7 +13,7 @@
 Cairn targets the common self-hosted case — personal, homelab, CI, and
 small-team registries — with a small, strictly validated YAML configuration:
 
-- **Storage**: `sqlite` (persistent single directory, default) or `memory` (ephemeral)
+- **Storage**: `sqlite` (persistent single directory, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy in front for public TLS) or `tailscale` (tailnet-only via `tsnet`, automatic HTTPS on `:443`)
 - **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file), or `auth.tailscale` (Tailscale ACL capability grants via `WhoIs`)
 - **Batteries included**: read-only pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
@@ -21,10 +21,11 @@ small-team registries — with a small, strictly validated YAML configuration:
 ### Need something else?
 
 Cairn is intentionally opinionated and does not try to support every backend or
-auth protocol (no S3/GCS, no OIDC/token server, no distributed HA, no plugin
-system). If you need custom storage, bespoke authorization rules, or different
-middleware, wire [`ohseeeye/oci`](https://github.com/ohseeeye/oci) directly in
-Go — the components (`ociserver`, `ocisqlite`, `ocimem`, `ocimiddleware`,
+auth protocol (no external metadata database like Postgres, no OIDC/token
+server, no plugin system). If you need custom storage, bespoke authorization
+rules, or different middleware, wire
+[`ohseeeye/oci`](https://github.com/ohseeeye/oci) directly in Go — the
+components (`ociserver`, `ocisqlite`, `ocis3`, `ocimem`, `ocimiddleware`,
 `ociui`, `ociauth`) are small and straightforward to compose.
 
 ## Run locally
@@ -104,13 +105,14 @@ YAML values override defaults. The configuration is read once at startup —
 restart the process to apply changes or rotated secrets. Unknown fields and
 multi-document YAML files fail startup.
 
-See [`examples/cairn.yaml`](examples/cairn.yaml) and
+See [`examples/cairn.yaml`](examples/cairn.yaml),
+[`examples/s3.yaml`](examples/s3.yaml), and
 [`examples/tailscale.yaml`](examples/tailscale.yaml) for full annotated examples.
 
 ### Storage (`storage`)
 
-Configure at most one of `sqlite` or `memory` (omitting `storage` defaults to
-`sqlite` at `./data`):
+Configure at most one of `sqlite`, `s3`, or `memory` (omitting `storage`
+defaults to `sqlite` at `./data`):
 
 ```yaml
 storage:
@@ -118,7 +120,51 @@ storage:
     dir: /data
   # or:
   # memory: {}
+  # or:
+  # s3:
+  #   bucket: my-cairn-registry
+  #   region: us-east-1
 ```
+
+#### S3-compatible object storage (`storage.s3`)
+
+Stores blobs, manifests, tags, tag history, referrers, and resumable upload
+sessions directly in S3 using `ocis3` and `pail-go` — no local disk state or
+external metadata database required, making it suitable for stateless,
+multi-instance deployments:
+
+```yaml
+storage:
+  s3:
+    bucket: my-cairn-registry
+    prefix: cairn                 # optional; ocis3 adds v1/ beneath it
+    region: us-east-1             # falls back to AWS_REGION / AWS_DEFAULT_REGION for aws auth
+    # endpoint: https://...       # defaults to AWS S3 (aws auth) or GCS XML API (gcs auth)
+    # path_style: false           # true for MinIO, pgsty/silo, SeaweedFS, or pail -dev
+    # part_size: 8MiB             # 5MiB to 64MiB (default: 8MiB)
+    # concurrency: 4              # parallel multipart part uploads
+    # redirect_ttl: 5m            # presigned GET redirects (0s disables; clients must reach S3)
+    auth:                         # optional; defaults to aws
+      aws: {}                     # DefaultAWS chain (env, ECS/EKS Pod Identity, IRSA, IMDSv2) + optional role_arn
+      # static:
+      #   access_key_id: AKIAEXAMPLE
+      #   secret_access_key_file: /run/secrets/s3-secret-key
+      #   session_token_file: /run/secrets/s3-session-token
+      # gcs:
+      #   service_account: default
+      # none: {}
+```
+
+Create the bucket before starting Cairn. The object store must support
+conditional PUTs (`If-Match` / `If-None-Match`), conditional multipart
+completion, range GETs, and strongly consistent reads/listing. Relative secret
+file paths (`secret_access_key_file`, `session_token_file`) resolve beside the
+YAML file.
+
+When running multiple Cairn instances against `storage.s3` with `auth.basic`
+and the web UI enabled, note that `ociui` login sessions are currently stored
+in memory per instance — configure sticky sessions on your load balancer or
+disable the UI (`ui.enabled: false`). `/v2` OCI requests are stateless.
 
 ### Server (`server`)
 
@@ -245,8 +291,9 @@ upstreams:
 
 Cache routes are read-only to downstream clients (`ocimiddleware.ReadOnly`) and
 each upstream uses dedicated sparse-capable cache storage (under
-`<data>/caches/<name>-<identity>/` for SQLite; ephemeral for memory). Relative
-`password_file` paths resolve beside the YAML file.
+`<data>/caches/<name>-<identity>/` for SQLite; `<prefix>/caches/<name>-<identity>/`
+in the same bucket for S3; ephemeral for memory). Relative `password_file`
+paths resolve beside the YAML file.
 
 Optional per-upstream fields:
 

@@ -64,8 +64,13 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	storage := "sqlite"
-	if cfg.Storage != nil && cfg.Storage.Memory != nil {
-		storage = "memory"
+	if cfg.Storage != nil {
+		switch {
+		case cfg.Storage.Memory != nil:
+			storage = "memory"
+		case cfg.Storage.S3 != nil:
+			storage = "s3"
+		}
 	}
 	listener := "http"
 	if cfg.Server != nil && cfg.Server.Tailscale != nil {
@@ -95,8 +100,9 @@ type serveFlags struct {
 }
 
 type runtimeSettings struct {
-	Storage         string // "sqlite" or "memory"
+	Storage         string // "sqlite", "memory", or "s3"
 	DataDir         string
+	S3              *config.ResolvedS3Config
 	ShutdownTimeout time.Duration
 	UIEnabled       bool
 	UIAllowManage   bool
@@ -112,7 +118,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bo
 	fs.SetOutput(stderr)
 	var f serveFlags
 	fs.StringVar(&f.configFile, "config", "", "optional YAML configuration file")
-	fs.StringVar(&f.storage, "storage", "sqlite", "storage backend: sqlite or memory")
+	fs.StringVar(&f.storage, "storage", "sqlite", "storage backend: sqlite, memory, or s3")
 	fs.StringVar(&f.dataDir, "data", config.DefaultDataDir, "SQLite metadata and blob storage directory")
 	fs.StringVar(&f.listen, "listen", config.DefaultHTTPListen, "listen address (host:port)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", config.DefaultShutdownTimeout, "time to let active requests finish")
@@ -139,18 +145,21 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 	}
 
 	if cfg.Storage != nil {
-		if cfg.Storage.Memory != nil {
+		switch {
+		case cfg.Storage.Memory != nil:
 			rt.Storage = "memory"
-		} else if cfg.Storage.SQLite != nil && cfg.Storage.SQLite.Dir != "" {
+		case cfg.Storage.S3 != nil:
+			rt.Storage = "s3"
+		case cfg.Storage.SQLite != nil && cfg.Storage.SQLite.Dir != "":
 			rt.DataDir = cfg.Storage.SQLite.Dir
 		}
 	}
 	if visited["storage"] {
 		switch flags.storage {
-		case "sqlite", "memory":
+		case "sqlite", "memory", "s3":
 			rt.Storage = flags.storage
 		default:
-			return runtimeSettings{}, fmt.Errorf("unsupported -storage %q (want sqlite or memory)", flags.storage)
+			return runtimeSettings{}, fmt.Errorf("unsupported -storage %q (want sqlite, memory, or s3)", flags.storage)
 		}
 	}
 	if visited["data"] {
@@ -158,6 +167,16 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 	}
 	if rt.Storage == "sqlite" && strings.TrimSpace(rt.DataDir) == "" {
 		return runtimeSettings{}, errors.New("sqlite data directory must not be empty")
+	}
+	if rt.Storage == "s3" {
+		if cfg.Storage == nil || cfg.Storage.S3 == nil {
+			return runtimeSettings{}, errors.New("storage s3 requires storage.s3 configuration in -config YAML")
+		}
+		resolvedS3, err := cfg.Storage.S3.Resolve(getenv)
+		if err != nil {
+			return runtimeSettings{}, err
+		}
+		rt.S3 = resolvedS3
 	}
 
 	if cfg.Server != nil {
@@ -338,9 +357,27 @@ func runServe(args []string, stderr io.Writer) error {
 }
 
 func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, func() error, error) {
-	if rt.Storage == "memory" {
+	switch rt.Storage {
+	case "memory":
 		registry, err := cfg.Wrap(ocimem.New(), func(string) (oci.Registry, error) {
 			return ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}), nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return registry, func() error { return nil }, nil
+
+	case "s3":
+		bucket, err := rt.S3.OpenBucket()
+		if err != nil {
+			return nil, nil, err
+		}
+		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("storage.s3: %w", err)
+		}
+		registry, err := cfg.Wrap(backend, func(namespace string) (oci.Registry, error) {
+			return rt.S3.OpenRegistry(bucket, rt.S3.CachePrefix(namespace), true)
 		})
 		if err != nil {
 			return nil, nil, err

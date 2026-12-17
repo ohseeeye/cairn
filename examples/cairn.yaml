@@ -2,11 +2,15 @@
 # on 127.0.0.1:5000.
 version: 1
 
-# Storage backend: configure at most one of sqlite or memory (default: sqlite in ./data).
+# Storage backend: configure at most one of sqlite, memory, or s3
+# (default: sqlite in ./data). See examples/s3.yaml for full S3 options.
 storage:
   sqlite:
     dir: /data
   # memory: {}
+  # s3:
+  #   bucket: my-cairn-registry
+  #   region: us-east-1
 
 # Network listener: configure at most one of http or tailscale (default: http on 127.0.0.1:5000).
 server:

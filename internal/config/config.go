@@ -36,11 +36,12 @@ type Config struct {
 	Upstreams []Upstream     `yaml:"upstreams"`
 }
 
-// StorageConfig selects the registry storage backend. At most one of SQLite or
-// Memory may be configured; omitting storage defaults to SQLite in ./data.
+// StorageConfig selects the registry storage backend. At most one of SQLite,
+// Memory, or S3 may be configured; omitting storage defaults to SQLite in ./data.
 type StorageConfig struct {
 	SQLite *SQLiteStorageConfig `yaml:"sqlite"`
 	Memory *MemoryStorageConfig `yaml:"memory"`
+	S3     *S3StorageConfig     `yaml:"s3"`
 }
 
 type SQLiteStorageConfig struct {
@@ -86,8 +87,9 @@ type Upstream struct {
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // Load returns a default local-only configuration when filename is empty.
-// Relative secret file paths (password_file, htpasswd_file, auth_key_file) are
-// resolved against the YAML file's directory, not the working directory.
+// Relative secret file paths (password_file, htpasswd_file, auth_key_file,
+// secret_access_key_file, session_token_file) are resolved against the YAML
+// file's directory, not the working directory.
 func Load(filename string) (Config, error) {
 	cfg := Config{Version: 1}
 	if filename == "" {
@@ -122,6 +124,15 @@ func Load(filename string) (Config, error) {
 	}
 	if cfg.Server != nil && cfg.Server.Tailscale != nil && cfg.Server.Tailscale.AuthKeyFile != "" && !filepath.IsAbs(cfg.Server.Tailscale.AuthKeyFile) {
 		cfg.Server.Tailscale.AuthKeyFile = filepath.Join(baseDir, cfg.Server.Tailscale.AuthKeyFile)
+	}
+	if cfg.Storage != nil && cfg.Storage.S3 != nil && cfg.Storage.S3.Auth != nil && cfg.Storage.S3.Auth.Static != nil {
+		st := cfg.Storage.S3.Auth.Static
+		if st.SecretAccessKeyFile != "" && !filepath.IsAbs(st.SecretAccessKeyFile) {
+			st.SecretAccessKeyFile = filepath.Join(baseDir, st.SecretAccessKeyFile)
+		}
+		if st.SessionTokenFile != "" && !filepath.IsAbs(st.SessionTokenFile) {
+			st.SessionTokenFile = filepath.Join(baseDir, st.SessionTokenFile)
+		}
 	}
 	return cfg, nil
 }
@@ -193,11 +204,26 @@ func (cfg Config) Validate() error {
 }
 
 func (s StorageConfig) Validate() error {
-	if s.SQLite != nil && s.Memory != nil {
-		return errors.New("configure at most one of sqlite or memory")
+	configured := 0
+	if s.SQLite != nil {
+		configured++
+	}
+	if s.Memory != nil {
+		configured++
+	}
+	if s.S3 != nil {
+		configured++
+	}
+	if configured > 1 {
+		return errors.New("configure at most one of sqlite, memory, or s3")
 	}
 	if s.SQLite != nil && s.SQLite.Dir != "" && strings.TrimSpace(s.SQLite.Dir) == "" {
 		return errors.New("sqlite.dir must not be whitespace")
+	}
+	if s.S3 != nil {
+		if err := s.S3.Validate(); err != nil {
+			return fmt.Errorf("s3: %w", err)
+		}
 	}
 	return nil
 }

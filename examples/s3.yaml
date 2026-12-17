@@ -1,0 +1,75 @@
+# Example configuration for a stateless Cairn registry backed by S3 (ocis3).
+# Create the bucket beforehand. The object store must support conditional PUTs
+# (If-Match / If-None-Match), conditional multipart completion, range GETs, and
+# strongly consistent reads/listing.
+version: 1
+
+storage:
+  s3:
+    bucket: my-cairn-registry
+
+    # Optional object key prefix (ocis3 adds v1/ beneath it, and upstream caches
+    # use <prefix>/caches/<namespace>/v1/).
+    prefix: cairn
+
+    # AWS S3 (default auth: aws). When omitted, region falls back to AWS_REGION /
+    # AWS_DEFAULT_REGION and endpoint defaults to https://s3.<region>.amazonaws.com.
+    region: us-east-1
+    # endpoint: https://s3.us-east-1.amazonaws.com
+    # path_style: false
+
+    # Optional multipart transfer tuning and presigned download redirects.
+    part_size: 8MiB        # 5MiB to 64MiB (default: 8MiB)
+    concurrency: 4         # parallel multipart part uploads (0 or 1 = sequential)
+    redirect_ttl: 5m       # 0s (default) proxies blobs through cairn; only enable
+                           # when OCI clients can reach the S3 endpoint directly
+
+    # Optional auth: configure at most one of aws (default), static, gcs, or none.
+    auth:
+      # Standard AWS credential chain (env vars, ECS/EKS Pod Identity, IRSA, IMDSv2)
+      # with optional STS AssumeRole chaining.
+      aws: {}
+      #   role_arn: arn:aws:iam::123456789012:role/cairn-registry
+      #   external_id: optional-external-id
+      #   session_name: cairn
+
+      # Static SigV4 keys (Cloudflare R2, MinIO, pgsty/silo, SeaweedFS, AWS IAM user).
+      # Requires explicit endpoint and region (use region: auto for R2).
+      # Relative secret paths resolve beside this YAML file.
+      # static:
+      #   access_key_id: AKIAEXAMPLE
+      #   secret_access_key_file: /run/secrets/s3-secret-key
+      #   session_token_file: /run/secrets/s3-session-token
+
+      # Keyless Google Cloud Storage XML API via GCE/GKE/Cloud Run Workload Identity.
+      # Endpoint defaults to https://storage.googleapis.com.
+      # gcs:
+      #   service_account: default
+
+      # Unauthenticated local development (for example `pail -dev`).
+      # Requires explicit endpoint (typically with path_style: true).
+      # none: {}
+
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:5000
+
+# Optional HTTP Basic auth (stateless for /v2; note that web UI login sessions
+# are stored in memory per instance, so use sticky sessions or disable the UI
+# when running multiple replicas).
+# auth:
+#   basic:
+#     htpasswd_file: /run/secrets/htpasswd
+
+ui:
+  enabled: true
+  allow_manage: true
+  session_ttl: 24h
+
+# Optional pull-through caches share the configured S3 bucket under
+# <prefix>/caches/<name>-<identity>/.
+upstreams:
+  - name: dockerhub
+    match: ["library/**"]
+    host: registry-1.docker.io
