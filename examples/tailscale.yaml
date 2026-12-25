@@ -2,6 +2,28 @@
 # with optional Tailscale ACL capability enforcement.
 version: 1
 
+tailscale:
+  # Tailscale node hostname on your tailnet (default: cairn).
+  hostname: cairn
+
+  # Persistent tsnet state directory (default: <sqlite.dir>/tsnet, or ./tsnet for memory/s3).
+  # Persist this directory across restarts so the node keeps its tailnet identity
+  # and HTTPS certificates without re-registering.
+  state_dir: /data/tsnet
+
+  # Unattended registration using a Tailscale auth key file.
+  # Relative paths resolve beside this YAML file.
+  # Omit auth_key_file (and TS_AUTHKEY) for interactive startup: on first run,
+  # tsnet prints an authorization URL in the logs to approve the node in the
+  # Tailscale admin console.
+  auth_key_file: /run/secrets/ts-authkey
+
+  # Optional: custom coordination server (for example Headscale).
+  # control_url: https://headscale.example.com
+
+  # Optional: register as an ephemeral node.
+  ephemeral: false
+
 storage:
   sqlite:
     dir: /data
@@ -11,27 +33,6 @@ storage:
 server:
   shutdown_timeout: 30s
   tailscale:
-    # Tailscale node hostname on your tailnet (default: cairn).
-    hostname: cairn
-
-    # Persistent tsnet state directory (default: <sqlite.dir>/tsnet, or ./tsnet for memory).
-    # Persist this directory across restarts so the node keeps its tailnet identity
-    # and HTTPS certificates without re-registering.
-    state_dir: /data/tsnet
-
-    # Unattended registration using a Tailscale auth key file.
-    # Relative paths resolve beside this YAML file.
-    # Omit auth_key_file (and TS_AUTHKEY) for interactive startup: on first run,
-    # tsnet prints an authorization URL in the logs to approve the node in the
-    # Tailscale admin console.
-    auth_key_file: /run/secrets/ts-authkey
-
-    # Optional: custom coordination server (for example Headscale).
-    # control_url: https://headscale.example.com
-
-    # Optional: register as an ephemeral node.
-    ephemeral: false
-
     # Serve HTTPS on :443 using Tailscale automatic certificates (default: true).
     # Set tls: false to serve plain HTTP (default listen address becomes :80).
     tls: true

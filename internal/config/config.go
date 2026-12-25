@@ -28,12 +28,25 @@ const (
 
 // Config holds the full configuration for the unified registry binary.
 type Config struct {
-	Version   int            `yaml:"version"`
-	Storage   *StorageConfig `yaml:"storage"`
-	Server    *ServerConfig  `yaml:"server"`
-	Auth      *AuthConfig    `yaml:"auth"`
-	UI        *UIConfig      `yaml:"ui"`
-	Upstreams []Upstream     `yaml:"upstreams"`
+	Version   int              `yaml:"version"`
+	Tailscale *TailscaleConfig `yaml:"tailscale"`
+	Storage   *StorageConfig   `yaml:"storage"`
+	Server    *ServerConfig    `yaml:"server"`
+	Auth      *AuthConfig      `yaml:"auth"`
+	UI        *UIConfig        `yaml:"ui"`
+	Upstreams []Upstream       `yaml:"upstreams"`
+	Sync      *SyncConfig      `yaml:"sync"`
+}
+
+// TailscaleConfig configures the shared tsnet node joined by this cairn
+// process. Required whenever server.tailscale, auth.tailscale, or sync is
+// configured.
+type TailscaleConfig struct {
+	Hostname    string `yaml:"hostname"`
+	StateDir    string `yaml:"state_dir"`
+	AuthKeyFile string `yaml:"auth_key_file"`
+	ControlURL  string `yaml:"control_url"`
+	Ephemeral   bool   `yaml:"ephemeral"`
 }
 
 // StorageConfig selects the registry storage backend. At most one of SQLite,
@@ -64,13 +77,8 @@ type HTTPServerConfig struct {
 }
 
 type TailscaleServerConfig struct {
-	Hostname    string `yaml:"hostname"`
-	StateDir    string `yaml:"state_dir"`
-	AuthKeyFile string `yaml:"auth_key_file"`
-	ControlURL  string `yaml:"control_url"`
-	Ephemeral   bool   `yaml:"ephemeral"`
-	TLS         *bool  `yaml:"tls"`
-	Listen      string `yaml:"listen"`
+	TLS    *bool  `yaml:"tls"`
+	Listen string `yaml:"listen"`
 }
 
 type Upstream struct {
@@ -81,6 +89,7 @@ type Upstream struct {
 	PasswordFile        string   `yaml:"password_file"`
 	Insecure            bool     `yaml:"insecure"`
 	CacheTags           bool     `yaml:"cache_tags"`
+	TagTTL              string   `yaml:"tag_ttl"`
 	FallbackTagsOnError bool     `yaml:"fallback_tags_on_error"`
 }
 
@@ -122,8 +131,8 @@ func Load(filename string) (Config, error) {
 	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
 		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
 	}
-	if cfg.Server != nil && cfg.Server.Tailscale != nil && cfg.Server.Tailscale.AuthKeyFile != "" && !filepath.IsAbs(cfg.Server.Tailscale.AuthKeyFile) {
-		cfg.Server.Tailscale.AuthKeyFile = filepath.Join(baseDir, cfg.Server.Tailscale.AuthKeyFile)
+	if cfg.Tailscale != nil && cfg.Tailscale.AuthKeyFile != "" && !filepath.IsAbs(cfg.Tailscale.AuthKeyFile) {
+		cfg.Tailscale.AuthKeyFile = filepath.Join(baseDir, cfg.Tailscale.AuthKeyFile)
 	}
 	if cfg.Storage != nil && cfg.Storage.S3 != nil && cfg.Storage.S3.Auth != nil && cfg.Storage.S3.Auth.Static != nil {
 		st := cfg.Storage.S3.Auth.Static
@@ -156,6 +165,11 @@ func (cfg Config) Validate() error {
 	if cfg.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (want 1)", cfg.Version)
 	}
+	if cfg.Tailscale != nil {
+		if err := cfg.Tailscale.Validate(); err != nil {
+			return fmt.Errorf("tailscale: %w", err)
+		}
+	}
 	if cfg.Storage != nil {
 		if err := cfg.Storage.Validate(); err != nil {
 			return fmt.Errorf("storage: %w", err)
@@ -166,8 +180,11 @@ func (cfg Config) Validate() error {
 			return fmt.Errorf("server: %w", err)
 		}
 	}
+	hasTailscaleServer := cfg.Server != nil && cfg.Server.Tailscale != nil
+	if hasTailscaleServer && cfg.Tailscale == nil {
+		return errors.New("server.tailscale requires top-level tailscale configuration")
+	}
 	if cfg.Auth != nil {
-		hasTailscaleServer := cfg.Server != nil && cfg.Server.Tailscale != nil
 		if err := validateAuth(cfg.Auth, hasTailscaleServer); err != nil {
 			return err
 		}
@@ -176,6 +193,17 @@ func (cfg Config) Validate() error {
 		if err := cfg.UI.Validate(); err != nil {
 			return fmt.Errorf("ui: %w", err)
 		}
+	}
+	if cfg.Sync != nil {
+		if cfg.Tailscale == nil {
+			return errors.New("sync requires top-level tailscale configuration")
+		}
+		if err := cfg.Sync.Validate(cfg.Server, len(cfg.Upstreams)); err != nil {
+			return fmt.Errorf("sync: %w", err)
+		}
+	}
+	if cfg.Tailscale != nil && !hasTailscaleServer && cfg.Sync == nil {
+		return errors.New("tailscale: configured without server.tailscale or sync")
 	}
 	names := make(map[string]bool)
 	for i, u := range cfg.Upstreams {
@@ -190,6 +218,9 @@ func (cfg Config) Validate() error {
 		}
 		if (u.Username == "") != (u.PasswordFile == "") {
 			return fmt.Errorf("%s: username and password_file must be provided together", label)
+		}
+		if _, err := u.ParsedTagTTL(); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
 		}
 		if len(u.Match) == 0 {
 			return fmt.Errorf("%s: match must contain at least one repository glob", label)
@@ -248,24 +279,51 @@ func (s ServerConfig) Validate() error {
 	return nil
 }
 
-// Validate checks optional Tailscale server configuration fields when present.
-func (ts TailscaleServerConfig) Validate() error {
+// Validate checks optional top-level Tailscale node configuration fields.
+func (ts TailscaleConfig) Validate() error {
 	if ts.Hostname != "" {
 		if err := ValidateTailscaleHostname(ts.Hostname); err != nil {
 			return err
 		}
+	}
+	if ts.StateDir != "" && strings.TrimSpace(ts.StateDir) == "" {
+		return errors.New("state_dir must not be whitespace")
 	}
 	if ts.ControlURL != "" {
 		if err := ValidateTailscaleControlURL(ts.ControlURL); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// Validate checks optional Tailscale client listener configuration fields.
+func (ts TailscaleServerConfig) Validate() error {
 	if ts.Listen != "" {
 		if err := ValidateListenAddress(ts.Listen); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ParsedTagTTL returns the parsed upstream tag_ttl duration, or 0 when unset.
+func (u Upstream) ParsedTagTTL() (time.Duration, error) {
+	return parseNonNegativeDuration("tag_ttl", u.TagTTL)
+}
+
+func parseNonNegativeDuration(field, raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", field, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must not be negative", field)
+	}
+	return d, nil
 }
 
 // ValidateTailscaleHostname validates a Tailscale node hostname.

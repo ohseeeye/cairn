@@ -80,6 +80,8 @@ func TestLoadValidation(t *testing.T) {
 		{"username only", "upstreams: [{name: test, host: example.com, match: ['**'], username: reader}]"},
 		{"password file only", "upstreams: [{name: test, host: example.com, match: ['**'], password_file: secret}]"},
 		{"inline password", "upstreams: [{name: test, host: example.com, match: ['**'], password: secret}]"},
+		{"negative upstream tag ttl", "upstreams: [{name: test, host: example.com, match: ['**'], tag_ttl: '-5s'}]"},
+		{"invalid upstream tag ttl", "upstreams: [{name: test, host: example.com, match: ['**'], tag_ttl: 'soon'}]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -121,16 +123,17 @@ func TestLoadStorageAndServerSections(t *testing.T) {
 	filename := filepath.Join(dir, "tailscale.yaml")
 	writeFile(t, filename, `
 version: 1
+tailscale:
+  hostname: oci-reg
+  state_dir: /data/tsnet
+  auth_key_file: secrets/ts-authkey
+  control_url: https://headscale.example.com
+  ephemeral: true
 storage:
   memory: {}
 server:
   shutdown_timeout: 45s
   tailscale:
-    hostname: oci-reg
-    state_dir: /data/tsnet
-    auth_key_file: secrets/ts-authkey
-    control_url: https://headscale.example.com
-    ephemeral: true
     tls: false
     listen: ":8080"
 auth:
@@ -148,12 +151,16 @@ auth:
 	if err != nil || timeout != 45*time.Second {
 		t.Fatalf("shutdown_timeout = %v, %v; want 45s", timeout, err)
 	}
-	if cfg.Server == nil || cfg.Server.Tailscale == nil {
-		t.Fatal("expected server.tailscale config")
+	if cfg.Tailscale == nil || cfg.Server == nil || cfg.Server.Tailscale == nil {
+		t.Fatal("expected tailscale and server.tailscale config")
 	}
-	ts := cfg.Server.Tailscale
-	if ts.Hostname != "oci-reg" || ts.StateDir != "/data/tsnet" || ts.ControlURL != "https://headscale.example.com" || !ts.Ephemeral || ts.TLS == nil || *ts.TLS || ts.Listen != ":8080" {
-		t.Fatalf("unexpected tailscale server config: %+v", ts)
+	ts := cfg.Tailscale
+	tsSrv := cfg.Server.Tailscale
+	if ts.Hostname != "oci-reg" || ts.StateDir != "/data/tsnet" || ts.ControlURL != "https://headscale.example.com" || !ts.Ephemeral {
+		t.Fatalf("unexpected tailscale node config: %+v", ts)
+	}
+	if tsSrv.TLS == nil || *tsSrv.TLS || tsSrv.Listen != ":8080" {
+		t.Fatalf("unexpected tailscale server config: %+v", tsSrv)
 	}
 	wantKeyFile := filepath.Join(dir, "secrets", "ts-authkey")
 	if ts.AuthKeyFile != wantKeyFile {
@@ -166,20 +173,24 @@ auth:
 
 func TestTailscaleConfigValidation(t *testing.T) {
 	tests := []struct{ name, yaml string }{
-		{"unknown tailscale server field", "server:\n  tailscale:\n    bogus: true"},
-		{"invalid control url scheme", "server:\n  tailscale:\n    control_url: ftp://headscale.example.com"},
-		{"invalid control url no host", "server:\n  tailscale:\n    control_url: https://"},
-		{"invalid control url bare host", "server:\n  tailscale:\n    control_url: headscale.example.com"},
-		{"invalid listen no port", "server:\n  tailscale:\n    listen: '443'"},
-		{"invalid listen empty port", "server:\n  tailscale:\n    listen: '127.0.0.1:'"},
-		{"invalid hostname slash", "server:\n  tailscale:\n    hostname: bad/name"},
+		{"tailscale without consumer", "tailscale:\n  hostname: cairn"},
+		{"server.tailscale without top-level tailscale", "server:\n  tailscale: {}"},
+		{"unknown tailscale field", "tailscale:\n  bogus: true\nserver:\n  tailscale: {}"},
+		{"unknown server.tailscale field", "tailscale: {}\nserver:\n  tailscale:\n    hostname: old-location"},
+		{"invalid control url scheme", "tailscale:\n  control_url: ftp://headscale.example.com\nserver:\n  tailscale: {}"},
+		{"invalid control url no host", "tailscale:\n  control_url: https://\nserver:\n  tailscale: {}"},
+		{"invalid control url bare host", "tailscale:\n  control_url: headscale.example.com\nserver:\n  tailscale: {}"},
+		{"whitespace state_dir", "tailscale:\n  state_dir: '   '\nserver:\n  tailscale: {}"},
+		{"invalid listen no port", "tailscale: {}\nserver:\n  tailscale:\n    listen: '443'"},
+		{"invalid listen empty port", "tailscale: {}\nserver:\n  tailscale:\n    listen: '127.0.0.1:'"},
+		{"invalid hostname slash", "tailscale:\n  hostname: bad/name\nserver:\n  tailscale: {}"},
 		{"tailscale auth without tailscale server", "auth:\n  tailscale: {}"},
-		{"tailscale auth with http server", "server:\n  http:\n    listen: ':5000'\nauth:\n  tailscale: {}"},
-		{"invalid capability no cap", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cairn"},
-		{"invalid capability no dot", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: localhost/cap/cairn"},
-		{"invalid capability scheme", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: https://ohseeeye.dev/cap/cairn"},
-		{"invalid capability empty name", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/"},
-		{"invalid capability trailing slash", "server:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/cairn/"},
+		{"tailscale auth with http server", "tailscale: {}\nserver:\n  http:\n    listen: ':5000'\nauth:\n  tailscale: {}\nsync:\n  role: primary"},
+		{"invalid capability no cap", "tailscale: {}\nserver:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cairn"},
+		{"invalid capability no dot", "tailscale: {}\nserver:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: localhost/cap/cairn"},
+		{"invalid capability scheme", "tailscale: {}\nserver:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: https://ohseeeye.dev/cap/cairn"},
+		{"invalid capability empty name", "tailscale: {}\nserver:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/"},
+		{"invalid capability trailing slash", "tailscale: {}\nserver:\n  tailscale: {}\nauth:\n  tailscale:\n    capability: ohseeeye.dev/cap/cairn/"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -187,6 +198,137 @@ func TestTailscaleConfigValidation(t *testing.T) {
 			writeFile(t, filename, tt.yaml)
 			if _, err := Load(filename); err == nil {
 				t.Fatal("accepted invalid tailscale configuration")
+			}
+		})
+	}
+}
+
+func TestLoadSyncConfigs(t *testing.T) {
+	t.Run("primary with http client server", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "primary.yaml")
+		writeFile(t, filename, `
+version: 1
+tailscale:
+  hostname: cairn-us-east
+server:
+  http:
+    listen: 0.0.0.0:5000
+sync:
+  role: primary
+  tailscale:
+    listen: ":9091"
+    capability: example.com/cap/sync
+`)
+		cfg, err := Load(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listen, useTLS, capKey := cfg.Sync.ResolvedPrimaryListen()
+		if listen != ":9091" || useTLS || capKey != "example.com/cap/sync" {
+			t.Fatalf("unexpected primary sync settings: listen=%q tls=%t cap=%q", listen, useTLS, capKey)
+		}
+	})
+
+	t.Run("primary with tailscale client server", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "primary-ts.yaml")
+		writeFile(t, filename, `
+version: 1
+tailscale:
+  hostname: cairn-us-east
+server:
+  tailscale: {}
+auth:
+  tailscale: {}
+sync:
+  role: primary
+`)
+		cfg, err := Load(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listen, useTLS, capKey := cfg.Sync.ResolvedPrimaryListen()
+		if listen != DefaultSyncListen || useTLS || capKey != DefaultSyncCapability {
+			t.Fatalf("unexpected default primary sync settings: listen=%q tls=%t cap=%q", listen, useTLS, capKey)
+		}
+	})
+
+	t.Run("edge with tag discovery", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "edge.yaml")
+		writeFile(t, filename, `
+version: 1
+tailscale:
+  hostname: cairn-eu-west
+  ephemeral: true
+server:
+  http:
+    listen: 0.0.0.0:5000
+sync:
+  role: edge
+  primary:
+    tag: tag:cairn-primary
+    port: 9095
+  tag_ttl: 30s
+  fallback_tags_on_error: true
+`)
+		cfg, err := Load(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, host, port := cfg.Sync.Primary.ResolvedPrimaryTarget()
+		ttl, err := cfg.Sync.ParsedTagTTL()
+		if err != nil || tag != "tag:cairn-primary" || host != "" || port != 9095 || ttl != 30*time.Second || !cfg.Sync.FallbackTagsOnError {
+			t.Fatalf("unexpected edge sync settings: tag=%q host=%q port=%d ttl=%v err=%v", tag, host, port, ttl, err)
+		}
+	})
+
+	t.Run("edge with static host", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "edge-host.yaml")
+		writeFile(t, filename, `
+version: 1
+tailscale:
+  hostname: cairn-eu-west
+sync:
+  role: edge
+  primary:
+    host: cairn-primary.tailnet.ts.net
+`)
+		cfg, err := Load(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, host, port := cfg.Sync.Primary.ResolvedPrimaryTarget()
+		if tag != "" || host != "cairn-primary.tailnet.ts.net:9090" || port != DefaultSyncPort {
+			t.Fatalf("unexpected static primary target: tag=%q host=%q port=%d", tag, host, port)
+		}
+	})
+}
+
+func TestSyncConfigValidation(t *testing.T) {
+	tests := []struct{ name, yaml string }{
+		{"sync without tailscale", "sync:\n  role: primary"},
+		{"invalid role", "tailscale: {}\nsync:\n  role: peer"},
+		{"primary with edge fields", "tailscale: {}\nsync:\n  role: primary\n  tag_ttl: 10s"},
+		{"primary with primary target", "tailscale: {}\nsync:\n  role: primary\n  primary:\n    tag: tag:cairn-primary"},
+		{"primary invalid listen", "tailscale: {}\nsync:\n  role: primary\n  tailscale:\n    listen: '9090'"},
+		{"primary invalid capability", "tailscale: {}\nsync:\n  role: primary\n  tailscale:\n    capability: bad"},
+		{"primary port collision with server.tailscale", "tailscale: {}\nserver:\n  tailscale:\n    listen: ':9090'\nsync:\n  role: primary"},
+		{"edge without primary", "tailscale: {}\nsync:\n  role: edge"},
+		{"edge with sync.tailscale", "tailscale: {}\nsync:\n  role: edge\n  tailscale: {}\n  primary:\n    tag: tag:cairn-primary"},
+		{"edge with upstreams", "tailscale: {}\nupstreams: [{name: dh, host: registry-1.docker.io, match: ['**']}]\nsync:\n  role: edge\n  primary:\n    tag: tag:cairn-primary"},
+		{"edge with both tag and host", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    tag: tag:cairn-primary\n    host: primary.ts.net"},
+		{"edge with neither tag nor host", "tailscale: {}\nsync:\n  role: edge\n  primary: {}"},
+		{"edge invalid tag", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    tag: cairn-primary"},
+		{"edge invalid host scheme", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    host: http://primary.ts.net"},
+		{"edge host with port and explicit port", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    host: primary.ts.net:9090\n    port: 9090"},
+		{"edge invalid port", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    tag: tag:cairn-primary\n    port: 70000"},
+		{"edge negative tag_ttl", "tailscale: {}\nsync:\n  role: edge\n  primary:\n    tag: tag:cairn-primary\n  tag_ttl: -5s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "sync.yaml")
+			writeFile(t, filename, tt.yaml)
+			if _, err := Load(filename); err == nil {
+				t.Fatal("accepted invalid sync configuration")
 			}
 		})
 	}

@@ -166,6 +166,27 @@ and the web UI enabled, note that `ociui` login sessions are currently stored
 in memory per instance — configure sticky sessions on your load balancer or
 disable the UI (`ui.enabled: false`). `/v2` OCI requests are stateless.
 
+### Tailscale (`tailscale`)
+
+Configure top-level `tailscale` whenever `server.tailscale` or `sync` is enabled.
+Cairn starts a single shared `tsnet` node per process so client serving and
+Primary/Edge syncing reuse the same tailnet identity:
+
+```yaml
+tailscale:
+  hostname: cairn
+  state_dir: /data/tsnet          # default: <sqlite.dir>/tsnet, or ./tsnet for memory/s3
+  auth_key_file: /run/secrets/ts-authkey
+  # control_url: https://headscale.example.com
+  # ephemeral: false
+```
+
+Auth key precedence: `tailscale.auth_key_file` (relative paths resolve beside
+the YAML file) → `TS_AUTHKEY` environment variable → interactive login (on
+first run, `tsnet` logs an authorization URL to approve the node in the
+Tailscale admin console). Persist `state_dir` across restarts to keep the
+node's tailnet identity and certificates.
+
 ### Server (`server`)
 
 Configure at most one of `http` or `tailscale` (omitting `server` defaults to
@@ -181,26 +202,16 @@ server:
 
 #### Tailscale mode (`server.tailscale`)
 
-Runs exclusively on your tailnet via `tsnet`, with automatic Tailscale HTTPS
-certificates on `:443` by default:
+Requires top-level `tailscale`. Serves OCI and UI requests exclusively on your
+tailnet via `tsnet`, with automatic Tailscale HTTPS certificates on `:443` by
+default:
 
 ```yaml
 server:
   tailscale:
-    hostname: cairn
-    state_dir: /data/tsnet          # default: <sqlite.dir>/tsnet, or ./tsnet for memory
-    auth_key_file: /run/secrets/ts-authkey
-    # control_url: https://headscale.example.com
-    # ephemeral: false
     tls: true                       # false defaults listen to :80
     listen: ":443"
 ```
-
-Auth key precedence: `server.tailscale.auth_key_file` (relative paths resolve
-beside the YAML file) → `TS_AUTHKEY` environment variable → interactive login
-(on first run, `tsnet` logs an authorization URL to approve the node in the
-Tailscale admin console). Persist `state_dir` across restarts to keep the
-node's tailnet identity and certificates.
 
 ### Authentication (`auth`)
 
@@ -300,8 +311,31 @@ Optional per-upstream fields:
 | Field | Default | Behavior |
 | --- | --- | --- |
 | `insecure` | `false` | Use plain HTTP for the upstream (useful for local testing) |
-| `cache_tags` | `false` | Cache tag assignments indefinitely |
+| `cache_tags` | `false` | Cache tag assignments indefinitely (when `tag_ttl` is unset) |
+| `tag_ttl` | `0s` | Cache resolved tag assignments in memory for up to this duration before revalidating upstream |
 | `fallback_tags_on_error` | `false` | Fall back to saved tag assignments on upstream network errors |
+
+### Regional Read-Only Sync (`sync`)
+
+Requires top-level `tailscale`. Connects one or more stateless Primary instances
+(sharing `storage.s3`, or a single `sqlite` Primary) to regional read-only Edge
+caches over a private Tailscale backplane, whether clients connect over
+`server.http` or `server.tailscale`:
+
+- **`sync.role: primary`** opens an internal read-only `tsnet` listener (default
+  `:9090`, plain HTTP inside WireGuard) gated by Tailscale `WhoIs` requiring a
+  `{"role": "edge"}` grant under `sync.tailscale.capability` (default
+  `ohseeeye.dev/cap/cairn-sync`). Client auth (`auth.basic` or `auth.tailscale`)
+  remains scoped to the client listener.
+- **`sync.role: edge`** opens the configured `storage` backend in sparse cache
+  mode (`AllowSparseManifests: true`), discovers online Primary peers matching
+  `sync.primary.tag` (or targets `sync.primary.host`) over `tsnet`, fails over
+  across Primary replicas via `ocimiddleware.Pool`, caches tags for `sync.tag_ttl`,
+  and serves strictly read-only `/v2` + UI (`ui.allow_manage` forced `false`).
+
+See [`examples/sync-primary.yaml`](examples/sync-primary.yaml) and
+[`examples/sync-edge.yaml`](examples/sync-edge.yaml) for full annotated examples
+including the Tailscale ACL policy grants.
 
 ## CI and releases
 

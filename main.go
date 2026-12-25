@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/tailscale"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ocisqlite"
 	"github.com/ohseeeye/oci/ociui"
 )
@@ -84,6 +87,11 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 			authMode = "tailscale"
 		}
 	}
+	if cfg.Sync != nil {
+		_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d, sync=%s)\n",
+			storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams), cfg.Sync.Role)
+		return err
+	}
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))
 	return err
@@ -99,6 +107,19 @@ type serveFlags struct {
 	uiAllowManage   bool
 }
 
+type syncRuntimeSettings struct {
+	Role                string // "primary" or "edge"
+	PrimaryListen       string
+	PrimaryTLS          bool
+	PrimaryCapKey       string
+	EdgePrimaryTag      string
+	EdgePrimaryHost     string
+	EdgePrimaryPort     int
+	EdgePrimaryTLS      bool
+	EdgeTagTTL          time.Duration
+	EdgeFallbackOnError bool
+}
+
 type runtimeSettings struct {
 	Storage         string // "sqlite", "memory", or "s3"
 	DataDir         string
@@ -108,9 +129,12 @@ type runtimeSettings struct {
 	UIAllowManage   bool
 	UISessionTTL    time.Duration
 	HTTPListen      string
-	Tailscale       *tailscale.ServerOptions
+	TailscaleNode   *tailscale.NodeOptions
+	TSClientListen  string
+	TSClientTLS     bool
 	TailscaleCapKey string
 	EnforceTSCaps   bool
+	Sync            *syncRuntimeSettings
 }
 
 func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bool, error) {
@@ -199,61 +223,65 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		return runtimeSettings{}, err
 	}
 
-	if cfg.Server != nil && cfg.Server.Tailscale != nil {
-		tsCfg := cfg.Server.Tailscale
-		tsOpts := &tailscale.ServerOptions{
+	if cfg.Tailscale != nil {
+		tsCfg := cfg.Tailscale
+		nodeOpts := &tailscale.NodeOptions{
 			Hostname:   config.DefaultTailscaleHostname,
 			ControlURL: tsCfg.ControlURL,
 			Ephemeral:  tsCfg.Ephemeral,
-			TLS:        true,
 		}
 		if rt.Storage == "sqlite" {
-			tsOpts.StateDir = filepath.Join(rt.DataDir, "tsnet")
+			nodeOpts.StateDir = filepath.Join(rt.DataDir, "tsnet")
 		} else {
-			tsOpts.StateDir = "./tsnet"
+			nodeOpts.StateDir = "./tsnet"
 		}
 		if tsCfg.Hostname != "" {
-			tsOpts.Hostname = tsCfg.Hostname
+			nodeOpts.Hostname = tsCfg.Hostname
 		}
 		if tsCfg.StateDir != "" {
-			tsOpts.StateDir = tsCfg.StateDir
+			nodeOpts.StateDir = tsCfg.StateDir
 		}
-		if tsCfg.TLS != nil {
-			tsOpts.TLS = *tsCfg.TLS
+		if err := config.ValidateTailscaleHostname(nodeOpts.Hostname); err != nil {
+			return runtimeSettings{}, fmt.Errorf("tailscale: %w", err)
 		}
-		if tsCfg.Listen != "" {
-			tsOpts.Listen = tsCfg.Listen
-		}
-		if visited["listen"] {
-			tsOpts.Listen = flags.listen
-		}
-		if tsOpts.Listen == "" {
-			if tsOpts.TLS {
-				tsOpts.Listen = config.DefaultTailscaleListenTLS
-			} else {
-				tsOpts.Listen = config.DefaultTailscaleListenPlain
-			}
-		}
-		if err := config.ValidateTailscaleHostname(tsOpts.Hostname); err != nil {
-			return runtimeSettings{}, fmt.Errorf("server.tailscale: %w", err)
-		}
-		if strings.TrimSpace(tsOpts.StateDir) == "" {
-			return runtimeSettings{}, errors.New("server.tailscale: state_dir must not be empty")
-		}
-		if err := config.ValidateListenAddress(tsOpts.Listen); err != nil {
-			return runtimeSettings{}, fmt.Errorf("server.tailscale: %w", err)
+		if strings.TrimSpace(nodeOpts.StateDir) == "" {
+			return runtimeSettings{}, errors.New("tailscale: state_dir must not be empty")
 		}
 		if tsCfg.AuthKeyFile != "" {
 			key, err := tailscale.ReadAuthKeyFile(tsCfg.AuthKeyFile)
 			if err != nil {
 				return runtimeSettings{}, err
 			}
-			tsOpts.AuthKey = key
+			nodeOpts.AuthKey = key
 		} else if getenv != nil {
-			tsOpts.AuthKey = getenv("TS_AUTHKEY")
+			nodeOpts.AuthKey = getenv("TS_AUTHKEY")
 		}
-		rt.Tailscale = tsOpts
+		rt.TailscaleNode = nodeOpts
+	}
 
+	if cfg.Server != nil && cfg.Server.Tailscale != nil {
+		if rt.TailscaleNode == nil {
+			return runtimeSettings{}, errors.New("server.tailscale requires top-level tailscale configuration")
+		}
+		tsSrv := cfg.Server.Tailscale
+		rt.TSClientTLS = true
+		if tsSrv.TLS != nil {
+			rt.TSClientTLS = *tsSrv.TLS
+		}
+		rt.TSClientListen = tsSrv.Listen
+		if visited["listen"] {
+			rt.TSClientListen = flags.listen
+		}
+		if rt.TSClientListen == "" {
+			if rt.TSClientTLS {
+				rt.TSClientListen = config.DefaultTailscaleListenTLS
+			} else {
+				rt.TSClientListen = config.DefaultTailscaleListenPlain
+			}
+		}
+		if err := config.ValidateListenAddress(rt.TSClientListen); err != nil {
+			return runtimeSettings{}, fmt.Errorf("server.tailscale: %w", err)
+		}
 		if cfg.Auth != nil && cfg.Auth.Tailscale != nil {
 			rt.EnforceTSCaps = true
 			rt.TailscaleCapKey = cfg.Auth.Tailscale.Capability
@@ -272,6 +300,41 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		if err := config.ValidateListenAddress(rt.HTTPListen); err != nil {
 			return runtimeSettings{}, fmt.Errorf("server.http: %w", err)
 		}
+	}
+
+	if cfg.Sync != nil {
+		if rt.TailscaleNode == nil {
+			return runtimeSettings{}, errors.New("sync requires top-level tailscale configuration")
+		}
+		syncRT := &syncRuntimeSettings{Role: cfg.Sync.Role}
+		switch cfg.Sync.Role {
+		case "primary":
+			syncRT.PrimaryListen, syncRT.PrimaryTLS, syncRT.PrimaryCapKey = cfg.Sync.ResolvedPrimaryListen()
+			if rt.TSClientListen != "" {
+				_, clientPort, err1 := net.SplitHostPort(rt.TSClientListen)
+				_, syncPort, err2 := net.SplitHostPort(syncRT.PrimaryListen)
+				if err1 == nil && err2 == nil && clientPort == syncPort {
+					return runtimeSettings{}, fmt.Errorf("sync.tailscale.listen %q collides with server.tailscale.listen %q", syncRT.PrimaryListen, rt.TSClientListen)
+				}
+			}
+		case "edge":
+			if cfg.Sync.Primary == nil {
+				return runtimeSettings{}, errors.New("sync: role edge requires sync.primary")
+			}
+			syncRT.EdgePrimaryTag, syncRT.EdgePrimaryHost, syncRT.EdgePrimaryPort = cfg.Sync.Primary.ResolvedPrimaryTarget()
+			syncRT.EdgePrimaryTLS = cfg.Sync.Primary.TLS
+			tagTTL, err := cfg.Sync.ParsedTagTTL()
+			if err != nil {
+				return runtimeSettings{}, fmt.Errorf("sync: %w", err)
+			}
+			syncRT.EdgeTagTTL = tagTTL
+			syncRT.EdgeFallbackOnError = cfg.Sync.FallbackTagsOnError
+			// Edge nodes are strictly read-only caches.
+			rt.UIAllowManage = false
+		default:
+			return runtimeSettings{}, fmt.Errorf("sync: unsupported role %q", cfg.Sync.Role)
+		}
+		rt.Sync = syncRT
 	}
 
 	return rt, nil
@@ -296,64 +359,203 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	registry, closeBackends, err := openRegistry(rt, cfg)
-	if err != nil {
-		return err
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if rt.Tailscale != nil {
-		node, err := tailscale.Start(ctx, *rt.Tailscale, slog.Default())
+	var tsNode *tailscale.Node
+	if rt.TailscaleNode != nil {
+		tsNode, err = tailscale.Start(ctx, *rt.TailscaleNode, slog.Default())
 		if err != nil {
-			return errors.Join(err, closeBackends())
+			return err
 		}
+	}
 
-		srvOpts := &server.Options{}
-		servedRegistry := registry
+	var coreRegistry oci.Registry
+	var closeBackends func() error
+	if rt.Sync != nil && rt.Sync.Role == "edge" {
+		coreRegistry, closeBackends, err = openEdgeRegistry(rt, tsNode)
+	} else {
+		coreRegistry, closeBackends, err = openRegistry(rt, cfg)
+	}
+	if err != nil {
+		return errors.Join(err, tsNode.Close())
+	}
 
+	// Build client-facing registry and server options.
+	clientRegistry := coreRegistry
+	clientOpts := &server.Options{}
+	var clientListener net.Listener
+
+	if rt.TSClientListen != "" {
+		clientListener, err = tsNode.Listen(rt.TSClientListen, rt.TSClientTLS)
+		if err != nil {
+			return errors.Join(fmt.Errorf("tsnet client listen: %w", err), tsNode.Close(), closeBackends())
+		}
 		if basicAuth != nil {
-			srvOpts.Authorizer = basicAuth
+			clientOpts.Authorizer = basicAuth
 			if rt.UIEnabled {
-				srvOpts.UIHandler = buildBasicUIHandler(servedRegistry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
+				clientOpts.UIHandler = buildBasicUIHandler(clientRegistry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
 			}
 		} else {
-			tsAuth, err := tailscale.NewAuthorizer(node.LocalClient, rt.TailscaleCapKey, rt.EnforceTSCaps, slog.Default())
+			tsAuth, err := tailscale.NewAuthorizer(tsNode.LocalClient, rt.TailscaleCapKey, rt.EnforceTSCaps, slog.Default())
 			if err != nil {
-				return errors.Join(err, node.Close(), closeBackends())
+				return errors.Join(err, clientListener.Close(), tsNode.Close(), closeBackends())
 			}
-			servedRegistry = tsAuth.Wrap(registry)
+			clientRegistry = tsAuth.Wrap(coreRegistry)
 			if rt.UIEnabled {
-				uiHandler := ociui.NewWithOptions(servedRegistry, &ociui.Options{
+				uiHandler := ociui.NewWithOptions(clientRegistry, &ociui.Options{
 					AllowManage: rt.UIAllowManage,
 				})
-				srvOpts.UIHandler = tsAuth.WrapUI(uiHandler)
+				clientOpts.UIHandler = tsAuth.WrapUI(uiHandler)
 			}
 		}
-
-		if err := server.Serve(ctx, node.Listener, servedRegistry, rt.ShutdownTimeout, srvOpts); err != nil {
-			// main exits on failure. Do not close SQLite pools underneath handlers
-			// still unwinding after a forced shutdown.
-			return errors.Join(err, node.Close())
+	} else {
+		if basicAuth != nil {
+			clientOpts.Authorizer = basicAuth
 		}
-		return errors.Join(node.Close(), closeBackends())
+		if rt.UIEnabled {
+			clientOpts.UIHandler = buildBasicUIHandler(clientRegistry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
+		}
 	}
 
-	srvOpts := &server.Options{}
-	if basicAuth != nil {
-		srvOpts.Authorizer = basicAuth
-	}
-	if rt.UIEnabled {
-		srvOpts.UIHandler = buildBasicUIHandler(registry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
+	// Build Primary internal Tailscale sync listener when sync.role == primary.
+	var syncListener net.Listener
+	var syncRegistry oci.Registry
+	if rt.Sync != nil && rt.Sync.Role == "primary" {
+		syncAuth, err := tailscale.NewSyncAuthorizer(tsNode.LocalClient, rt.Sync.PrimaryCapKey, slog.Default())
+		if err != nil {
+			if clientListener != nil {
+				_ = clientListener.Close()
+			}
+			return errors.Join(err, tsNode.Close(), closeBackends())
+		}
+		syncListener, err = tsNode.Listen(rt.Sync.PrimaryListen, rt.Sync.PrimaryTLS)
+		if err != nil {
+			if clientListener != nil {
+				_ = clientListener.Close()
+			}
+			return errors.Join(fmt.Errorf("tsnet sync listen: %w", err), tsNode.Close(), closeBackends())
+		}
+		syncRegistry = syncAuth.Wrap(coreRegistry)
+		slog.Info("cairn sync listener ready", "address", syncListener.Addr().String(), "tls", rt.Sync.PrimaryTLS, "capability", rt.Sync.PrimaryCapKey)
 	}
 
-	if err := server.RunWithOptions(ctx, rt.HTTPListen, registry, rt.ShutdownTimeout, srvOpts); err != nil {
-		// main exits on failure. In particular, do not close the SQLite pool
-		// underneath handlers still unwinding after a forced shutdown.
-		return err
+	srvCtx, cancelSrvs := context.WithCancel(ctx)
+	defer cancelSrvs()
+
+	serveClient := func() error {
+		if clientListener != nil {
+			return server.Serve(srvCtx, clientListener, clientRegistry, rt.ShutdownTimeout, clientOpts)
+		}
+		return server.RunWithOptions(srvCtx, rt.HTTPListen, clientRegistry, rt.ShutdownTimeout, clientOpts)
 	}
-	return closeBackends()
+
+	var runErr error
+	if syncListener == nil {
+		runErr = serveClient()
+	} else {
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := serveClient(); err != nil {
+				errs[0] = err
+				cancelSrvs()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := server.Serve(srvCtx, syncListener, syncRegistry, rt.ShutdownTimeout, nil); err != nil {
+				errs[1] = fmt.Errorf("sync server: %w", err)
+				cancelSrvs()
+			}
+		}()
+		wg.Wait()
+		runErr = errors.Join(errs[0], errs[1])
+	}
+
+	if runErr != nil {
+		// main exits on failure. Do not close SQLite pools underneath handlers
+		// still unwinding after a forced shutdown.
+		return errors.Join(runErr, tsNode.Close())
+	}
+	return errors.Join(tsNode.Close(), closeBackends())
+}
+
+func openStorageBackend(rt runtimeSettings, allowSparse bool) (oci.Registry, func() error, error) {
+	switch rt.Storage {
+	case "memory":
+		return ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: allowSparse}), func() error { return nil }, nil
+
+	case "s3":
+		bucket, err := rt.S3.OpenBucket()
+		if err != nil {
+			return nil, nil, err
+		}
+		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, allowSparse)
+		if err != nil {
+			return nil, nil, fmt.Errorf("storage.s3: %w", err)
+		}
+		return backend, func() error { return nil }, nil
+	}
+
+	var opts *ocisqlite.Options
+	if allowSparse {
+		opts = &ocisqlite.Options{AllowSparseManifests: true}
+	}
+	backend, err := ocisqlite.New(rt.DataDir, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return backend, backend.Close, nil
+}
+
+func openEdgeRegistry(rt runtimeSettings, tsNode *tailscale.Node) (oci.Registry, func() error, error) {
+	cacheBackend, closeCache, err := openStorageBackend(rt, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var primary oci.Registry
+	if rt.Sync.EdgePrimaryTag != "" {
+		peerPool, err := tailscale.NewPeerPool(tsNode.LocalClient, tailscale.PeerPoolOptions{
+			Tag:         rt.Sync.EdgePrimaryTag,
+			Port:        rt.Sync.EdgePrimaryPort,
+			TLS:         rt.Sync.EdgePrimaryTLS,
+			DialContext: tsNode.DialContext,
+			Logger:      slog.Default(),
+		})
+		if err != nil {
+			return nil, nil, errors.Join(err, closeCache())
+		}
+		primary, err = ocimiddleware.Pool(peerPool.Peers, &ocimiddleware.PoolOptions{
+			OnFailover: func(err error) {
+				peerPool.Invalidate()
+				slog.Warn("sync primary failover", "tag", rt.Sync.EdgePrimaryTag, "error", err)
+			},
+		})
+		if err != nil {
+			return nil, nil, errors.Join(err, closeCache())
+		}
+	} else {
+		primary, err = tailscale.NewStaticPrimaryClient(rt.Sync.EdgePrimaryHost, rt.Sync.EdgePrimaryTLS, tsNode.DialContext)
+		if err != nil {
+			return nil, nil, errors.Join(err, closeCache())
+		}
+	}
+
+	cached, err := ocimiddleware.Cache(primary, cacheBackend, &ocimiddleware.CacheOptions{
+		TagTTL:              rt.Sync.EdgeTagTTL,
+		FallbackTagsOnError: rt.Sync.EdgeFallbackOnError,
+		OnError: func(err error) {
+			slog.Warn("edge cache", "error", err)
+		},
+	})
+	if err != nil {
+		return nil, nil, errors.Join(err, closeCache())
+	}
+	return ocimiddleware.ReadOnly(cached), closeCache, nil
 }
 
 func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, func() error, error) {

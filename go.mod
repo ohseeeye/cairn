@@ -3,7 +3,7 @@ module github.com/ohseeeye/cairn
 go 1.27.4
 
 require (
-	github.com/ohseeeye/oci v0.2.8
+	github.com/ohseeeye/oci v0.2.10
 	github.com/ohseeeye/oci/ocis3 v0.0.4
 	github.com/ohseeeye/oci/ocisqlite v0.2.0
 	github.com/ohseeeye/oci/ociui v0.0.1

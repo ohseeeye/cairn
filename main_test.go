@@ -35,8 +35,10 @@ func TestResolveRuntimeSettingsDefaults(t *testing.T) {
 		got.ShutdownTimeout != config.DefaultShutdownTimeout ||
 		!got.UIEnabled ||
 		!got.UIAllowManage ||
-		got.Tailscale != nil ||
-		got.EnforceTSCaps {
+		got.TailscaleNode != nil ||
+		got.TSClientListen != "" ||
+		got.EnforceTSCaps ||
+		got.Sync != nil {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 }
@@ -101,16 +103,17 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 	t.Run("sqlite default state dir and capability enforcement", func(t *testing.T) {
 		cfg := config.Config{
 			Version: 1,
+			Tailscale: &config.TailscaleConfig{
+				Hostname:    "corp-reg",
+				AuthKeyFile: keyPath,
+				ControlURL:  "https://headscale.example.com",
+				Ephemeral:   true,
+			},
 			Storage: &config.StorageConfig{
 				SQLite: &config.SQLiteStorageConfig{Dir: "/var/lib/registry"},
 			},
 			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{
-					Hostname:    "corp-reg",
-					AuthKeyFile: keyPath,
-					ControlURL:  "https://headscale.example.com",
-					Ephemeral:   true,
-				},
+				Tailscale: &config.TailscaleServerConfig{},
 			},
 			Auth: &config.AuthConfig{
 				Tailscale: &config.TailscaleAuthConfig{},
@@ -126,18 +129,18 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Tailscale == nil {
-			t.Fatal("expected Tailscale options")
+		if got.TailscaleNode == nil {
+			t.Fatal("expected TailscaleNode options")
 		}
-		ts := got.Tailscale
+		ts := got.TailscaleNode
 		if ts.Hostname != "corp-reg" ||
 			ts.StateDir != filepath.Join("/var/lib/registry", "tsnet") ||
 			ts.AuthKey != "tskey-from-file" ||
 			ts.ControlURL != "https://headscale.example.com" ||
 			!ts.Ephemeral ||
-			!ts.TLS ||
-			ts.Listen != ":443" {
-			t.Fatalf("unexpected tailscale options: %+v", ts)
+			!got.TSClientTLS ||
+			got.TSClientListen != ":443" {
+			t.Fatalf("unexpected tailscale options: node=%+v tls=%t listen=%q", ts, got.TSClientTLS, got.TSClientListen)
 		}
 		if !got.EnforceTSCaps || got.TailscaleCapKey != config.DefaultTailscaleCapability {
 			t.Fatalf("unexpected tailscale auth settings: enforce=%t cap=%q", got.EnforceTSCaps, got.TailscaleCapKey)
@@ -146,8 +149,9 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 
 	t.Run("memory storage defaults tsnet state dir and plain HTTP port", func(t *testing.T) {
 		cfg := config.Config{
-			Version: 1,
-			Storage: &config.StorageConfig{Memory: &config.MemoryStorageConfig{}},
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{},
+			Storage:   &config.StorageConfig{Memory: &config.MemoryStorageConfig{}},
 			Server: &config.ServerConfig{
 				Tailscale: &config.TailscaleServerConfig{
 					TLS: boolPtr(false),
@@ -164,17 +168,18 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Tailscale == nil {
-			t.Fatal("expected Tailscale options")
+		if got.TailscaleNode == nil {
+			t.Fatal("expected TailscaleNode options")
 		}
-		if got.Tailscale.StateDir != "./tsnet" || got.Tailscale.Listen != ":80" || got.Tailscale.TLS || got.Tailscale.AuthKey != "tskey-from-env" || got.EnforceTSCaps {
-			t.Fatalf("unexpected memory+tailscale options: %+v (enforce=%t)", got.Tailscale, got.EnforceTSCaps)
+		if got.TailscaleNode.StateDir != "./tsnet" || got.TSClientListen != ":80" || got.TSClientTLS || got.TailscaleNode.AuthKey != "tskey-from-env" || got.EnforceTSCaps {
+			t.Fatalf("unexpected memory+tailscale options: node=%+v listen=%q tls=%t enforce=%t", got.TailscaleNode, got.TSClientListen, got.TSClientTLS, got.EnforceTSCaps)
 		}
 	})
 
 	t.Run("CLI -listen overrides tailscale listen", func(t *testing.T) {
 		cfg := config.Config{
-			Version: 1,
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{},
 			Server: &config.ServerConfig{
 				Tailscale: &config.TailscaleServerConfig{Listen: ":443"},
 			},
@@ -187,8 +192,8 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Tailscale.Listen != ":8443" {
-			t.Fatalf("listen = %q; want :8443", got.Tailscale.Listen)
+		if got.TSClientListen != ":8443" {
+			t.Fatalf("listen = %q; want :8443", got.TSClientListen)
 		}
 	})
 
@@ -198,9 +203,10 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := config.Config{
-			Version: 1,
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{AuthKeyFile: emptyKey},
 			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{AuthKeyFile: emptyKey},
+				Tailscale: &config.TailscaleServerConfig{},
 			},
 		}
 		flags, visited, err := parseServeFlags(nil, io.Discard)
@@ -209,6 +215,75 @@ func TestResolveRuntimeSettingsTailscale(t *testing.T) {
 		}
 		if _, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil)); err == nil || !strings.Contains(err.Error(), "auth key file is empty") {
 			t.Fatalf("got %v; want empty auth key file error", err)
+		}
+	})
+
+	t.Run("sync primary with http client server", func(t *testing.T) {
+		cfg := config.Config{
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{Hostname: "cairn-primary"},
+			Server:    &config.ServerConfig{HTTP: &config.HTTPServerConfig{Listen: "0.0.0.0:5000"}},
+			Sync:      &config.SyncConfig{Role: "primary"},
+		}
+		flags, visited, err := parseServeFlags(nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.HTTPListen != "0.0.0.0:5000" || got.TSClientListen != "" || got.TailscaleNode == nil || got.Sync == nil {
+			t.Fatalf("unexpected primary+http settings: %+v", got)
+		}
+		if got.Sync.Role != "primary" || got.Sync.PrimaryListen != config.DefaultSyncListen || got.Sync.PrimaryTLS || got.Sync.PrimaryCapKey != config.DefaultSyncCapability {
+			t.Fatalf("unexpected primary sync runtime: %+v", got.Sync)
+		}
+	})
+
+	t.Run("sync primary rejects CLI -listen colliding with sync port", func(t *testing.T) {
+		cfg := config.Config{
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{Hostname: "cairn-primary"},
+			Server:    &config.ServerConfig{Tailscale: &config.TailscaleServerConfig{}},
+			Sync:      &config.SyncConfig{Role: "primary"},
+		}
+		flags, visited, err := parseServeFlags([]string{"-listen", ":9090"}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil)); err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("got %v; want port collision error", err)
+		}
+	})
+
+	t.Run("sync edge forces UI read-only and resolves tag discovery", func(t *testing.T) {
+		cfg := config.Config{
+			Version:   1,
+			Tailscale: &config.TailscaleConfig{Hostname: "cairn-eu", Ephemeral: true},
+			UI:        &config.UIConfig{AllowManage: boolPtr(true)},
+			Sync: &config.SyncConfig{
+				Role: "edge",
+				Primary: &config.SyncPrimaryConfig{
+					Tag: "tag:cairn-primary",
+				},
+				TagTTL:              "45s",
+				FallbackTagsOnError: true,
+			},
+		}
+		flags, visited, err := parseServeFlags(nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.UIAllowManage {
+			t.Fatal("expected edge UIAllowManage to be forced false")
+		}
+		if got.Sync == nil || got.Sync.Role != "edge" || got.Sync.EdgePrimaryTag != "tag:cairn-primary" || got.Sync.EdgePrimaryPort != config.DefaultSyncPort || got.Sync.EdgeTagTTL != 45*time.Second || !got.Sync.EdgeFallbackOnError {
+			t.Fatalf("unexpected edge sync runtime: %+v", got.Sync)
 		}
 	})
 }
@@ -324,11 +399,12 @@ func TestValidateSubcommand(t *testing.T) {
 	dir := t.TempDir()
 	validPath := filepath.Join(dir, "valid.yaml")
 	if err := os.WriteFile(validPath, []byte(`version: 1
+tailscale:
+  hostname: reg
 storage:
   memory: {}
 server:
-  tailscale:
-    hostname: reg
+  tailscale: {}
 auth:
   tailscale: {}
 `), 0o600); err != nil {
@@ -341,6 +417,29 @@ auth:
 	}
 	if !strings.Contains(stdout.String(), "storage=memory, server=tailscale, auth=tailscale") {
 		t.Fatalf("unexpected validate output: %q", stdout.String())
+	}
+
+	syncPath := filepath.Join(dir, "sync-edge.yaml")
+	if err := os.WriteFile(syncPath, []byte(`version: 1
+tailscale:
+  hostname: cairn-eu
+  ephemeral: true
+storage:
+  memory: {}
+sync:
+  role: edge
+  primary:
+    tag: tag:cairn-primary
+  tag_ttl: 30s
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := run([]string{"validate", "-config", syncPath}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("validate sync failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "storage=memory, server=http, auth=none, ui=true, upstreams=0, sync=edge") {
+		t.Fatalf("unexpected validate sync output: %q", stdout.String())
 	}
 
 	s3Path := filepath.Join(dir, "s3.yaml")
