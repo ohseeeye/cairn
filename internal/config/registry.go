@@ -77,8 +77,13 @@ func (cfg Config) Wrap(local oci.Registry, newCache CacheFactory) (oci.Registry,
 		if err != nil {
 			return nil, fmt.Errorf("upstream %s: open cache: %w", u.Name, err)
 		}
+		tagTTL, err := u.ParsedTagTTL()
+		if err != nil {
+			return nil, fmt.Errorf("upstream %s: %w", u.Name, err)
+		}
 		cached, err := ocimiddleware.Cache(client, cache, &ocimiddleware.CacheOptions{
 			CacheTags:           u.CacheTags,
+			TagTTL:              tagTTL,
 			FallbackTagsOnError: u.FallbackTagsOnError,
 			OnError: func(err error) {
 				slog.Warn("upstream cache", "upstream", u.Name, "error", err)

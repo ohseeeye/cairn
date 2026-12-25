@@ -113,9 +113,10 @@ func TestBasicAuthAllowedWithTailscaleServer(t *testing.T) {
 	}
 	cfgPath := filepath.Join(t.TempDir(), "registry.yaml")
 	writeFile(t, cfgPath, fmt.Sprintf(`version: 1
+tailscale:
+  hostname: reg
 server:
-  tailscale:
-    hostname: reg
+  tailscale: {}
 auth:
   basic:
     users:

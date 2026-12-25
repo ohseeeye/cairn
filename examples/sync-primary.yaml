@@ -1,0 +1,65 @@
+# Example configuration for a Primary Cairn registry backed by S3, serving
+# regional HTTP clients while exposing a private Tailscale sync listener for
+# read-only Edge caches.
+version: 1
+
+tailscale:
+  hostname: cairn-us-east
+  state_dir: /data/tsnet
+  auth_key_file: /run/secrets/ts-authkey
+  ephemeral: false
+
+storage:
+  s3:
+    bucket: cairn-primary-us-east-1
+    region: us-east-1
+    prefix: cairn
+    redirect_ttl: 5m
+
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:5000
+  # Or serve clients over Tailscale too (reusing the same tsnet node):
+  # tailscale:
+  #   tls: true
+  #   listen: ":443"
+
+auth:
+  basic:
+    htpasswd_file: /run/secrets/htpasswd
+
+upstreams:
+  - name: dockerhub
+    match: ["library/**"]
+    host: registry-1.docker.io
+    tag_ttl: 5m
+    fallback_tags_on_error: true
+
+sync:
+  role: primary
+  tailscale:
+    # Dedicated tsnet-only sync listener (default ":9090", plain HTTP inside WireGuard).
+    listen: ":9090"
+    capability: ohseeeye.dev/cap/cairn-sync
+
+# Example Tailscale ACL policy allowing tagged Edge nodes to pull from Primary:
+#
+# {
+#   "tagOwners": {
+#     "tag:cairn-primary": ["autogroup:admin"],
+#     "tag:cairn-edge": ["autogroup:admin"]
+#   },
+#   "grants": [
+#     {
+#       "src": ["tag:cairn-edge"],
+#       "dst": ["tag:cairn-primary"],
+#       "ip": ["tcp:9090"],
+#       "app": {
+#         "ohseeeye.dev/cap/cairn-sync": [
+#           { "role": "edge" }
+#         ]
+#       }
+#     }
+#   ]
+# }

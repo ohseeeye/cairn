@@ -1,0 +1,34 @@
+# Example configuration for a read-only Regional Edge Cairn cache pulling from
+# Primary peers discovered over Tailscale.
+version: 1
+
+tailscale:
+  hostname: cairn-eu-west
+  ephemeral: true
+  auth_key_file: /run/secrets/ts-authkey
+
+storage:
+  s3:
+    bucket: cairn-cache-eu-west-1
+    region: eu-west-1
+    prefix: cairn
+    redirect_ttl: 5m
+  # Or local SQLite cache storage:
+  # sqlite:
+  #   dir: /data
+
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:5000
+
+sync:
+  role: edge
+  primary:
+    # Auto-discover all online Primary replicas carrying this Tailscale ACL tag.
+    tag: tag:cairn-primary
+    port: 9090
+    # Or target a single static host on the tailnet instead of tag discovery:
+    # host: cairn-us-east.tailnet.ts.net:9090
+  tag_ttl: 30s
+  fallback_tags_on_error: true

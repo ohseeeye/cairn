@@ -13,22 +13,41 @@ import (
 	"tailscale.com/tsnet"
 )
 
-// ServerOptions holds resolved runtime parameters for starting a tsnet node.
-type ServerOptions struct {
+// NodeOptions holds resolved runtime parameters for starting a shared tsnet node.
+type NodeOptions struct {
 	Hostname   string
 	StateDir   string
 	AuthKey    string
 	ControlURL string
 	Ephemeral  bool
-	TLS        bool
-	Listen     string
 }
 
-// Node bundles a running tsnet server, its listener, and its local client.
+// Node bundles a running tsnet server and its local client. A single Node may
+// host client-facing listeners, internal sync listeners, and outbound peer
+// dials concurrently.
 type Node struct {
 	Server      *tsnet.Server
-	Listener    net.Listener
 	LocalClient *local.Client
+}
+
+// Listen opens a tailnet-only TCP listener on addr, using automatic Tailscale
+// HTTPS certificates when useTLS is true.
+func (n *Node) Listen(addr string, useTLS bool) (net.Listener, error) {
+	if n == nil || n.Server == nil {
+		return nil, errors.New("tailscale node is not running")
+	}
+	if useTLS {
+		return n.Server.ListenTLS("tcp", addr)
+	}
+	return n.Server.Listen("tcp", addr)
+}
+
+// DialContext dials an address on the tailnet through the tsnet server.
+func (n *Node) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if n == nil || n.Server == nil {
+		return nil, errors.New("tailscale node is not running")
+	}
+	return n.Server.Dial(ctx, network, addr)
 }
 
 // Close shuts down the tsnet server.
@@ -39,9 +58,9 @@ func (n *Node) Close() error {
 	return n.Server.Close()
 }
 
-// Start brings up a tailnet-only tsnet node and returns a listener bound solely
-// to the tailnet along with its LocalClient for WhoIs queries.
-func Start(ctx context.Context, opts ServerOptions, logger *slog.Logger) (*Node, error) {
+// Start brings up a tailnet-only tsnet node and returns the running Node with
+// its LocalClient for WhoIs and peer discovery queries.
+func Start(ctx context.Context, opts NodeOptions, logger *slog.Logger) (*Node, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -94,28 +113,15 @@ func Start(ctx context.Context, opts ServerOptions, logger *slog.Logger) (*Node,
 	logger.Info("tailscale node ready",
 		"hostname", opts.Hostname,
 		"dns_name", dnsName,
-		"ips", ips,
-		"tls", opts.TLS,
-		"listen", opts.Listen)
+		"ips", ips)
 
 	lc, err := tsSrv.LocalClient()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("tailscale local client: %w", err), tsSrv.Close())
 	}
 
-	var listener net.Listener
-	if opts.TLS {
-		listener, err = tsSrv.ListenTLS("tcp", opts.Listen)
-	} else {
-		listener, err = tsSrv.Listen("tcp", opts.Listen)
-	}
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("tsnet listen: %w", err), tsSrv.Close())
-	}
-
 	return &Node{
 		Server:      tsSrv,
-		Listener:    listener,
 		LocalClient: lc,
 	}, nil
 }
