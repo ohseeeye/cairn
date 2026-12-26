@@ -9,11 +9,9 @@ import (
 )
 
 // AuthConfig configures optional authentication for /v2 and the web UI.
-// At most one of Basic or Tailscale may be configured; omitting auth leaves the
-// registry open to anyone who can reach its listener.
+// Omitting auth leaves the registry open to anyone who can reach its listener.
 type AuthConfig struct {
-	Basic     *BasicAuthConfig     `yaml:"basic"`
-	Tailscale *TailscaleAuthConfig `yaml:"tailscale"`
+	Basic *BasicAuthConfig `yaml:"basic"`
 }
 
 type BasicAuthConfig struct {
@@ -27,31 +25,11 @@ type UserConfig struct {
 	PasswordHash string `yaml:"password_hash"`
 }
 
-// TailscaleAuthConfig enables fail-closed Tailscale ACL capability enforcement
-// via WhoIs. Requires server.tailscale to be configured.
-type TailscaleAuthConfig struct {
-	Capability string `yaml:"capability"`
-}
-
-func validateAuth(cfg *AuthConfig, hasTailscaleServer bool) error {
-	if cfg.Basic != nil && cfg.Tailscale != nil {
-		return errors.New("auth: configure at most one of basic or tailscale")
+func validateAuth(cfg *AuthConfig) error {
+	if cfg.Basic == nil {
+		return errors.New("auth: configure basic")
 	}
-	if cfg.Basic == nil && cfg.Tailscale == nil {
-		return errors.New("auth: configure one of basic or tailscale")
-	}
-	if cfg.Basic != nil {
-		return validateBasicAuth(cfg.Basic)
-	}
-	if !hasTailscaleServer {
-		return errors.New("auth.tailscale requires server.tailscale")
-	}
-	if cfg.Tailscale.Capability != "" {
-		if err := ValidateTailscaleCapability(cfg.Tailscale.Capability); err != nil {
-			return fmt.Errorf("auth.tailscale: %w", err)
-		}
-	}
-	return nil
+	return validateBasicAuth(cfg.Basic)
 }
 
 func validateBasicAuth(cfg *BasicAuthConfig) error {

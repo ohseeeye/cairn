@@ -34,9 +34,7 @@ func TestResolveRuntimeSettingsDefaults(t *testing.T) {
 		got.HTTPListen != config.DefaultHTTPListen ||
 		got.ShutdownTimeout != config.DefaultShutdownTimeout ||
 		!got.UIEnabled ||
-		!got.UIAllowManage ||
-		got.Tailscale != nil ||
-		got.EnforceTSCaps {
+		!got.UIAllowManage {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 }
@@ -89,128 +87,6 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 	if got.Storage != "memory" || got.HTTPListen != "127.0.0.1:9000" || got.ShutdownTimeout != 10*time.Second || !got.UIEnabled || !got.UIAllowManage {
 		t.Fatalf("unexpected CLI-overridden settings: %+v", got)
 	}
-}
-
-func TestResolveRuntimeSettingsTailscale(t *testing.T) {
-	dir := t.TempDir()
-	keyPath := filepath.Join(dir, "authkey")
-	if err := os.WriteFile(keyPath, []byte("tskey-from-file\r\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Run("sqlite default state dir and capability enforcement", func(t *testing.T) {
-		cfg := config.Config{
-			Version: 1,
-			Storage: &config.StorageConfig{
-				SQLite: &config.SQLiteStorageConfig{Dir: "/var/lib/registry"},
-			},
-			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{
-					Hostname:    "corp-reg",
-					AuthKeyFile: keyPath,
-					ControlURL:  "https://headscale.example.com",
-					Ephemeral:   true,
-				},
-			},
-			Auth: &config.AuthConfig{
-				Tailscale: &config.TailscaleAuthConfig{},
-			},
-		}
-		flags, visited, err := parseServeFlags(nil, io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(map[string]string{
-			"TS_AUTHKEY": "tskey-from-env",
-		}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Tailscale == nil {
-			t.Fatal("expected Tailscale options")
-		}
-		ts := got.Tailscale
-		if ts.Hostname != "corp-reg" ||
-			ts.StateDir != filepath.Join("/var/lib/registry", "tsnet") ||
-			ts.AuthKey != "tskey-from-file" ||
-			ts.ControlURL != "https://headscale.example.com" ||
-			!ts.Ephemeral ||
-			!ts.TLS ||
-			ts.Listen != ":443" {
-			t.Fatalf("unexpected tailscale options: %+v", ts)
-		}
-		if !got.EnforceTSCaps || got.TailscaleCapKey != config.DefaultTailscaleCapability {
-			t.Fatalf("unexpected tailscale auth settings: enforce=%t cap=%q", got.EnforceTSCaps, got.TailscaleCapKey)
-		}
-	})
-
-	t.Run("memory storage defaults tsnet state dir and plain HTTP port", func(t *testing.T) {
-		cfg := config.Config{
-			Version: 1,
-			Storage: &config.StorageConfig{Memory: &config.MemoryStorageConfig{}},
-			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{
-					TLS: boolPtr(false),
-				},
-			},
-		}
-		flags, visited, err := parseServeFlags(nil, io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(map[string]string{
-			"TS_AUTHKEY": "tskey-from-env",
-		}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Tailscale == nil {
-			t.Fatal("expected Tailscale options")
-		}
-		if got.Tailscale.StateDir != "./tsnet" || got.Tailscale.Listen != ":80" || got.Tailscale.TLS || got.Tailscale.AuthKey != "tskey-from-env" || got.EnforceTSCaps {
-			t.Fatalf("unexpected memory+tailscale options: %+v (enforce=%t)", got.Tailscale, got.EnforceTSCaps)
-		}
-	})
-
-	t.Run("CLI -listen overrides tailscale listen", func(t *testing.T) {
-		cfg := config.Config{
-			Version: 1,
-			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{Listen: ":443"},
-			},
-		}
-		flags, visited, err := parseServeFlags([]string{"-listen", ":8443"}, io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Tailscale.Listen != ":8443" {
-			t.Fatalf("listen = %q; want :8443", got.Tailscale.Listen)
-		}
-	})
-
-	t.Run("empty auth key file fails", func(t *testing.T) {
-		emptyKey := filepath.Join(dir, "empty")
-		if err := os.WriteFile(emptyKey, []byte("  \n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg := config.Config{
-			Version: 1,
-			Server: &config.ServerConfig{
-				Tailscale: &config.TailscaleServerConfig{AuthKeyFile: emptyKey},
-			},
-		}
-		flags, visited, err := parseServeFlags(nil, io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := resolveRuntimeSettings(flags, visited, cfg, envMap(nil)); err == nil || !strings.Contains(err.Error(), "auth key file is empty") {
-			t.Fatalf("got %v; want empty auth key file error", err)
-		}
-	})
 }
 
 func TestResolveRuntimeSettingsValidationErrors(t *testing.T) {
@@ -327,10 +203,11 @@ func TestValidateSubcommand(t *testing.T) {
 storage:
   memory: {}
 server:
-  tailscale:
-    hostname: reg
+  http:
+    listen: 127.0.0.1:5000
 auth:
-  tailscale: {}
+  basic:
+    htpasswd_file: htpasswd
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +216,7 @@ auth:
 	if err := run([]string{"validate", "-config", validPath}, strings.NewReader(""), &stdout, &stderr); err != nil {
 		t.Fatalf("validate failed: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "storage=memory, server=tailscale, auth=tailscale") {
+	if !strings.Contains(stdout.String(), "storage=memory, server=http, auth=basic") {
 		t.Fatalf("unexpected validate output: %q", stdout.String())
 	}
 
@@ -361,7 +238,7 @@ storage:
 	}
 
 	invalidPath := filepath.Join(dir, "invalid.yaml")
-	if err := os.WriteFile(invalidPath, []byte("version: 1\nauth:\n  tailscale: {}\n"), 0o600); err != nil {
+	if err := os.WriteFile(invalidPath, []byte("version: 1\nauth: {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := run([]string{"validate", "-config", invalidPath}, strings.NewReader(""), &stdout, &stderr); err == nil {

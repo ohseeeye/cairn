@@ -12,13 +12,14 @@ storage:
   #   bucket: my-cairn-registry
   #   region: us-east-1
 
-# Network listener: configure at most one of http or tailscale (default: http on 127.0.0.1:5000).
+# Network listener (default: HTTP on 127.0.0.1:5000).
+# Put a reverse proxy (for example Caddy) in front for TLS or private tailnet exposure.
 server:
   shutdown_timeout: 30s
   http:
     listen: 0.0.0.0:5000
 
-# Optional authentication: configure at most one of basic or tailscale.
+# Optional HTTP Basic authentication.
 # Omit auth entirely to leave the registry open to anyone who can reach it.
 # auth:
 #   basic:
