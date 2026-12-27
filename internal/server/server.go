@@ -28,6 +28,10 @@ type Options struct {
 	// UIHandler, when non-nil, serves remaining non-/v2, non-/pkg HTTP requests
 	// (for example ociui).
 	UIHandler http.Handler
+
+	// ReadyCheck, when non-nil, is invoked by GET/HEAD /readyz to verify storage
+	// readiness (for example a SQLite ping). Returning a non-nil error yields 503.
+	ReadyCheck func(context.Context) error
 }
 
 func ValidateTimeout(timeout time.Duration) error {
@@ -45,12 +49,22 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts == nil || (opts.UIHandler == nil && opts.PackagesHandler == nil) {
-		return ociHandler, nil
+	var pkgHandler, uiHandler http.Handler
+	var readyCheck func(context.Context) error
+	if opts != nil {
+		pkgHandler = opts.PackagesHandler
+		uiHandler = opts.UIHandler
+		readyCheck = opts.ReadyCheck
 	}
-	pkgHandler := opts.PackagesHandler
-	uiHandler := opts.UIHandler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			serveHealth(w, r, nil)
+			return
+		case "/readyz":
+			serveHealth(w, r, readyCheck)
+			return
+		}
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
 			ociHandler.ServeHTTP(w, r)
 			return
@@ -65,6 +79,29 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 		}
 		http.NotFound(w, r)
 	}), nil
+}
+
+func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if check != nil {
+		if err := check(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`{"status":"unready"}` + "\n"))
+			}
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
+	}
 }
 
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil

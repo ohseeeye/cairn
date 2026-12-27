@@ -469,3 +469,39 @@ func TestHandlerPackagesRoutingCoexistsWithV2AndUI(t *testing.T) {
 		t.Fatalf("GET /example.com/acme/lib/go/tags/list = %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHealthzAndReadyzEndpoints(t *testing.T) {
+	var readyErr error
+	handler, err := newHandler(ocimem.New(), &Options{
+		ReadyCheck: func(context.Context) error { return readyErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "{\"status\":\"ok\"}\n" {
+			t.Fatalf("GET %s = %d %q", path, rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d len=%d", path, rec.Code, rec.Body.Len())
+		}
+	}
+
+	readyErr = errors.New("db unavailable")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unready GET /readyz = %d; want 503", rec.Code)
+	}
+	// /healthz remains 200 (liveness) even when /readyz is 503.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz during unready = %d; want 200", rec.Code)
+	}
+}

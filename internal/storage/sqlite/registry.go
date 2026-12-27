@@ -230,5 +230,17 @@ func addBlob(conn *sqlite.Conn, repo int64, desc oci.Descriptor) error {
 	if size != desc.Size {
 		return oci.ErrSizeInvalid
 	}
-	return execute(conn, "INSERT INTO repository_blob(repository_id,digest,created_at) VALUES (?,?,?) ON CONFLICT DO NOTHING", repo, desc.Digest.String(), now)
+	if err := execute(conn, "INSERT INTO repository_blob(repository_id,digest,created_at) VALUES (?,?,?) ON CONFLICT DO NOTHING", repo, desc.Digest.String(), now); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Ping verifies that the SQLite connection pool can execute a lightweight
+// read query (used by /readyz readiness probes).
+func (r *Registry) Ping(ctx context.Context) error {
+	return r.withConn(ctx, false, func(conn *sqlite.Conn) error {
+		_, err := integer(conn, "SELECT 1")
+		return err
+	})
 }

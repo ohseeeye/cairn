@@ -162,7 +162,7 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
 	}
 
-	reg, _, _, _, closeBackends, err := openRegistry(got, cfg)
+	reg, _, _, _, _, closeBackends, err := openRegistry(got, cfg)
 	if err != nil {
 		t.Fatalf("openRegistry(s3): %v", err)
 	}
@@ -277,11 +277,14 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		ExternalURL: "https://cairn.example.com",
 	}
 	cfg := config.Config{Version: 1}
-	reg, cat, man, newCache, closeBackends, err := openRegistry(rt, cfg)
+	reg, cat, man, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = closeBackends() }()
+	if readyCheck == nil || readyCheck(t.Context()) != nil {
+		t.Fatalf("expected working SQLite readyCheck")
+	}
 
 	router, err := buildPackageRouter(cfg, rt.ExternalURL, reg, cat, man, newCache, nil)
 	if err != nil {

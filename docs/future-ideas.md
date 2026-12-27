@@ -8,10 +8,10 @@ ideas. Items are checked off as they land.
 ## Hardening & Production Readiness
 
 - [x] **Stream package uploads & pull-through caches directly to the OCI blob store** — replace `io.ReadAll` RAM buffers and `/tmp` temp files with `oci.Registry.PushBlobChunked` (+ `GetBlobRange` / zero-copy `MountBlob` for ZIP-based Go/NuGet uploads) so Cairn runs cleanly in cloud containers with minimal RAM and no ephemeral disk.
-- [ ] **Enforce scoped permissions in `ociui`** — wrap the web UI's `oci.Registry` backend with a `Principal`-aware permission filter so `pull`-only users cannot see restricted repositories or trigger management/delete actions.
+- [x] **Enforce scoped permissions in `ociui`** — wrap the web UI's `oci.Registry` backend with a `Principal`-aware permission filter so `pull`-only users cannot see restricted repositories or trigger management/delete actions.
 - [ ] **Garbage collection for superseded `_index` manifests & unreferenced blobs** — CAS updates to package `_index` manifests and multi-file PyPI releases leave superseded manifests/blobs behind until swept; add a `cairn gc` command and/or optional background sweep.
 - [x] **Repeatable real-CLI E2E test suite & live upstream smoke tests** — check in a runnable Docker-based E2E harness (`scripts/e2e/`) testing real `go`, `npm`, `twine`/`pip`, `cargo`, and `dotnet` clients (both unauthenticated and scoped-auth) plus live pull-through checks against `proxy.golang.org`, `registry.npmjs.org`, `pypi.org/simple`, `index.crates.io`, and `api.nuget.org`.
-- [ ] **Operational basics** — `/healthz` / `/readyz` endpoints, structured HTTP access logging, and pull-through cache size limits / eviction policies.
+- [ ] **Operational basics** — `/healthz` and `/readyz` endpoints *(done)*; remaining: structured HTTP access logging and pull-through cache size limits / eviction policies.
 
 ---
 

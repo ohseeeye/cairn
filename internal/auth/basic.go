@@ -248,13 +248,53 @@ func (a *BasicAuthenticator) AllowsAnonymousPull() bool {
 
 // VerifyCredentials validates username and password against the configured user
 // set (or API tokens when username is "__token__"). It returns nil on success
-// and oci.ErrUnauthorized on failure, and can be passed directly to
-// ociui.Options.Authenticate.
+// and oci.ErrUnauthorized on failure.
 func (a *BasicAuthenticator) VerifyCredentials(_ context.Context, username, password string) error {
 	if _, ok := a.authenticateBasic(username, password); !ok {
 		return oci.ErrUnauthorized
 	}
 	return nil
+}
+
+// VerifyUserCredentials validates username and password strictly against
+// configured Basic users (excluding "__token__"), suitable for ociui login
+// where the session stores a username resolved via [PrincipalForUsername].
+func (a *BasicAuthenticator) VerifyUserCredentials(_ context.Context, username, password string) error {
+	u, exists := a.users[username]
+	if !exists {
+		_ = a.dummy.Verify(password)
+		return oci.ErrUnauthorized
+	}
+	if !u.verifier.Verify(password) {
+		return oci.ErrUnauthorized
+	}
+	return nil
+}
+
+// PrincipalForUsername returns the compiled [Principal] (with its configured
+// repository permissions) for a Basic user, or the anonymous principal when
+// username is empty and anonymous permissions are configured.
+func (a *BasicAuthenticator) PrincipalForUsername(username string) (Principal, bool) {
+	if username == "" {
+		if a.anonymous != nil {
+			return *a.anonymous, true
+		}
+		return Principal{}, false
+	}
+	u, exists := a.users[username]
+	if !exists {
+		return Principal{}, false
+	}
+	return Principal{
+		Username:    u.username,
+		FullAccess:  u.fullAccess,
+		Permissions: u.permissions,
+	}, true
+}
+
+// HasUsers reports whether at least one Basic user is configured.
+func (a *BasicAuthenticator) HasUsers() bool {
+	return len(a.users) > 0
 }
 
 func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {

@@ -241,7 +241,7 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	registry, catalog, manifests, newCache, closeBackends, err := openRegistry(rt, cfg)
+	registry, catalog, manifests, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		return err
 	}
@@ -256,6 +256,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 	srvOpts := &server.Options{
 		PackagesHandler: pkgRouter,
+		ReadyCheck:      readyCheck,
 	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
@@ -355,7 +356,7 @@ func buildPackageRouter(
 	}, modules...)
 }
 
-func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, config.CacheFactory, func() error, error) {
+func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, config.CacheFactory, func(context.Context) error, func() error, error) {
 	switch rt.Storage {
 	case "memory":
 		newCache := func(string) (oci.Registry, error) {
@@ -363,32 +364,32 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.
 		}
 		registry, err := cfg.Wrap(ocimem.New(), newCache)
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, err
 		}
-		return registry, nil, nil, newCache, func() error { return nil }, nil
+		return registry, nil, nil, newCache, nil, func() error { return nil }, nil
 
 	case "s3":
 		bucket, err := rt.S3.OpenBucket()
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, err
 		}
 		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
 		if err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
 		}
 		newCache := func(namespace string) (oci.Registry, error) {
 			return rt.S3.OpenRegistry(bucket, rt.S3.CachePrefix(namespace), true)
 		}
 		registry, err := cfg.Wrap(backend, newCache)
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, err
 		}
-		return registry, nil, nil, newCache, func() error { return nil }, nil
+		return registry, nil, nil, newCache, nil, func() error { return nil }, nil
 	}
 
 	backend, err := sqlite.New(rt.DataDir, nil)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
 	}
 	backends := []*sqlite.Registry{backend}
 	closeBackends := func() error {
@@ -409,9 +410,9 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.
 	}
 	registry, err := cfg.Wrap(backend, newCache)
 	if err != nil {
-		return nil, nil, nil, nil, nil, errors.Join(err, closeBackends())
+		return nil, nil, nil, nil, nil, nil, errors.Join(err, closeBackends())
 	}
-	return registry, backend, backend, newCache, closeBackends, nil
+	return registry, backend, backend, newCache, backend.Ping, closeBackends, nil
 }
 
 func buildBasicUIHandler(registry oci.Registry, allowManage bool, sessionTTL time.Duration, authenticator *auth.BasicAuthenticator) http.Handler {
@@ -420,9 +421,15 @@ func buildBasicUIHandler(registry oci.Registry, allowManage bool, sessionTTL tim
 		SessionTTL:  sessionTTL,
 	}
 	if authenticator != nil {
-		uiOpts.Authenticate = authenticator.VerifyCredentials
-		uiOpts.ContextWithUser = func(ctx context.Context, username string) context.Context {
-			return auth.WithPrincipal(ctx, auth.Principal{Username: username})
+		registry = authenticator.ScopeRegistry(registry)
+		if authenticator.HasUsers() {
+			uiOpts.Authenticate = authenticator.VerifyUserCredentials
+			uiOpts.ContextWithUser = func(ctx context.Context, username string) context.Context {
+				if p, ok := authenticator.PrincipalForUsername(username); ok {
+					return auth.WithPrincipal(ctx, p)
+				}
+				return ctx
+			}
 		}
 	}
 	return ociui.NewWithOptions(registry, uiOpts)

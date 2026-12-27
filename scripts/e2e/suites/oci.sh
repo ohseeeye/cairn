@@ -2,6 +2,10 @@
 set -eu
 [ -f /auth.env ] && . /auth.env
 
+# Health and readiness probes stay accessible regardless of auth configuration.
+curl -fsS http://cairn:5000/healthz | grep -q '"ok"'
+curl -fsS http://cairn:5000/readyz  | grep -q '"ok"'
+
 if [ "${AUTH_MODE:-0}" = "1" ]; then
   code="$(curl -s -o /dev/null -w '%{http_code}' http://cairn:5000/v2/)"
   test "$code" = "401"
