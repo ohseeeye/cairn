@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,7 +30,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/oci/pkg/ocidigest"
 	"github.com/ohseeeye/oci/pkg/ociref"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
@@ -218,43 +216,30 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	tmp, err := os.CreateTemp("", "cairn-gomod-*.zip")
-	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "gomod: create temp zip", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
 
-	dw, err := ocidigest.NewWriter(tmp, ocidigest.SHA256)
+	// Stream the module zip directly into the OCI blob store's staging repo
+	// (no /tmp file or full-archive RAM buffer), inspect go.mod via GetBlobRange,
+	// then zero-copy promote via MountBlob once repo & permissions are verified.
+	staged, err := packages.StreamBlob(r.Context(), h.deps.Registry, packages.StagingRepo, r.Body, packages.StreamOptions{
+		MaxBytes:    maxZipBytes,
+		MediaType:   MediaTypeZip,
+		RejectEmpty: true,
+	})
 	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, packages.ErrStreamEmpty):
+			http.Error(w, "empty upload body", http.StatusBadRequest)
+		case errors.Is(err, packages.ErrStreamTooLarge):
+			http.Error(w, "module zip exceeds maximum size", http.StatusRequestEntityTooLarge)
+		default:
+			http.Error(w, "failed to read upload body", http.StatusBadRequest)
+		}
 		return
 	}
-	n, err := io.Copy(dw, io.LimitReader(r.Body, maxZipBytes+1))
-	if err != nil {
-		http.Error(w, "failed to read upload body", http.StatusBadRequest)
-		return
-	}
-	if n == 0 {
-		http.Error(w, "empty upload body", http.StatusBadRequest)
-		return
-	}
-	if n > maxZipBytes {
-		http.Error(w, "module zip exceeds maximum size", http.StatusRequestEntityTooLarge)
-		return
-	}
-	zipDigest, err := dw.Digest()
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
+	defer packages.CleanupStagedBlob(r.Context(), h.deps.Registry, staged.Descriptor.Digest)
 
-	modPath, version, modBytes, err := inspectModuleZip(tmp, n)
+	ra := packages.NewBlobReaderAt(r.Context(), h.deps.Registry, packages.StagingRepo, staged.Descriptor.Digest, staged.Size)
+	modPath, version, modBytes, err := inspectModuleZip(ra, staged.Size)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -304,21 +289,12 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		"org.opencontainers.image.title": "go.mod",
 	}
 
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	zipDesc, err := h.deps.Registry.PushBlob(r.Context(), repo, oci.Descriptor{
-		MediaType: MediaTypeZip,
-		Digest:    zipDigest,
-		Size:      n,
-	}, tmp)
+	zipDesc, err := packages.PromoteStagedBlob(r.Context(), h.deps.Registry, staged.Descriptor, repo, MediaTypeZip)
 	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "gomod: push zip blob", "repo", repo, "error", err)
+		h.deps.Logger.ErrorContext(r.Context(), "gomod: promote zip blob", "repo", repo, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	zipDesc.MediaType = MediaTypeZip
 	zipDesc.Annotations = map[string]string{
 		"org.opencontainers.image.title": version + ".zip",
 	}

@@ -12,14 +12,13 @@ package pypi
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -354,27 +353,144 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			http.Error(w, "upload exceeds maximum size", http.StatusRequestEntityTooLarge)
-			return
-		}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+4<<20)
+
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
 		http.Error(w, "invalid multipart upload", http.StatusBadRequest)
 		return
 	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
+
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	fields := make(map[string]string)
+
+	var (
+		hasContent  bool
+		filename    string
+		directRepo  string
+		staged      bool
+		streamed    packages.StreamedBlob
+		contentType string
+	)
+	defer func() {
+		if staged && streamed.Descriptor.Digest != "" {
+			packages.CleanupStagedBlob(r.Context(), h.deps.Registry, streamed.Descriptor.Digest)
+		}
+	}()
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "upload exceeds maximum size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "invalid multipart upload", http.StatusBadRequest)
+			return
+		}
+
+		name := part.FormName()
+		if name == "content" {
+			if hasContent {
+				_ = part.Close()
+				http.Error(w, "multiple content parts are not supported", http.StatusBadRequest)
+				return
+			}
+			hasContent = true
+			filename = strings.TrimSpace(part.FileName())
+			if !isValidFilename(filename) {
+				_ = part.Close()
+				http.Error(w, fmt.Sprintf("invalid distribution filename %q", filename), http.StatusBadRequest)
+				return
+			}
+			contentType = mediaTypeForFilename(filename)
+
+			// Stream directly into the final repository when name+version arrived
+			// first (the standard twine/uv field ordering); otherwise stage into
+			// StagingRepo and zero-copy promote via MountBlob once fields finish.
+			targetRepo := packages.StagingRepo
+			if rawName := strings.TrimSpace(fields["name"]); rawName != "" {
+				if _, repo, repoErr := RepoForProject(rawName); repoErr == nil {
+					if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
+						_ = part.Close()
+						return
+					}
+					if existing, _, idxErr := h.loadIndex(r.Context(), h.deps.Registry, repo); idxErr != nil {
+						_ = part.Close()
+						h.deps.Logger.ErrorContext(r.Context(), "pypi: load index before upload", "repo", repo, "error", idxErr)
+						http.Error(w, "internal server error", http.StatusInternalServerError)
+						return
+					} else if existing != nil && indexHasFilename(existing, filename) {
+						_ = part.Close()
+						http.Error(w, "File already exists", http.StatusConflict)
+						return
+					}
+					targetRepo = repo
+					directRepo = repo
+				}
+			}
+			if targetRepo == packages.StagingRepo {
+				staged = true
+			}
+
+			streamed, err = packages.StreamBlob(r.Context(), h.deps.Registry, targetRepo, part, packages.StreamOptions{
+				MaxBytes:       maxFileBytes,
+				MediaType:      contentType,
+				RejectEmpty:    true,
+				ComputeMD5:     true,
+				ExpectedSHA256: fields["sha256_digest"],
+				ExpectedMD5:    fields["md5_digest"],
+			})
+			_ = part.Close()
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				switch {
+				case errors.As(err, &maxErr), errors.Is(err, packages.ErrStreamTooLarge):
+					http.Error(w, "uploaded file exceeds maximum size", http.StatusRequestEntityTooLarge)
+				case errors.Is(err, packages.ErrStreamEmpty):
+					http.Error(w, "uploaded file must not be empty", http.StatusBadRequest)
+				case errors.Is(err, packages.ErrDigestMismatch):
+					http.Error(w, err.Error(), http.StatusBadRequest)
+				default:
+					h.deps.Logger.ErrorContext(r.Context(), "pypi: stream distribution blob", "repo", targetRepo, "file", filename, "error", err)
+					http.Error(w, "internal server error", http.StatusInternalServerError)
+				}
+				return
+			}
+			continue
+		}
+
+		// Regular form field.
+		limit := int64(64 << 10)
+		if name == "description" {
+			limit = 4 << 20
+		}
+		val, readErr := io.ReadAll(io.LimitReader(part, limit+1))
+		_ = part.Close()
+		if readErr != nil {
+			http.Error(w, "invalid multipart upload", http.StatusBadRequest)
+			return
+		}
+		if int64(len(val)) <= limit {
+			fields[name] = string(val)
+		}
 	}
 
-	if action := strings.TrimSpace(r.FormValue(":action")); action != "" && action != "file_upload" {
+	if action := strings.TrimSpace(fields[":action"]); action != "" && action != "file_upload" {
 		http.Error(w, fmt.Sprintf("unsupported :action %q", action), http.StatusBadRequest)
 		return
 	}
+	if !hasContent {
+		http.Error(w, "missing content file part", http.StatusBadRequest)
+		return
+	}
 
-	rawName := strings.TrimSpace(r.FormValue("name"))
-	version := strings.TrimSpace(r.FormValue("version"))
+	rawName := strings.TrimSpace(fields["name"])
+	version := strings.TrimSpace(fields["version"])
 	if rawName == "" || version == "" {
 		http.Error(w, "missing required name or version field", http.StatusBadRequest)
 		return
@@ -384,8 +500,10 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
-		return
+	if directRepo != repo {
+		if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
+			return
+		}
 	}
 	if strings.HasPrefix(version, "_") || strings.ContainsAny(version, "/\\ \t\r\n") {
 		http.Error(w, fmt.Sprintf("invalid version %q", version), http.StatusBadRequest)
@@ -397,81 +515,56 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filePart, fileHeader, err := r.FormFile("content")
-	if err != nil {
-		http.Error(w, "missing content file part", http.StatusBadRequest)
-		return
-	}
-	defer filePart.Close()
-
-	filename := strings.TrimSpace(fileHeader.Filename)
-	if !isValidFilename(filename) {
-		http.Error(w, fmt.Sprintf("invalid distribution filename %q", filename), http.StatusBadRequest)
-		return
-	}
-
-	fileBytes, err := io.ReadAll(io.LimitReader(filePart, maxFileBytes+1))
-	if err != nil {
-		http.Error(w, "failed to read uploaded file", http.StatusBadRequest)
-		return
-	}
-	if int64(len(fileBytes)) > maxFileBytes {
-		http.Error(w, "uploaded file exceeds maximum size", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if len(fileBytes) == 0 {
-		http.Error(w, "uploaded file must not be empty", http.StatusBadRequest)
-		return
-	}
-
-	shaSum := sha256.Sum256(fileBytes)
-	shaHex := hex.EncodeToString(shaSum[:])
-	md5Sum := md5.Sum(fileBytes)
-	md5Hex := hex.EncodeToString(md5Sum[:])
-
-	if wantSHA := strings.ToLower(strings.TrimSpace(r.FormValue("sha256_digest"))); wantSHA != "" && wantSHA != shaHex {
+	// Verify digest fields in case they appeared after the content part.
+	if wantSHA := strings.ToLower(strings.TrimSpace(fields["sha256_digest"])); wantSHA != "" && wantSHA != streamed.SHA256 {
+		if directRepo != "" {
+			_ = h.deps.Registry.DeleteBlob(context.WithoutCancel(r.Context()), directRepo, streamed.Descriptor.Digest)
+		}
 		http.Error(w, "sha256_digest mismatch", http.StatusBadRequest)
 		return
 	}
-	if wantMD5 := strings.ToLower(strings.TrimSpace(r.FormValue("md5_digest"))); wantMD5 != "" && wantMD5 != md5Hex {
+	if wantMD5 := strings.ToLower(strings.TrimSpace(fields["md5_digest"])); wantMD5 != "" && wantMD5 != streamed.MD5 {
+		if directRepo != "" {
+			_ = h.deps.Registry.DeleteBlob(context.WithoutCancel(r.Context()), directRepo, streamed.Descriptor.Digest)
+		}
 		http.Error(w, "md5_digest mismatch", http.StatusBadRequest)
 		return
 	}
 
-	// Fast-path duplicate check before uploading blob.
-	if existing, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo); err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "pypi: load index before upload", "repo", repo, "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	} else if existing != nil && indexHasFilename(existing, filename) {
-		http.Error(w, "File already exists", http.StatusConflict)
-		return
+	blobDesc := streamed.Descriptor
+	if staged {
+		if existing, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo); err != nil {
+			h.deps.Logger.ErrorContext(r.Context(), "pypi: load index before promote", "repo", repo, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		} else if existing != nil && indexHasFilename(existing, filename) {
+			http.Error(w, "File already exists", http.StatusConflict)
+			return
+		}
+		blobDesc, err = packages.PromoteStagedBlob(r.Context(), h.deps.Registry, streamed.Descriptor, repo, contentType)
+		if err != nil {
+			h.deps.Logger.ErrorContext(r.Context(), "pypi: promote staged blob", "repo", repo, "file", filename, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
 
-	mediaType := mediaTypeForFilename(filename)
-	fileType := strings.TrimSpace(r.FormValue("filetype"))
+	fileType := strings.TrimSpace(fields["filetype"])
 	if fileType == "" {
 		fileType = defaultFileTypeForFilename(filename)
 	}
-	pyVersion := strings.TrimSpace(r.FormValue("pyversion"))
-	requiresPython := strings.TrimSpace(r.FormValue("requires_python"))
+	pyVersion := strings.TrimSpace(fields["pyversion"])
+	requiresPython := strings.TrimSpace(fields["requires_python"])
 	now := time.Now().UTC().Truncate(time.Second)
-
-	blobDesc, err := packages.PushBytesBlob(r.Context(), h.deps.Registry, repo, mediaType, fileBytes)
-	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "pypi: push distribution blob", "repo", repo, "file", filename, "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
 
 	entry := indexedFile{
 		Filename:       filename,
 		Version:        version,
-		MediaType:      mediaType,
+		MediaType:      contentType,
 		Digest:         blobDesc.Digest,
 		Size:           blobDesc.Size,
-		SHA256:         shaHex,
-		MD5:            md5Hex,
+		SHA256:         streamed.SHA256,
+		MD5:            streamed.MD5,
 		FileType:       fileType,
 		PyVersion:      pyVersion,
 		RequiresPython: requiresPython,
@@ -482,13 +575,13 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		Name:                   rawName,
 		Normalized:             norm,
 		Version:                version,
-		MetadataVersion:        strings.TrimSpace(r.FormValue("metadata_version")),
-		Summary:                strings.TrimSpace(r.FormValue("summary")),
-		Description:            r.FormValue("description"),
-		DescriptionContentType: strings.TrimSpace(r.FormValue("description_content_type")),
-		Author:                 strings.TrimSpace(r.FormValue("author")),
-		License:                strings.TrimSpace(r.FormValue("license")),
-		HomePage:               strings.TrimSpace(r.FormValue("home_page")),
+		MetadataVersion:        strings.TrimSpace(fields["metadata_version"]),
+		Summary:                strings.TrimSpace(fields["summary"]),
+		Description:            fields["description"],
+		DescriptionContentType: strings.TrimSpace(fields["description_content_type"]),
+		Author:                 strings.TrimSpace(fields["author"]),
+		License:                strings.TrimSpace(fields["license"]),
+		HomePage:               strings.TrimSpace(fields["home_page"]),
 		RequiresPython:         requiresPython,
 	}
 

@@ -159,8 +159,9 @@ func TestHostedPublishIndexDownloadYankSearch(t *testing.T) {
 		t.Fatalf("spelling collision = %d; want 409", rec.Code)
 	}
 
-	// 5. Trailing garbage after .crate payload is rejected with 400.
-	badBody := append(append([]byte(nil), pubV1...), 'X')
+	// 5. Trailing garbage after .crate payload on a fresh version is rejected with 400.
+	pubV11 := buildPublishBody(t, map[string]any{"name": "acme_sdk", "vers": "0.1.1"}, []byte("fresh-crate"))
+	badBody := append(append([]byte(nil), pubV11...), 'X')
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://127.0.0.1:5000/pkg/cargo/api/v1/crates/new", bytes.NewReader(badBody)))
 	if rec.Code != http.StatusBadRequest {

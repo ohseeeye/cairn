@@ -311,6 +311,32 @@ func TestHostedUploadMultiArtifactSimpleIndexAndDownload(t *testing.T) {
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), wheelData) {
 		t.Fatalf("GET wheel = %d body=%q", rec.Code, rec.Body.String())
 	}
+
+	// 11. Out-of-order multipart upload (content part BEFORE name/version) streams via StagingRepo + MountBlob.
+	var oooBuf bytes.Buffer
+	mw := multipart.NewWriter(&oooBuf)
+	oooData := []byte("out-of-order-wheel-bytes")
+	fw, err := mw.CreateFormFile("content", "acme_sdk-1.2.5-py3-none-any.whl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(oooData)
+	_ = mw.WriteField("name", "acme-sdk")
+	_ = mw.WriteField("version", "1.2.5")
+	_ = mw.WriteField("sha256_digest", sha256Hex(oooData))
+	_ = mw.Close()
+	oooReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5000/pkg/pypi/", &oooBuf)
+	oooReq.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, oooReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("out-of-order upload = %d (%s); want 200", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000/pkg/pypi/packages/acme-sdk/acme_sdk-1.2.5-py3-none-any.whl", nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), oooData) {
+		t.Fatalf("GET out-of-order wheel = %d body=%q", rec.Code, rec.Body.String())
+	}
 }
 
 func TestBasicAuthEnforcement(t *testing.T) {

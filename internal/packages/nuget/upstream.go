@@ -227,13 +227,15 @@ func (h *handler) fillPackageFromUpstream(ctx context.Context, u *packages.Upstr
 		url.PathEscape(lowerID),
 		url.PathEscape(lowerVer),
 	)
-	nupkgBytes, err := fetchUpstreamBytes(ctx, u, targetURL, maxNupkgBytes)
+	streamed, err := streamUpstreamNupkg(ctx, u, targetURL, repo, maxNupkgBytes)
 	if err != nil {
 		return err
 	}
 
-	nuspecBytes, meta, err := extractNuspec(nupkgBytes)
+	ra := packages.NewBlobReaderAt(ctx, u.Cache, repo, streamed.Descriptor.Digest, streamed.Size)
+	nuspecBytes, meta, err := extractNuspecFromReaderAt(ra, streamed.Size)
 	if err != nil {
+		_ = u.Cache.DeleteBlob(context.WithoutCancel(ctx), repo, streamed.Descriptor.Digest)
 		return fmt.Errorf("upstream nupkg %s %s invalid: %w", lowerID, lowerVer, err)
 	}
 
@@ -241,10 +243,7 @@ func (h *handler) fillPackageFromUpstream(ctx context.Context, u *packages.Upstr
 	if err != nil {
 		return err
 	}
-	nupkgDesc, err := packages.PushBytesBlob(ctx, u.Cache, repo, MediaTypeNupkg, nupkgBytes)
-	if err != nil {
-		return err
-	}
+	nupkgDesc := streamed.Descriptor
 	nupkgDesc.Annotations = map[string]string{
 		"org.opencontainers.image.title": fmt.Sprintf("%s.%s.nupkg", lowerID, lowerVer),
 	}
@@ -345,6 +344,29 @@ func rewriteNode(node any, upstreamFlat, upstreamReg, cairnFlat, cairnReg string
 			rewriteNode(elem, upstreamFlat, upstreamReg, cairnFlat, cairnReg)
 		}
 	}
+}
+
+func streamUpstreamNupkg(ctx context.Context, u *packages.Upstream, targetURL, repo string, maxBytes int64) (packages.StreamedBlob, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return packages.StreamedBlob{}, err
+	}
+	resp, err := u.Client.Do(req)
+	if err != nil {
+		return packages.StreamedBlob{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
+	}
+	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		MaxBytes:    maxBytes,
+		MediaType:   MediaTypeNupkg,
+		RejectEmpty: true,
+	})
 }
 
 func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {

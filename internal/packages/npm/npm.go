@@ -13,9 +13,7 @@ package npm
 
 import (
 	"context"
-	"crypto/sha1"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -302,21 +300,6 @@ func writeNPMError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-type publishPayload struct {
-	Name        string                       `json:"name"`
-	Description string                       `json:"description"`
-	Readme      string                       `json:"readme"`
-	DistTags    map[string]string            `json:"dist-tags"`
-	Versions    map[string]map[string]any    `json:"versions"`
-	Attachments map[string]publishAttachment `json:"_attachments"`
-}
-
-type publishAttachment struct {
-	ContentType string `json:"content_type"`
-	Data        string `json:"data"`
-	Length      int64  `json:"length"`
-}
-
 func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName string) {
 	repo, err := RepoForPackage(pkgName)
 	if err != nil {
@@ -327,19 +310,19 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxPublishBody+1))
+	payload, err := parseAndStreamPublishPayload(r.Context(), h.deps.Registry, repo, r.Body, maxPublishBody, maxTarballBytes)
 	if err != nil {
-		writeNPMError(w, http.StatusBadRequest, "failed to read publish payload")
-		return
-	}
-	if int64(len(rawBody)) > maxPublishBody {
-		writeNPMError(w, http.StatusRequestEntityTooLarge, "publish payload exceeds maximum size")
-		return
-	}
-
-	var payload publishPayload
-	if err := json.Unmarshal(rawBody, &payload); err != nil {
-		writeNPMError(w, http.StatusBadRequest, "invalid JSON publish payload")
+		switch {
+		case errors.Is(err, errBodyTooLarge), errors.Is(err, packages.ErrStreamTooLarge):
+			writeNPMError(w, http.StatusRequestEntityTooLarge, "publish payload exceeds maximum size")
+		case errors.Is(err, errInvalidBase64):
+			writeNPMError(w, http.StatusBadRequest, "invalid base64 attachment")
+		case errors.Is(err, errInvalidJSON):
+			writeNPMError(w, http.StatusBadRequest, "invalid JSON publish payload")
+		default:
+			h.deps.Logger.ErrorContext(r.Context(), "npm: stream publish payload", "repo", repo, "error", err)
+			writeNPMError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
 	if payload.Name != "" && payload.Name != pkgName {
@@ -386,31 +369,14 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 		}
 
 		tarballName, att, ok := selectAttachment(pkgName, version, payload.Attachments)
-		if !ok {
+		if !ok || !att.HasData {
 			writeNPMError(w, http.StatusBadRequest, fmt.Sprintf("missing tarball attachment for version %s", version))
 			return
 		}
-		tgzBytes, err := base64.StdEncoding.DecodeString(att.Data)
-		if err != nil {
-			writeNPMError(w, http.StatusBadRequest, fmt.Sprintf("invalid base64 attachment for %s", version))
-			return
-		}
-		if int64(len(tgzBytes)) > maxTarballBytes {
-			writeNPMError(w, http.StatusRequestEntityTooLarge, "tarball exceeds maximum size")
-			return
-		}
 
-		sha1Sum := sha1.Sum(tgzBytes)
-		shasum := hex.EncodeToString(sha1Sum[:])
-		sha512Sum := sha512.Sum512(tgzBytes)
-		integrity := "sha512-" + base64.StdEncoding.EncodeToString(sha512Sum[:])
-
-		tarDesc, err := packages.PushBytesBlob(r.Context(), h.deps.Registry, repo, MediaTypeTarball, tgzBytes)
-		if err != nil {
-			h.deps.Logger.ErrorContext(r.Context(), "npm: push tarball blob", "repo", repo, "version", version, "error", err)
-			writeNPMError(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
+		shasum := att.Blob.SHA1
+		integrity := "sha512-" + base64.StdEncoding.EncodeToString(att.Blob.SHA512)
+		tarDesc := att.Blob.Descriptor
 		tarDesc.Annotations = map[string]string{
 			"org.opencontainers.image.title": tarballName,
 			AnnotationShasum:                 shasum,
@@ -544,7 +510,7 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": pkgName})
 }
 
-func selectAttachment(pkgName, version string, attachments map[string]publishAttachment) (string, publishAttachment, bool) {
+func selectAttachment(pkgName, version string, attachments map[string]streamedAttachment) (string, streamedAttachment, bool) {
 	shortName := pkgName
 	if _, unscoped, ok := strings.Cut(pkgName, "/"); ok {
 		shortName = unscoped
@@ -561,7 +527,7 @@ func selectAttachment(pkgName, version string, attachments map[string]publishAtt
 			return wantFilename, att, true
 		}
 	}
-	return "", publishAttachment{}, false
+	return "", streamedAttachment{}, false
 }
 
 func cloneMap(in map[string]any) map[string]any {

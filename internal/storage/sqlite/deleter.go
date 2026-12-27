@@ -98,3 +98,23 @@ func (r *Registry) DeleteTag(ctx context.Context, repo, tag string) error {
 		return execute(conn, "DELETE FROM tag WHERE repository_id=? AND name=?", id, tag)
 	})
 }
+
+// PruneEmptyRepository removes repo from the repository table when it has no
+// remaining blobs, manifests, tags, or active upload sessions.
+func (r *Registry) PruneEmptyRepository(ctx context.Context, repo string) error {
+	return r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		id, err := repository(conn, repo, false)
+		if err != nil {
+			return nil
+		}
+		n, err := integer(conn, `SELECT
+			(SELECT count(*) FROM repository_blob WHERE repository_id=?) +
+			(SELECT count(*) FROM manifests WHERE repository_id=?) +
+			(SELECT count(*) FROM tag WHERE repository_id=?) +
+			(SELECT count(*) FROM upload WHERE repository_id=?)`, id, id, id, id)
+		if err != nil || n > 0 {
+			return err
+		}
+		return execute(conn, "DELETE FROM repository WHERE id=?", id)
+	})
+}

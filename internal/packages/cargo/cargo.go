@@ -75,7 +75,46 @@ var (
 	errVersionExists   = errors.New("crate version already exists")
 	errVersionNotFound = errors.New("crate version not found")
 	errNameConflict    = errors.New("crate name conflicts with existing casing/separator spelling")
+	errTruncatedCrate  = errors.New("truncated crate payload")
+	errTrailingData    = errors.New("unexpected trailing data")
 )
+
+type exactBodyReader struct {
+	r         io.Reader
+	remaining int64
+	done      bool
+}
+
+func (e *exactBodyReader) Read(p []byte) (int, error) {
+	if e.done {
+		return 0, io.EOF
+	}
+	if e.remaining == 0 {
+		var extra [1]byte
+		n, err := e.r.Read(extra[:])
+		if n > 0 {
+			return 0, errTrailingData
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		e.done = true
+		return 0, io.EOF
+	}
+	if int64(len(p)) > e.remaining {
+		p = p[:e.remaining]
+	}
+	n, err := e.r.Read(p)
+	e.remaining -= int64(n)
+	if errors.Is(err, io.EOF) && e.remaining > 0 {
+		return n, errTruncatedCrate
+	}
+	if e.remaining == 0 && err == nil {
+		// Defer EOF/trailing check to next Read so bytes read are returned cleanly.
+		return n, nil
+	}
+	return n, err
+}
 
 // Options configures the Cargo registry package.
 type Options struct {
@@ -418,27 +457,6 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var crateLen uint32
-	if err := binary.Read(r.Body, binary.LittleEndian, &crateLen); err != nil {
-		writeCargoError(w, http.StatusBadRequest, "failed to read crate length")
-		return
-	}
-	if crateLen == 0 || crateLen > maxCrateBytes {
-		writeCargoError(w, http.StatusRequestEntityTooLarge, "invalid crate length")
-		return
-	}
-	crateBytes := make([]byte, crateLen)
-	if _, err := io.ReadFull(r.Body, crateBytes); err != nil {
-		writeCargoError(w, http.StatusBadRequest, "truncated crate payload")
-		return
-	}
-	// Reject unexpected trailing bytes.
-	var extra [1]byte
-	if n, err := r.Body.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
-		writeCargoError(w, http.StatusBadRequest, "unexpected trailing data after crate payload")
-		return
-	}
-
 	var meta publishMetadata
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		writeCargoError(w, http.StatusBadRequest, "invalid metadata JSON")
@@ -462,7 +480,17 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-path duplicate & naming conflict check before pushing blobs.
+	var crateLen uint32
+	if err := binary.Read(r.Body, binary.LittleEndian, &crateLen); err != nil {
+		writeCargoError(w, http.StatusBadRequest, "failed to read crate length")
+		return
+	}
+	if crateLen == 0 || crateLen > maxCrateBytes {
+		writeCargoError(w, http.StatusRequestEntityTooLarge, "invalid crate length")
+		return
+	}
+
+	// Fast-path duplicate & naming conflict check before streaming the .crate blob.
 	if existing, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "cargo: load index before publish", "repo", repo, "error", err)
 		writeCargoError(w, http.StatusInternalServerError, "internal server error")
@@ -480,15 +508,32 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sum := sha256.Sum256(crateBytes)
-	cksum := hex.EncodeToString(sum[:])
-
-	crateDesc, err := packages.PushBytesBlob(r.Context(), h.deps.Registry, repo, MediaTypeCrate, crateBytes)
+	// Stream the .crate payload directly into the OCI blob store while enforcing
+	// exact crateLen and rejecting trailing bytes before commit.
+	streamed, err := packages.StreamBlob(r.Context(), h.deps.Registry, repo, &exactBodyReader{
+		r:         r.Body,
+		remaining: int64(crateLen),
+	}, packages.StreamOptions{
+		MaxBytes:    maxCrateBytes,
+		MediaType:   MediaTypeCrate,
+		RejectEmpty: true,
+	})
 	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "cargo: push crate blob", "repo", repo, "version", meta.Vers, "error", err)
-		writeCargoError(w, http.StatusInternalServerError, "internal server error")
+		switch {
+		case errors.Is(err, errTruncatedCrate):
+			writeCargoError(w, http.StatusBadRequest, "truncated crate payload")
+		case errors.Is(err, errTrailingData):
+			writeCargoError(w, http.StatusBadRequest, "unexpected trailing data after crate payload")
+		case errors.Is(err, packages.ErrStreamTooLarge):
+			writeCargoError(w, http.StatusRequestEntityTooLarge, "invalid crate length")
+		default:
+			h.deps.Logger.ErrorContext(r.Context(), "cargo: stream crate blob", "repo", repo, "version", meta.Vers, "error", err)
+			writeCargoError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
+	cksum := streamed.SHA256
+	crateDesc := streamed.Descriptor
 	crateDesc.Annotations = map[string]string{
 		"org.opencontainers.image.title": fmt.Sprintf("%s-%s.crate", meta.Name, meta.Vers),
 		AnnotationCrate:                  meta.Name,

@@ -7,13 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ocidigest"
 )
 
 func (h *handler) handleUpstreamList(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc string) {
@@ -121,17 +119,7 @@ func (h *handler) fillVersionFromUpstream(ctx context.Context, u *packages.Upstr
 		return err
 	}
 
-	tmp, err := os.CreateTemp("", "cairn-gomod-cache-*.zip")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
-
-	zipDigest, zipSize, err := fetchUpstreamToFile(ctx, u, base+".zip", tmp, maxZipBytes)
+	zipStreamed, err := streamUpstreamBlob(ctx, u, base+".zip", repo, MediaTypeZip, maxZipBytes)
 	if err != nil {
 		return err
 	}
@@ -148,18 +136,7 @@ func (h *handler) fillVersionFromUpstream(ctx context.Context, u *packages.Upstr
 		"org.opencontainers.image.title": "go.mod",
 	}
 
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	zipDesc, err := u.Cache.PushBlob(ctx, repo, oci.Descriptor{
-		MediaType: MediaTypeZip,
-		Digest:    zipDigest,
-		Size:      zipSize,
-	}, tmp)
-	if err != nil {
-		return err
-	}
-	zipDesc.MediaType = MediaTypeZip
+	zipDesc := zipStreamed.Descriptor
 	zipDesc.Annotations = map[string]string{
 		"org.opencontainers.image.title": version + ".zip",
 	}
@@ -215,38 +192,26 @@ func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL str
 	return data, nil
 }
 
-func fetchUpstreamToFile(ctx context.Context, u *packages.Upstream, targetURL string, dst *os.File, maxBytes int64) (oci.Digest, int64, error) {
+func streamUpstreamBlob(ctx context.Context, u *packages.Upstream, targetURL, repo, mediaType string, maxBytes int64) (packages.StreamedBlob, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return "", 0, err
+		return packages.StreamedBlob{}, err
 	}
 	resp, err := u.Client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return packages.StreamedBlob{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return "", 0, packages.ErrUpstreamNotFound
+		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
+		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
 	}
-	dw, err := ocidigest.NewWriter(dst, ocidigest.SHA256)
-	if err != nil {
-		return "", 0, err
-	}
-	n, err := io.Copy(dw, io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return "", 0, err
-	}
-	if n > maxBytes {
-		return "", 0, fmt.Errorf("upstream archive from %s exceeds %d bytes", targetURL, maxBytes)
-	}
-	digest, err := dw.Digest()
-	if err != nil {
-		return "", 0, err
-	}
-	return digest, n, nil
+	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		MaxBytes:  maxBytes,
+		MediaType: mediaType,
+	})
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {

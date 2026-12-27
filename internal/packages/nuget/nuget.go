@@ -15,10 +15,8 @@ package nuget
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -385,7 +383,7 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxNupkgBytes+4096)
 
-	nupkgBytes, err := readPushedNupkg(r)
+	pkgReader, cleanupPart, err := openPushedNupkgReader(r)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -395,12 +393,32 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if len(nupkgBytes) == 0 {
-		http.Error(w, "empty package payload", http.StatusBadRequest)
+	defer cleanupPart()
+
+	// Stream the .nupkg directly into the OCI blob store's staging repo,
+	// inspect .nuspec via GetBlobRange, authorize, then zero-copy MountBlob.
+	staged, err := packages.StreamBlob(r.Context(), h.deps.Registry, packages.StagingRepo, pkgReader, packages.StreamOptions{
+		MaxBytes:      maxNupkgBytes,
+		MediaType:     MediaTypeNupkg,
+		RejectEmpty:   true,
+		ComputeSHA512: true,
+	})
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		switch {
+		case errors.As(err, &maxErr), errors.Is(err, packages.ErrStreamTooLarge):
+			http.Error(w, "package exceeds maximum size", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, packages.ErrStreamEmpty):
+			http.Error(w, "empty package payload", http.StatusBadRequest)
+		default:
+			http.Error(w, "failed to read package payload", http.StatusBadRequest)
+		}
 		return
 	}
+	defer packages.CleanupStagedBlob(r.Context(), h.deps.Registry, staged.Descriptor.Digest)
 
-	nuspecBytes, meta, err := extractNuspec(nupkgBytes)
+	ra := packages.NewBlobReaderAt(r.Context(), h.deps.Registry, packages.StagingRepo, staged.Descriptor.Digest, staged.Size)
+	nuspecBytes, meta, err := extractNuspecFromReaderAt(ra, staged.Size)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -425,7 +443,7 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-path duplicate check before uploading blobs.
+	// Fast-path duplicate check before promoting blobs.
 	if existing, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "nuget: load index before push", "repo", repo, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -439,14 +457,12 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sha512Sum := sha512.Sum512(nupkgBytes)
-	sha512B64 := base64.StdEncoding.EncodeToString(sha512Sum[:])
-	sha256Sum := sha256.Sum256(nupkgBytes)
-	sha256Hex := hex.EncodeToString(sha256Sum[:])
+	sha512B64 := base64.StdEncoding.EncodeToString(staged.SHA512)
+	sha256Hex := staged.SHA256
 
-	nupkgDesc, err := packages.PushBytesBlob(r.Context(), h.deps.Registry, repo, MediaTypeNupkg, nupkgBytes)
+	nupkgDesc, err := packages.PromoteStagedBlob(r.Context(), h.deps.Registry, staged.Descriptor, repo, MediaTypeNupkg)
 	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "nuget: push nupkg blob", "repo", repo, "version", version, "error", err)
+		h.deps.Logger.ErrorContext(r.Context(), "nuget: promote nupkg blob", "repo", repo, "version", version, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -565,51 +581,36 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-func readPushedNupkg(r *http.Request) ([]byte, error) {
+func openPushedNupkgReader(r *http.Request) (io.Reader, func(), error) {
 	ct := r.Header.Get("Content-Type")
 	if ct != "" {
 		mediaType, params, err := mime.ParseMediaType(ct)
 		if err == nil && strings.HasPrefix(mediaType, "multipart/") {
 			boundary := params["boundary"]
 			if boundary == "" {
-				return nil, errors.New("missing multipart boundary")
+				return nil, nil, errors.New("missing multipart boundary")
 			}
 			mr := multipart.NewReader(r.Body, boundary)
 			for {
 				part, err := mr.NextPart()
 				if errors.Is(err, io.EOF) {
-					return nil, errors.New("multipart upload contains no package part")
+					return nil, nil, errors.New("multipart upload contains no package part")
 				}
 				if err != nil {
-					return nil, fmt.Errorf("read multipart upload: %w", err)
+					return nil, nil, fmt.Errorf("read multipart upload: %w", err)
 				}
 				if part.FormName() == "package" || part.FileName() != "" {
-					data, readErr := io.ReadAll(io.LimitReader(part, maxNupkgBytes+1))
-					_ = part.Close()
-					if readErr != nil {
-						return nil, fmt.Errorf("read package part: %w", readErr)
-					}
-					if int64(len(data)) > maxNupkgBytes {
-						return nil, &http.MaxBytesError{Limit: maxNupkgBytes}
-					}
-					return data, nil
+					return part, func() { _ = part.Close() }, nil
 				}
 				_ = part.Close()
 			}
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxNupkgBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read package body: %w", err)
-	}
-	if int64(len(data)) > maxNupkgBytes {
-		return nil, &http.MaxBytesError{Limit: maxNupkgBytes}
-	}
-	return data, nil
+	return r.Body, func() {}, nil
 }
 
-func extractNuspec(nupkgBytes []byte) ([]byte, nuspecMetadata, error) {
-	zr, err := zip.NewReader(bytes.NewReader(nupkgBytes), int64(len(nupkgBytes)))
+func extractNuspecFromReaderAt(ra io.ReaderAt, size int64) ([]byte, nuspecMetadata, error) {
+	zr, err := zip.NewReader(ra, size)
 	if err != nil {
 		return nil, nuspecMetadata{}, fmt.Errorf("invalid nupkg zip archive: %w", err)
 	}

@@ -12,13 +12,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ocidigest"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -201,41 +199,17 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 
 	targetURL := expandDownloadURL(cfg.DL, crateName, version, wantCksum)
 
-	tmp, err := os.CreateTemp("", "cairn-cargo-cache-*.crate")
+	streamed, err := streamUpstreamCrate(ctx, u, targetURL, repo, wantCksum, maxCrateBytes)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
-
-	crateDigest, crateSize, err := fetchUpstreamToFile(ctx, u, targetURL, tmp, maxCrateBytes)
-	if err != nil {
-		return err
-	}
-	cksum := strings.TrimPrefix(crateDigest.String(), "sha256:")
-	if wantCksum != "" && !strings.EqualFold(wantCksum, cksum) {
-		return fmt.Errorf("upstream crate %s %s checksum mismatch: got %s, want %s", crateName, version, cksum, wantCksum)
-	}
+	cksum := streamed.SHA256
 
 	cfgDesc, err := packages.PushBytesBlob(ctx, u.Cache, repo, "application/vnd.oci.empty.v1+json", []byte("{}"))
 	if err != nil {
 		return err
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	crateDesc, err := u.Cache.PushBlob(ctx, repo, oci.Descriptor{
-		MediaType: MediaTypeCrate,
-		Digest:    crateDigest,
-		Size:      crateSize,
-	}, tmp)
-	if err != nil {
-		return err
-	}
-	crateDesc.MediaType = MediaTypeCrate
+	crateDesc := streamed.Descriptor
 	crateDesc.Annotations = map[string]string{
 		"org.opencontainers.image.title": fmt.Sprintf("%s-%s.crate", crateName, version),
 		AnnotationCrate:                  crateName,
@@ -331,38 +305,27 @@ func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL str
 	return data, nil
 }
 
-func fetchUpstreamToFile(ctx context.Context, u *packages.Upstream, targetURL string, dst *os.File, maxBytes int64) (oci.Digest, int64, error) {
+func streamUpstreamCrate(ctx context.Context, u *packages.Upstream, targetURL, repo, wantCksum string, maxBytes int64) (packages.StreamedBlob, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return "", 0, err
+		return packages.StreamedBlob{}, err
 	}
 	resp, err := u.Client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return packages.StreamedBlob{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return "", 0, packages.ErrUpstreamNotFound
+		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
+		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
 	}
-	dw, err := ocidigest.NewWriter(dst, ocidigest.SHA256)
-	if err != nil {
-		return "", 0, err
-	}
-	n, err := io.Copy(dw, io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return "", 0, err
-	}
-	if n > maxBytes {
-		return "", 0, fmt.Errorf("upstream crate from %s exceeds %d bytes", targetURL, maxBytes)
-	}
-	digest, err := dw.Digest()
-	if err != nil {
-		return "", 0, err
-	}
-	return digest, n, nil
+	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		MaxBytes:       maxBytes,
+		MediaType:      MediaTypeCrate,
+		ExpectedSHA256: wantCksum,
+	})
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {
