@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -26,10 +27,13 @@ import (
 	"github.com/ohseeeye/cairn/internal/server"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
+	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
-	"github.com/ohseeeye/oci/ociui"
 )
+
+//go:embed assets/logo.svg
+var cairnLogoSVG []byte
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -262,7 +266,11 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		srvOpts.UIHandler = buildBasicUIHandler(registry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
+		uiHandler, err := buildUIHandler(cfg, rt, registry, catalog, manifests, basicAuth)
+		if err != nil {
+			return errors.Join(err, closeBackends())
+		}
+		srvOpts.UIHandler = uiHandler
 	}
 
 	if err := server.RunWithOptions(ctx, rt.HTTPListen, registry, rt.ShutdownTimeout, srvOpts); err != nil {
@@ -415,22 +423,97 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.
 	return registry, backend, backend, newCache, backend.Ping, closeBackends, nil
 }
 
-func buildBasicUIHandler(registry oci.Registry, allowManage bool, sessionTTL time.Duration, authenticator *auth.BasicAuthenticator) http.Handler {
-	uiOpts := &ociui.Options{
-		AllowManage: allowManage,
-		SessionTTL:  sessionTTL,
-	}
-	if authenticator != nil {
-		registry = authenticator.ScopeRegistry(registry)
-		if authenticator.HasUsers() {
-			uiOpts.Authenticate = authenticator.VerifyUserCredentials
-			uiOpts.ContextWithUser = func(ctx context.Context, username string) context.Context {
-				if p, ok := authenticator.PrincipalForUsername(username); ok {
-					return auth.WithPrincipal(ctx, p)
-				}
-				return ctx
-			}
+func buildUIHandler(
+	cfg config.Config,
+	rt runtimeSettings,
+	registry oci.Registry,
+	catalog storage.CatalogSearch,
+	manifests storage.ManifestSearch,
+	authenticator *auth.BasicAuthenticator,
+) (http.Handler, error) {
+	return ui.New(ui.Options{
+		Registry:    registry,
+		Catalog:     catalog,
+		Manifests:   manifests,
+		Auth:        authenticator,
+		AllowManage: rt.UIAllowManage,
+		SessionTTL:  rt.UISessionTTL,
+		ExternalURL: rt.ExternalURL,
+		LogoSVG:     cairnLogoSVG,
+		Status:      buildUIStatusInfo(cfg, rt, authenticator),
+	})
+}
+
+func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *auth.BasicAuthenticator) ui.StatusInfo {
+	authMode := "none"
+	if cfg.Auth != nil {
+		hasBasic := cfg.Auth.Basic != nil
+		hasTokens := len(cfg.Auth.Tokens) > 0
+		switch {
+		case hasBasic && hasTokens:
+			authMode = "basic+tokens"
+		case hasBasic:
+			authMode = "basic"
+		case hasTokens:
+			authMode = "tokens"
 		}
 	}
-	return ociui.NewWithOptions(registry, uiOpts)
+	anonPull := authenticator != nil && authenticator.AllowsAnonymousPull()
+
+	var ociUpstreams []ui.UpstreamStatus
+	for _, u := range cfg.Upstreams {
+		ociUpstreams = append(ociUpstreams, ui.UpstreamStatus{
+			Name:            u.Name,
+			Target:          u.Host,
+			Match:           append([]string(nil), u.Match...),
+			FallbackOnError: u.FallbackTagsOnError,
+		})
+	}
+
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	if cfg.Packages != nil {
+		goCfg = cfg.Packages.Go
+		npmCfg = cfg.Packages.NPM
+		pypiCfg = cfg.Packages.PyPI
+		cargoCfg = cfg.Packages.Cargo
+		nugetCfg = cfg.Packages.NuGet
+	}
+
+	toEco := func(name, display, mount string, ecoCfg *config.PackageEcosystemConfig) ui.EcosystemStatus {
+		st := ui.EcosystemStatus{
+			Name:        name,
+			DisplayName: display,
+			MountPath:   mount,
+			Enabled:     ecoCfg.IsEnabled(),
+		}
+		if ecoCfg != nil {
+			for _, u := range ecoCfg.Upstreams {
+				st.Upstreams = append(st.Upstreams, ui.UpstreamStatus{
+					Name:            u.Name,
+					Target:          u.URL,
+					Match:           u.EffectiveMatch(),
+					Exclude:         append([]string(nil), u.Exclude...),
+					IndexTTL:        u.IndexTTL,
+					FallbackOnError: u.FallbackOnError,
+				})
+			}
+		}
+		return st
+	}
+
+	return ui.StatusInfo{
+		Storage:       rt.Storage,
+		AuthMode:      authMode,
+		AnonymousPull: anonPull,
+		AllowManage:   rt.UIAllowManage,
+		ExternalURL:   rt.ExternalURL,
+		OCIUpstreams:  ociUpstreams,
+		Ecosystems: []ui.EcosystemStatus{
+			toEco("go", "Go", "/pkg/go", goCfg),
+			toEco("npm", "npm", "/pkg/npm", npmCfg),
+			toEco("pypi", "PyPI", "/pkg/pypi", pypiCfg),
+			toEco("cargo", "Cargo", "/pkg/cargo", cargoCfg),
+			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
+		},
+	}
 }

@@ -1,0 +1,498 @@
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/cargo"
+	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/npm"
+	"github.com/ohseeeye/cairn/internal/packages/nuget"
+	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/oci"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
+)
+
+type snippet struct {
+	Label string
+	Code  string
+}
+
+type versionRow struct {
+	Version     string
+	Filename    string
+	Badges      []string
+	Meta        string
+	Size        string
+	DownloadURL string
+	OCIURL      string
+}
+
+type packageDetailData struct {
+	basePageData
+	Ecosystem     string
+	EcoLabel      string
+	Repo          string
+	DisplayName   string
+	LatestVersion string
+	Description   string
+	Readme        string
+	OCIURL        string
+	Snippets      []snippet
+	DistTags      map[string]string
+	Versions      []versionRow
+}
+
+func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	rest, ok := strings.CutPrefix(r.URL.Path, "/packages/")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	eco, repo, ok := strings.Cut(rest, "/")
+	if !ok || eco == "" || repo == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if !p.Can(repo, auth.ActionPull) {
+		if p.Anonymous {
+			http.Redirect(w, r, "/_login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			return
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	baseURL := packages.ExternalBaseURL(r, h.opts.ExternalURL)
+	var (
+		detail packageDetailData
+		err    error
+	)
+	switch eco {
+	case "go":
+		detail, err = h.loadGoDetail(r.Context(), repo, baseURL)
+	case "npm":
+		detail, err = h.loadNPMDetail(r.Context(), repo, baseURL)
+	case "pypi":
+		detail, err = h.loadPyPIDetail(r.Context(), repo, baseURL)
+	case "cargo":
+		detail, err = h.loadCargoDetail(r.Context(), repo, baseURL)
+	case "nuget":
+		detail, err = h.loadNuGetDetail(r.Context(), repo, baseURL)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "failed to load package details", http.StatusInternalServerError)
+		return
+	}
+
+	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
+	detail.OCIURL = "/" + repo + "/tags/list"
+	renderTemplate(w, r, packageDetailTmpl, detail)
+}
+
+func (h *handler) readIndexConfig(ctx context.Context, repo string) ([]byte, error) {
+	mr, err := h.scopedReg.GetTag(ctx, repo, "_index")
+	if err != nil {
+		return nil, err
+	}
+	manifestBytes, readErr := io.ReadAll(mr)
+	_ = mr.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	var m oci.IndexOrManifest
+	if err := json.Unmarshal(manifestBytes, &m); err != nil || m.Config == nil {
+		return nil, oci.ErrManifestInvalid
+	}
+	br, err := h.scopedReg.GetBlob(ctx, repo, m.Config.Digest)
+	if err != nil {
+		return nil, err
+	}
+	defer br.Close()
+	return io.ReadAll(br)
+}
+
+func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	modPath := strings.TrimSuffix(repo, "/"+gomod.ModuleName)
+	var versions []string
+	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
+		if err != nil {
+			return packageDetailData{}, err
+		}
+		v := packages.DecodeTag(tag)
+		if semver.IsValid(v) {
+			versions = append(versions, v)
+		}
+	}
+	if len(versions) == 0 {
+		return packageDetailData{}, oci.ErrNameUnknown
+	}
+	slices.SortFunc(versions, func(a, b string) int { return semver.Compare(b, a) })
+	latest := versions[0]
+
+	// Read latest manifest annotations for exact module path (handles uppercase paths).
+	if mr, err := h.scopedReg.GetTag(ctx, repo, packages.EncodeTag(latest)); err == nil {
+		raw, _ := io.ReadAll(mr)
+		_ = mr.Close()
+		var m oci.IndexOrManifest
+		if json.Unmarshal(raw, &m) == nil && m.Annotations[gomod.AnnotationModule] != "" {
+			modPath = m.Annotations[gomod.AnnotationModule]
+		}
+	}
+
+	escMod, err := module.EscapePath(modPath)
+	if err != nil {
+		escMod = modPath
+	}
+
+	rows := make([]versionRow, 0, len(versions))
+	for _, v := range versions {
+		escVer, _ := module.EscapeVersion(v)
+		if escVer == "" {
+			escVer = v
+		}
+		rows = append(rows, versionRow{
+			Version:     v,
+			DownloadURL: fmt.Sprintf("%s/pkg/go/%s/@v/%s.zip", baseURL, escMod, escVer),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "go",
+		EcoLabel:      "Go",
+		Repo:          repo,
+		DisplayName:   modPath,
+		LatestVersion: latest,
+		Snippets: []snippet{
+			{Label: "Fetch module", Code: fmt.Sprintf("GOPROXY=%s/pkg/go go get %s@%s", baseURL, modPath, latest)},
+			{Label: "Publish module zip", Code: fmt.Sprintf("curl -X PUT --data-binary @%s.zip %s/pkg/go/upload", latest, baseURL)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx struct {
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		Readme      string            `json:"readme"`
+		DistTags    map[string]string `json:"dist-tags"`
+		Time        map[string]string `json:"time"`
+		Versions    map[string]struct {
+			Tarball string `json:"tarball"`
+			Size    int64  `json:"size"`
+			Shasum  string `json:"shasum"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	pkgName := idx.Name
+	if pkgName == "" {
+		if p, ok := npm.PackageFromRepo(repo); ok {
+			pkgName = p
+		} else {
+			pkgName = repo
+		}
+	}
+
+	// Build reverse map version -> dist-tag badges.
+	verTags := make(map[string][]string)
+	for dt, ver := range idx.DistTags {
+		verTags[ver] = append(verTags[ver], dt)
+	}
+	for ver := range verTags {
+		slices.Sort(verTags[ver])
+	}
+
+	verKeys := make([]string, 0, len(idx.Versions))
+	for v := range idx.Versions {
+		verKeys = append(verKeys, v)
+	}
+	slices.SortFunc(verKeys, func(a, b string) int { return strings.Compare(b, a) })
+
+	rows := make([]versionRow, 0, len(verKeys))
+	for _, v := range verKeys {
+		entry := idx.Versions[v]
+		meta := ""
+		if len(entry.Shasum) >= 12 {
+			meta = "sha1:" + entry.Shasum[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     v,
+			Filename:    entry.Tarball,
+			Badges:      verTags[v],
+			Meta:        meta,
+			Size:        formatBytes(entry.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/npm/%s/-/%s", baseURL, pkgName, url.PathEscape(entry.Tarball)),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
+		})
+	}
+
+	latest := idx.DistTags["latest"]
+	if latest == "" && len(verKeys) > 0 {
+		latest = verKeys[0]
+	}
+
+	return packageDetailData{
+		Ecosystem:     "npm",
+		EcoLabel:      "npm",
+		Repo:          repo,
+		DisplayName:   pkgName,
+		LatestVersion: latest,
+		Description:   idx.Description,
+		Readme:        idx.Readme,
+		DistTags:      idx.DistTags,
+		Snippets: []snippet{
+			{Label: "Configure registry", Code: fmt.Sprintf("npm config set registry %s/pkg/npm/", baseURL)},
+			{Label: "Install package", Code: fmt.Sprintf("npm install %s", pkgName)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadPyPIDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx struct {
+		Name          string `json:"name"`
+		Normalized    string `json:"normalized"`
+		Summary       string `json:"summary"`
+		LatestVersion string `json:"latest_version"`
+		Files         []struct {
+			Filename       string `json:"filename"`
+			Version        string `json:"version"`
+			Size           int64  `json:"size"`
+			SHA256         string `json:"sha256"`
+			FileType       string `json:"filetype"`
+			RequiresPython string `json:"requires_python"`
+			Yanked         bool   `json:"yanked"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	displayName := idx.Name
+	if displayName == "" {
+		displayName = idx.Normalized
+	}
+	norm := idx.Normalized
+	if norm == "" {
+		if p, ok := pypi.ProjectFromRepo(repo); ok {
+			norm = p
+		}
+	}
+
+	rows := make([]versionRow, 0, len(idx.Files))
+	for i := len(idx.Files) - 1; i >= 0; i-- {
+		f := idx.Files[i]
+		var badges []string
+		if f.FileType != "" {
+			badges = append(badges, f.FileType)
+		}
+		if f.Yanked {
+			badges = append(badges, "yanked")
+		}
+		meta := f.RequiresPython
+		if len(f.SHA256) >= 12 {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += "sha256:" + f.SHA256[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     f.Version,
+			Filename:    f.Filename,
+			Badges:      badges,
+			Meta:        meta,
+			Size:        formatBytes(f.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/pypi/packages/%s/%s", baseURL, url.PathEscape(norm), url.PathEscape(f.Filename)),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(f.Version),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "pypi",
+		EcoLabel:      "PyPI",
+		Repo:          repo,
+		DisplayName:   displayName,
+		LatestVersion: idx.LatestVersion,
+		Description:   idx.Summary,
+		Snippets: []snippet{
+			{Label: "Install with pip", Code: fmt.Sprintf("pip install --index-url %s/pkg/pypi/simple/ %s", baseURL, displayName)},
+			{Label: "Install with uv", Code: fmt.Sprintf("uv pip install --default-index %s/pkg/pypi/simple/ %s", baseURL, displayName)},
+			{Label: "Publish with twine", Code: fmt.Sprintf("twine upload --repository-url %s/pkg/pypi/ dist/*", baseURL)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadCargoDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		MaxVersion  string `json:"max_version"`
+		Versions    []struct {
+			Entry cargo.IndexEntry `json:"entry"`
+			Size  int64            `json:"size"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	crateName := idx.Name
+	if crateName == "" {
+		if c, ok := cargo.CrateFromRepo(repo); ok {
+			crateName = c
+		}
+	}
+
+	rows := make([]versionRow, 0, len(idx.Versions))
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		var badges []string
+		if v.Entry.Yanked {
+			badges = append(badges, "yanked")
+		}
+		meta := fmt.Sprintf("%d deps", len(v.Entry.Deps))
+		if len(v.Entry.Cksum) >= 12 {
+			meta += " · sha256:" + v.Entry.Cksum[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     v.Entry.Vers,
+			Filename:    fmt.Sprintf("%s-%s.crate", crateName, v.Entry.Vers),
+			Badges:      badges,
+			Meta:        meta,
+			Size:        formatBytes(v.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/cargo/api/v1/crates/%s/%s/download", baseURL, url.PathEscape(crateName), url.PathEscape(v.Entry.Vers)),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Entry.Vers),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "cargo",
+		EcoLabel:      "Cargo",
+		Repo:          repo,
+		DisplayName:   crateName,
+		LatestVersion: idx.MaxVersion,
+		Description:   idx.Description,
+		Snippets: []snippet{
+			{Label: ".cargo/config.toml", Code: fmt.Sprintf("[registries.cairn]\nindex = \"sparse+%s/pkg/cargo/index/\"", baseURL)},
+			{Label: "Cargo.toml dependency", Code: fmt.Sprintf("%s = { version = %q, registry = \"cairn\" }", crateName, idx.MaxVersion)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadNuGetDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx struct {
+		ID          string `json:"id"`
+		LowerID     string `json:"lower_id"`
+		Description string `json:"description"`
+		Latest      string `json:"latest"`
+		Versions    []struct {
+			ID           string `json:"id"`
+			Version      string `json:"version"`
+			LowerVersion string `json:"lower_version"`
+			Authors      string `json:"authors"`
+			Listed       bool   `json:"listed"`
+			NupkgSize    int64  `json:"nupkg_size"`
+			SHA256       string `json:"sha256"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	pkgID := idx.ID
+	lowerID := idx.LowerID
+	if lowerID == "" {
+		if p, ok := nuget.PackageFromRepo(repo); ok {
+			lowerID = p
+		}
+	}
+	if pkgID == "" {
+		pkgID = lowerID
+	}
+
+	rows := make([]versionRow, 0, len(idx.Versions))
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		var badges []string
+		if !v.Listed {
+			badges = append(badges, "unlisted")
+		}
+		meta := v.Authors
+		if len(v.SHA256) >= 12 {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += "sha256:" + v.SHA256[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     v.Version,
+			Filename:    fmt.Sprintf("%s.%s.nupkg", lowerID, v.LowerVersion),
+			Badges:      badges,
+			Meta:        meta,
+			Size:        formatBytes(v.NupkgSize),
+			DownloadURL: fmt.Sprintf("%s/pkg/nuget/v3-flatcontainer/%s/%s/%s.%s.nupkg", baseURL, url.PathEscape(lowerID), url.PathEscape(v.LowerVersion), url.PathEscape(lowerID), url.PathEscape(v.LowerVersion)),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.LowerVersion),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "nuget",
+		EcoLabel:      "NuGet",
+		Repo:          repo,
+		DisplayName:   pkgID,
+		LatestVersion: idx.Latest,
+		Description:   idx.Description,
+		Snippets: []snippet{
+			{Label: "Add NuGet source", Code: fmt.Sprintf("dotnet nuget add source %s/pkg/nuget/v3/index.json --name cairn", baseURL)},
+			{Label: "Add package", Code: fmt.Sprintf("dotnet add package %s --version %s --source cairn", pkgID, idx.Latest)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1024*1024))
+	}
+}

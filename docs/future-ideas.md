@@ -21,9 +21,9 @@ Keep `ociui` for deep OCI inspection (layers, filesystems, manifests, SBOMs,
 signatures) and layer a clean, package-aware Cairn UI in front of it powered by
 `CatalogSearch` and `ManifestSearch` (no ugly YAML/config editor forms):
 
-- [ ] **Unified catalog home page** — search box, ecosystem filter pills (`All`, `Containers`, `Go`, `npm`, `PyPI`, `Cargo`, `NuGet`), ecosystem badges, latest version, and last-updated timestamp.
-- [ ] **Package detail pages** — README/description, version list (dist-tags, yanked/unlisted status, uploaded wheels/sdists), copyable client setup & install snippets, and an **"Inspect OCI artifact →"** link into `ociui`.
-- [ ] **Read-only registry status page** — display enabled ecosystems, configured upstreams, storage backend, and auth mode without mutating config.
+- [x] **Unified catalog home page** — search box, ecosystem filter pills (`All`, `OCI`, `Go`, `npm`, `PyPI`, `Cargo`, `NuGet`), ecosystem badges, latest version, and last-updated timestamp.
+- [x] **Package detail pages** — README/description, version list (dist-tags, yanked/unlisted status, uploaded wheels/sdists), copyable client setup & install snippets, and an **"Inspect OCI artifact →"** link into `ociui`.
+- [x] **Read-only registry status page** — display enabled ecosystems, configured upstreams, storage backend, and auth mode without mutating config.
 
 ---
 

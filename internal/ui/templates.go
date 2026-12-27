@@ -1,0 +1,538 @@
+package ui
+
+import (
+	"bytes"
+	"html/template"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+type basePageData struct {
+	Title       string
+	ActiveNav   string
+	AuthEnabled bool
+	SignedIn    bool
+	Principal   string
+	BaseURL     string
+}
+
+type loginPageData struct {
+	basePageData
+	Next     string
+	Username string
+	Error    string
+	HasUsers bool
+}
+
+type catalogPageData struct {
+	basePageData
+	Query        string
+	SelectedType string
+	Tabs         []filterTab
+	Items        []catalogItem
+	TotalCount   int
+}
+
+type statusPageData struct {
+	basePageData
+	Status StatusInfo
+}
+
+var (
+	tmplFuncs = template.FuncMap{
+		"join": strings.Join,
+	}
+	catalogTmpl       = mustParsePage("catalog", catalogContentHTML)
+	packageDetailTmpl = mustParsePage("package_detail", packageDetailContentHTML)
+	statusTmpl        = mustParsePage("status", statusContentHTML)
+	loginTmpl         = mustParsePage("login", loginContentHTML)
+)
+
+func mustParsePage(name, content string) *template.Template {
+	t := template.Must(template.New("layout").Funcs(tmplFuncs).Parse(layoutHTML))
+	return template.Must(t.New("content").Parse(content))
+}
+
+func renderTemplate(w http.ResponseWriter, r *http.Request, tmpl *template.Template, data any) {
+	renderTemplateStatus(w, r, http.StatusOK, tmpl, data)
+}
+
+func renderTemplateStatus(w http.ResponseWriter, r *http.Request, status int, tmpl *template.Template, data any) {
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "layout", data); err != nil {
+		http.Error(w, "template error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(buf.Bytes())
+}
+
+const layoutHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · Cairn</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-soft: rgba(14, 165, 233, 0.12);
+      --gold: #d97706;
+      --danger: #dc2626;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --radius: 10px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-2: #1e293b;
+        --border: #1f2937;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.15);
+        --gold: #fbbf24;
+        --danger: #f87171;
+        --code-bg: #020617;
+        --code-text: #e2e8f0;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      position: sticky; top: 0; z-index: 10;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px; margin: 0 auto; padding: 0 20px;
+      height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 700; font-size: 1.08rem; color: var(--text); letter-spacing: -0.01em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand img { width: 28px; height: 28px; }
+    .nav { display: flex; align-items: center; gap: 6px; }
+    .nav a {
+      color: var(--muted); padding: 6px 12px; border-radius: 7px; font-size: 0.9rem; font-weight: 500;
+    }
+    .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
+    .nav a.active { color: var(--accent); background: var(--accent-soft); }
+    .auth-box { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+    .user-pill {
+      padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
+      border: 1px solid var(--border); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.8rem;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.86rem; font-weight: 500;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn:hover { background: var(--surface-2); text-decoration: none; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+    .btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
+    main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 56px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px;
+    }
+    .search-bar { display: flex; gap: 10px; margin-bottom: 18px; }
+    .search-bar input {
+      flex: 1; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.95rem;
+    }
+    .search-bar input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+    .tab-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted); font-size: 0.84rem; font-weight: 500;
+    }
+    .tab-pill:hover { color: var(--text); border-color: var(--accent); text-decoration: none; }
+    .tab-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .tab-count {
+      font-size: 0.75rem; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.74rem;
+      font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase;
+    }
+    .badge-oci   { background: rgba(100,116,139,0.16); color: var(--text); }
+    .badge-go    { background: rgba(0,173,216,0.16);   color: #0284c7; }
+    .badge-npm   { background: rgba(203,56,55,0.16);   color: #dc2626; }
+    .badge-pypi  { background: rgba(55,118,171,0.18);  color: #2563eb; }
+    .badge-cargo { background: rgba(217,119,6,0.18);   color: #d97706; }
+    .badge-nuget { background: rgba(99,102,241,0.18);  color: #4f46e5; }
+    .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
+    .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
+    @media (prefers-color-scheme: dark) {
+      .badge-go    { color: #38bdf8; }
+      .badge-npm   { color: #f87171; }
+      .badge-pypi  { color: #60a5fa; }
+      .badge-cargo { color: #fbbf24; }
+      .badge-nuget { color: #818cf8; }
+    }
+    .repo-list { display: flex; flex-direction: column; gap: 10px; }
+    .repo-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 15px 18px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); transition: border-color 0.12s ease;
+    }
+    .repo-row:hover { border-color: var(--accent); }
+    .repo-main { min-width: 0; flex: 1; }
+    .repo-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .repo-name { font-weight: 600; font-size: 1rem; color: var(--text); word-break: break-word; }
+    .repo-desc { margin: 4px 0 0; color: var(--muted); font-size: 0.88rem; }
+    .repo-meta {
+      display: flex; align-items: center; gap: 12px; color: var(--muted);
+      font-size: 0.82rem; white-space: nowrap;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .detail-header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+      flex-wrap: wrap; margin-bottom: 22px;
+    }
+    .detail-header h1 { margin: 6px 0 4px; font-size: 1.55rem; letter-spacing: -0.02em; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 22px; }
+    .snippet-box { position: relative; }
+    .snippet-label { font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+    pre.code {
+      margin: 0; padding: 12px 64px 12px 14px; border-radius: 8px;
+      background: var(--code-bg); color: var(--code-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.83rem; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    }
+    .copy-btn {
+      position: absolute; top: 30px; right: 8px; padding: 4px 9px; font-size: 0.75rem;
+      border-radius: 6px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.08); color: #e2e8f0; cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255,255,255,0.18); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+    .empty {
+      text-align: center; padding: 42px 24px; color: var(--muted);
+    }
+    .empty h2 { color: var(--text); margin: 0 0 8px; font-size: 1.15rem; }
+    .login-card { max-width: 400px; margin: 48px auto; }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+    .field label { font-size: 0.85rem; font-weight: 500; }
+    .field input {
+      padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.92rem;
+    }
+    .alert {
+      padding: 10px 12px; border-radius: 8px; margin-bottom: 14px;
+      background: rgba(220,38,38,0.12); color: var(--danger); font-size: 0.88rem;
+    }
+    .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .kv { padding: 14px; border-radius: 8px; background: var(--surface-2); }
+    .kv-k { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .kv-v { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
+    .readme { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 0.9rem; color: var(--text); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div style="display:flex;align-items:center;gap:20px;">
+        <a class="brand" href="/">
+          <img src="/favicon.svg" alt="Cairn logo">
+          <span>cairn</span>
+        </a>
+        <nav class="nav">
+          <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
+          <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
+          <a href="/_oci">OCI Explorer</a>
+        </nav>
+      </div>
+      <div class="auth-box">
+        {{if .SignedIn}}
+          <span class="user-pill">{{.Principal}}</span>
+          <form method="POST" action="/_logout" style="margin:0;">
+            <button type="submit" class="btn">Sign out</button>
+          </form>
+        {{else if .AuthEnabled}}
+          <a class="btn" href="/_login">Sign in</a>
+        {{end}}
+      </div>
+    </div>
+  </header>
+  <main>
+    {{template "content" .}}
+  </main>
+  <script>
+    document.addEventListener("click", function (e) {
+      var btn = e.target.closest("[data-copy]");
+      if (!btn) return;
+      var text = btn.getAttribute("data-copy");
+      if (navigator.clipboard && text) {
+        navigator.clipboard.writeText(text).then(function () {
+          var orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = orig; }, 1200);
+        });
+      }
+    });
+  </script>
+</body>
+</html>
+`
+
+const catalogContentHTML = `
+<form class="search-bar" method="GET" action="/">
+  {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers and packages (Go, npm, PyPI, Cargo, NuGet)..." autofocus>
+  <button type="submit" class="btn btn-primary">Search</button>
+  {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
+</form>
+
+<div class="tabs">
+  {{range .Tabs}}
+    <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
+      <span>{{.Label}}</span>
+      <span class="tab-count">{{.Count}}</span>
+    </a>
+  {{end}}
+</div>
+
+{{if .Items}}
+  <div class="repo-list">
+    {{range .Items}}
+      <div class="repo-row">
+        <div class="repo-main">
+          <div class="repo-title">
+            <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+            <a class="repo-name" href="{{.DetailURL}}">{{.DisplayName}}</a>
+            {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+          </div>
+          {{if .Description}}<p class="repo-desc">{{.Description}}</p>{{end}}
+        </div>
+        <div class="repo-meta">
+          {{if gt .TagCount 0}}<span>{{.TagCount}} {{if eq .Ecosystem "oci"}}tags{{else}}versions{{end}}</span>{{end}}
+          {{if .UpdatedLabel}}<span>{{.UpdatedLabel}}</span>{{end}}
+          <a href="{{.OCIURL}}" title="Inspect raw OCI repository">OCI &rarr;</a>
+        </div>
+      </div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card empty">
+    <h2>{{if .Query}}No matching repositories or packages{{else}}Registry is empty{{end}}</h2>
+    <p>{{if .Query}}Try clearing your search query or switching ecosystem tabs.{{else}}Push a container image to <code class="mono">/v2/</code> or publish a package to <code class="mono">/pkg/go</code>, <code class="mono">/pkg/npm</code>, <code class="mono">/pkg/pypi</code>, <code class="mono">/pkg/cargo</code>, or <code class="mono">/pkg/nuget</code>.{{end}}</p>
+    <p style="margin-top:16px;"><a class="btn" href="/status">View Registry Endpoints &amp; Status</a></p>
+  </div>
+{{end}}
+`
+
+const packageDetailContentHTML = `
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+</div>
+
+<div class="detail-header">
+  <div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+    </div>
+    <h1>{{.DisplayName}}</h1>
+    {{if .Description}}<p style="margin:0;color:var(--muted);">{{.Description}}</p>{{end}}
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI Artifact &rarr;</a>
+  </div>
+</div>
+
+{{if .Snippets}}
+  <div class="grid-2">
+    {{range .Snippets}}
+      <div class="card snippet-box">
+        <div class="snippet-label">{{.Label}}</div>
+        <pre class="code">{{.Code}}</pre>
+        <button type="button" class="copy-btn" data-copy="{{.Code}}">Copy</button>
+      </div>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .DistTags}}
+  <div class="card" style="margin-bottom:20px;">
+    <div class="snippet-label">Dist-Tags</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      {{range $tag, $ver := .DistTags}}
+        <span class="badge badge-tag">{{$tag}}: {{$ver}}</span>
+      {{end}}
+    </div>
+  </div>
+{{end}}
+
+<div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+  <table>
+    <thead>
+      <tr>
+        <th>Version</th>
+        <th>Artifact</th>
+        <th>Details</th>
+        <th>Size</th>
+        <th>Links</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Versions}}
+        <tr>
+          <td class="mono" style="font-weight:600;">
+            {{.Version}}
+            {{range .Badges}}
+              <span class="badge {{if or (eq . "yanked") (eq . "unlisted")}}badge-warn{{else}}badge-tag{{end}}">{{.}}</span>
+            {{end}}
+          </td>
+          <td class="mono">{{if .Filename}}{{.Filename}}{{else}}&mdash;{{end}}</td>
+          <td class="mono" style="color:var(--muted);font-size:0.8rem;">{{if .Meta}}{{.Meta}}{{else}}&mdash;{{end}}</td>
+          <td class="mono">{{if .Size}}{{.Size}}{{else}}&mdash;{{end}}</td>
+          <td style="white-space:nowrap;">
+            {{if .DownloadURL}}<a href="{{.DownloadURL}}">Download</a> &middot; {{end}}
+            <a href="{{.OCIURL}}">OCI</a>
+          </td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+{{if .Readme}}
+  <div class="card">
+    <div class="snippet-label">README</div>
+    <pre class="readme">{{.Readme}}</pre>
+  </div>
+{{end}}
+`
+
+const statusContentHTML = `
+<h1 style="margin:0 0 18px;font-size:1.45rem;">Registry Status</h1>
+
+<div class="kv-grid">
+  <div class="kv">
+    <div class="kv-k">Storage Backend</div>
+    <div class="kv-v mono">{{.Status.Storage}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Authentication</div>
+    <div class="kv-v mono">{{.Status.AuthMode}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Anonymous Pull</div>
+    <div class="kv-v">{{if .Status.AnonymousPull}}Enabled{{else}}Disabled{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">UI Management</div>
+    <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+  <table>
+    <thead>
+      <tr>
+        <th>Ecosystem</th>
+        <th>Endpoint</th>
+        <th>Status</th>
+        <th>Pull-Through Upstreams</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="badge badge-oci">OCI</span> Containers &amp; Artifacts</td>
+        <td class="mono">{{.BaseURL}}/v2/</td>
+        <td>Enabled</td>
+        <td>
+          {{if .Status.OCIUpstreams}}
+            {{range .Status.OCIUpstreams}}
+              <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}} ({{join .Match ", "}})</div>
+            {{end}}
+          {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+        </td>
+      </tr>
+      {{range .Status.Ecosystems}}
+        <tr>
+          <td><span class="badge badge-{{.Name}}">{{.DisplayName}}</span></td>
+          <td class="mono">{{$.BaseURL}}{{.MountPath}}</td>
+          <td>{{if .Enabled}}Enabled{{else}}<span style="color:var(--muted);">Disabled</span>{{end}}</td>
+          <td>
+            {{if .Upstreams}}
+              {{range .Upstreams}}
+                <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}}{{if .IndexTTL}} (ttl {{.IndexTTL}}){{end}}{{if .Exclude}} [exclude: {{join .Exclude ", "}}]{{end}}</div>
+              {{end}}
+            {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+          </td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <div class="snippet-label">Operational Probes</div>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;" class="mono">
+    <a href="/healthz">/healthz</a>
+    <a href="/readyz">/readyz</a>
+    <a href="/v2/">/v2/</a>
+    <a href="/_oci">Raw OCI Explorer</a>
+  </div>
+</div>
+`
+
+const loginContentHTML = `
+<div class="card login-card">
+  <h1 style="margin:0 0 6px;font-size:1.3rem;">Sign in to Cairn</h1>
+  <p style="margin:0 0 18px;color:var(--muted);font-size:0.88rem;">
+    {{if .HasUsers}}Enter your registry username and password, or leave username blank to sign in with an API token.{{else}}Enter your Cairn API token to sign in.{{end}}
+  </p>
+  {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+  <form method="POST" action="/_login">
+    <input type="hidden" name="next" value="{{.Next}}">
+    {{if .HasUsers}}
+      <div class="field">
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" placeholder="alice (or blank for token)">
+      </div>
+    {{end}}
+    <div class="field">
+      <label for="password">{{if .HasUsers}}Password or API token{{else}}API token{{end}}</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    </div>
+    <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Sign in</button>
+  </form>
+</div>
+`

@@ -312,4 +312,16 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 			t.Errorf("GET %s body missing %q: %s", tc.path, tc.substr, rec.Body.String())
 		}
 	}
+
+	uiHandler, err := buildUIHandler(cfg, rt, reg, cat, man, nil)
+	if err != nil {
+		t.Fatalf("buildUIHandler: %v", err)
+	}
+	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci"} {
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("UI GET %s = %d; want 200", p, rec.Code)
+		}
+	}
 }

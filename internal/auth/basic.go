@@ -292,6 +292,24 @@ func (a *BasicAuthenticator) PrincipalForUsername(username string) (Principal, b
 	}, true
 }
 
+// PrincipalForTokenName returns the compiled [Principal] (with its configured
+// repository permissions) for a named API token.
+func (a *BasicAuthenticator) PrincipalForTokenName(name string) (Principal, bool) {
+	if name == "" {
+		return Principal{}, false
+	}
+	for _, t := range a.tokens {
+		if t.name == name {
+			return Principal{
+				TokenName:   t.name,
+				FullAccess:  t.fullAccess,
+				Permissions: t.permissions,
+			}, true
+		}
+	}
+	return Principal{}, false
+}
+
 // HasUsers reports whether at least one Basic user is configured.
 func (a *BasicAuthenticator) HasUsers() bool {
 	return len(a.users) > 0
