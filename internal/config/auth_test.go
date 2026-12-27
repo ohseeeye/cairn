@@ -193,3 +193,42 @@ auth:
 		}
 	})
 }
+
+func TestAuthTokensAndScopedPermissionsYAML(t *testing.T) {
+	dir := t.TempDir()
+	tok, tokHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "cairn.yaml")
+	writeFile(t, cfgPath, fmt.Sprintf(`version: 1
+auth:
+  tokens:
+    - name: release-bot
+      token_hash: %q
+      permissions:
+        - match: ["acme/**", "**/cargo"]
+          actions: ["pull", "push"]
+  anonymous:
+    permissions:
+      - match: ["public/**"]
+        actions: ["pull"]
+`, tokHash))
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator, err := cfg.BasicAuthenticator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/pkg/cargo/api/v1/crates/new", nil)
+	req.Header.Set("Authorization", tok)
+	if p, status := authenticator.AuthorizeAction(req, "hello/cargo", auth.ActionPush); status != http.StatusOK || p.TokenName != "release-bot" {
+		t.Fatalf("token cargo push = (%+v, %d); want 200 release-bot", p, status)
+	}
+	if _, status := authenticator.AuthorizeAction(req, "other/npm", auth.ActionPush); status != http.StatusForbidden {
+		t.Fatalf("token other/npm push = %d; want 403", status)
+	}
+}

@@ -113,6 +113,15 @@ func TestRepoMappingAndValidation(t *testing.T) {
 	if !ok || back != "acme.sdk_core" {
 		t.Fatalf("PackageFromRepo = (%q, %t)", back, ok)
 	}
+	// OCI-incompatible separator sequences fall back to sanitized + deterministic hash suffix.
+	lowerMixed, repoMixed, err := nuget.RepoForPackage("Acme._Legacy")
+	if err != nil || lowerMixed != "acme._legacy" || !strings.HasPrefix(repoMixed, "acme-legacy-h") || !strings.HasSuffix(repoMixed, "/nuget") {
+		t.Fatalf("RepoForPackage(Acme._Legacy) = (%q, %q, %v)", lowerMixed, repoMixed, err)
+	}
+	_, repoAlt, err := nuget.RepoForPackage("Acme.-Legacy")
+	if err != nil || repoAlt == repoMixed {
+		t.Fatalf("expected distinct fallback repos for Acme._Legacy (%q) vs Acme.-Legacy (%q)", repoMixed, repoAlt)
+	}
 	for _, bad := range []string{"", "..bad", "bad..id", "bad/id", "bad id", ".leading"} {
 		if _, err := nuget.ValidatePackageID(bad); err == nil {
 			t.Errorf("ValidatePackageID(%q) unexpectedly succeeded", bad)

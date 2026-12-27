@@ -15,7 +15,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
-- **Auth**: none (default) or `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file)
+- **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd`), `auth.tokens` (Bearer / Cargo / NuGet `X-NuGet-ApiKey` / PyPI `__token__`), and optional repository-scoped `permissions` (`pull`/`push`/`delete`) + `auth.anonymous` rules shared across `/v2/` and `/pkg/*`
 - **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), and **NuGet v3** (`/pkg/nuget`), each with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
 
@@ -50,6 +50,7 @@ You can also invoke subcommands explicitly:
 cairn serve -config cairn.yaml
 cairn validate -config cairn.yaml
 cairn hash-password
+cairn generate-token
 ```
 
 Verify the server:
@@ -183,15 +184,10 @@ Cairn intentionally serves plain HTTP and leaves TLS termination, custom
 domains, and private network overlays (such as Caddy, nginx, or Tailscale Serve
 / a Tailscale sidecar) to the reverse proxy or network layer in front of it.
 
-### Authentication (`auth`)
+### Authentication & Authorization (`auth`)
 
 Omit `auth` to leave the registry open to anyone who can reach its listener, or
-configure `auth.basic`:
-
-#### HTTP Basic (`auth.basic`)
-
-Protects all `/v2` OCI routes with HTTP Basic Auth and gates the web UI behind
-its `/_login` session cookie:
+configure `auth.basic`, `auth.tokens`, and optional `auth.anonymous` rules:
 
 ```yaml
 auth:
@@ -201,19 +197,35 @@ auth:
     users:
       - username: alice
         password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
+        # omitting permissions grants full access
+      - username: ci-reader
+        password_hash: "$2y$10$..."
+        permissions:
+          - match: ["**"]
+            actions: ["pull"]
+  tokens:
+    - name: release-bot
+      token_hash: "$sha256$..."
+      permissions:
+        - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi"]
+          actions: ["pull", "push", "delete"]
+  anonymous:
+    permissions:
+      - match: ["public/**"]
+        actions: ["pull"]
 ```
 
-Generate hashes with the built-in subcommand (`argon2id` default, or `bcrypt`):
+Generate password hashes and API tokens with the built-in subcommands:
 
 ```sh
 cairn hash-password                 # interactive prompt -> argon2id hash
 cairn hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
+cairn generate-token                # outputs a random cairn_... token + $sha256$ hash
 ```
 
-Supported hash formats: `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`,
-`$2b$`, `$2y$`, compatible with `htpasswd -nbB`). Relative `htpasswd_file` paths
-resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`,
-or duplicate usernames fail startup.
+- **Unified repository scoping:** every OCI image and non-OCI package maps to an OCI repository name (`acme/app`, `acme/sdk/npm`, `acme-py/pypi`, `acme-hello/cargo`, `acme.hello/nuget`, `example.com/acme/hello/go`), so the same `permissions` rules (`**`, `<prefix>/**`, `**/<suffix>`, or `path.Match` globs with `pull`, `push`, `delete`) govern both `/v2/` and all `/pkg/*` ecosystems. Search and simple-index listings automatically filter results by `pull` permission.
+- **Native package-client credentials:** API tokens work directly with `Authorization: Bearer <token>` (npm `_authToken`, Docker/OCI, `curl`), raw `Authorization: <token>` (`cargo publish` / `CARGO_REGISTRIES_CAIRN_TOKEN`), `X-NuGet-ApiKey: <token>` (`dotnet nuget push --api-key`), and Basic `__token__:<token>` (`twine` / `uv publish`).
+- **Password & token hash formats:** user passwords support `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`, `$2b$`, `$2y$`, compatible with `htpasswd -nbB`); API tokens additionally support `$sha256$<hex>` (output by `cairn generate-token`). Relative `htpasswd_file` paths resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`, or duplicate usernames/token names fail startup.
 
 ### Web UI (`ui`)
 
@@ -388,12 +400,15 @@ uv pip install --default-index http://127.0.0.1:5000/pkg/pypi/simple/ acme-sdk
 
 ```toml
 # .cargo/config.toml
+[registry]
+global-credential-providers = ["cargo:token"] # required when Cairn auth is enabled
+
 [registries.cairn]
 index = "sparse+http://127.0.0.1:5000/pkg/cargo/index/"
 ```
 
 ```sh
-cargo publish --registry cairn
+CARGO_REGISTRIES_CAIRN_TOKEN="$TOKEN" cargo publish --registry cairn
 cargo search --registry cairn acme
 ```
 

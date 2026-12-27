@@ -371,3 +371,28 @@ func TestNPMPullThroughCaching(t *testing.T) {
 		t.Fatalf("offline tarball GET failed: status=%d", rec.Code)
 	}
 }
+
+func TestNPMRepoMappingFallback(t *testing.T) {
+	// Normal packages stay verbatim.
+	if repo, err := RepoForPackage("lodash"); err != nil || repo != "lodash/npm" {
+		t.Fatalf("RepoForPackage(lodash) = (%q, %v)", repo, err)
+	}
+	if repo, err := RepoForPackage("@acme/sdk"); err != nil || repo != "acme/sdk/npm" {
+		t.Fatalf("RepoForPackage(@acme/sdk) = (%q, %v)", repo, err)
+	}
+	// Legacy npm packages with OCI-incompatible mixed separators (like lodash._baseclone)
+	// fall back to sanitized + deterministic hash suffix without colliding.
+	r1, err := RepoForPackage("lodash._baseclone")
+	if err != nil || !strings.HasPrefix(r1, "lodash-baseclone-h") || !strings.HasSuffix(r1, "/npm") {
+		t.Fatalf("RepoForPackage(lodash._baseclone) = (%q, %v)", r1, err)
+	}
+	r2, err := RepoForPackage("lodash.-baseclone")
+	if err != nil || r1 == r2 {
+		t.Fatalf("expected distinct fallback repos: %q vs %q (err=%v)", r1, r2, err)
+	}
+	// Scoped packages preserve their scope prefix for scoped auth globs.
+	rs, err := RepoForPackage("@acme/foo._bar")
+	if err != nil || !strings.HasPrefix(rs, "acme/foo-bar-h") || !strings.HasSuffix(rs, "/npm") {
+		t.Fatalf("RepoForPackage(@acme/foo._bar) = (%q, %v)", rs, err)
+	}
+}

@@ -260,6 +260,14 @@ func TestHashPasswordSubcommandDispatches(t *testing.T) {
 	if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "$2") {
 		t.Fatalf("unexpected hash output: %q", stdout.String())
 	}
+
+	stdout.Reset()
+	if err := run([]string{"generate-token"}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("generate-token failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "token:      cairn_") || !strings.Contains(stdout.String(), "token_hash: $sha256$") {
+		t.Fatalf("unexpected generate-token output: %q", stdout.String())
+	}
 }
 
 func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -164,11 +165,6 @@ type handler struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r, ok := packages.RequireBasicAuth(w, r, h.deps.Auth)
-	if !ok {
-		return
-	}
-
 	rel, ok := strings.CutPrefix(r.URL.Path, h.deps.MountPrefix)
 	if !ok {
 		http.NotFound(w, r)
@@ -218,6 +214,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPush, nil)
+	if !ok {
+		return
+	}
 	tmp, err := os.CreateTemp("", "cairn-gomod-*.zip")
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "gomod: create temp zip", "error", err)
@@ -262,6 +262,9 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	repo, err := RepoForModule(modPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
 		return
 	}
 	tag := packages.EncodeTag(version)
@@ -479,6 +482,9 @@ func (h *handler) handleList(w http.ResponseWriter, r *http.Request, modEsc stri
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
+		return
+	}
 	versions, err := h.listVersions(r.Context(), modPath, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "gomod: list versions", "module", modPath, "error", err)
@@ -519,6 +525,9 @@ func (h *handler) handleLatest(w http.ResponseWriter, r *http.Request, modEsc st
 	repo, err := RepoForModule(modPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
 	versions, err := h.listVersions(r.Context(), modPath, repo)
@@ -576,6 +585,9 @@ func (h *handler) handleVersionAsset(w http.ResponseWriter, r *http.Request, mod
 	repo, err := RepoForModule(modPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
 

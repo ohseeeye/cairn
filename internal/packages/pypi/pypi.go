@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -256,10 +257,6 @@ type handler struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.checkAuth(w, r) {
-		return
-	}
-
 	rawPath := r.URL.EscapedPath()
 	rel, ok := strings.CutPrefix(rawPath, h.deps.MountPrefix)
 	if !ok {
@@ -352,15 +349,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (h *handler) checkAuth(w http.ResponseWriter, r *http.Request) bool {
-	if h.deps.Auth == nil {
-		return true
-	}
-	_, ok := packages.RequireBasicAuth(w, r, h.deps.Auth)
-	return ok
-}
-
 func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPush, nil)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxErr *http.MaxBytesError
@@ -389,6 +382,9 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	norm, repo, err := RepoForProject(rawName)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
 		return
 	}
 	if strings.HasPrefix(version, "_") || strings.ContainsAny(version, "/\\ \t\r\n") {
@@ -793,7 +789,11 @@ func (h *handler) updateIndex(ctx context.Context, repo, displayName, norm strin
 }
 
 func (h *handler) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {
-	projects, err := h.listHostedProjects(r.Context())
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, nil)
+	if !ok {
+		return
+	}
+	projects, err := h.listHostedProjects(r.Context(), principal)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "pypi: list hosted projects", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -851,7 +851,7 @@ func (h *handler) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func (h *handler) listHostedProjects(ctx context.Context) ([]string, error) {
+func (h *handler) listHostedProjects(ctx context.Context, principal auth.Principal) ([]string, error) {
 	seen := make(map[string]struct{})
 	if h.deps.Catalog != nil {
 		for summary, err := range h.deps.Catalog.Catalog(ctx, &storage.CatalogParameters{
@@ -859,6 +859,9 @@ func (h *handler) listHostedProjects(ctx context.Context) ([]string, error) {
 		}) {
 			if err != nil {
 				return nil, err
+			}
+			if !principal.Can(summary.Name, auth.ActionPull) {
+				continue
 			}
 			if proj, ok := ProjectFromRepo(summary.Name); ok {
 				seen[proj] = struct{}{}
@@ -868,6 +871,9 @@ func (h *handler) listHostedProjects(ctx context.Context) ([]string, error) {
 		for name, err := range h.deps.Registry.Repositories(ctx, "") {
 			if err != nil {
 				return nil, err
+			}
+			if !principal.Can(name, auth.ActionPull) {
+				continue
 			}
 			if proj, ok := ProjectFromRepo(name); ok {
 				seen[proj] = struct{}{}
@@ -886,6 +892,9 @@ func (h *handler) handleSimpleProject(w http.ResponseWriter, r *http.Request, no
 	_, repo, err := RepoForProject(norm)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
 
@@ -1079,6 +1088,9 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 	norm, repo, err := RepoForProject(projName)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
 

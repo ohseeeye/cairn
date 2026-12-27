@@ -52,7 +52,9 @@ func TestParseAndLoadHtpasswd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded) != 2 || loaded[0] != users[0] || loaded[1] != users[1] {
+	if len(loaded) != 2 ||
+		loaded[0].Username != users[0].Username || loaded[0].PasswordHash != users[0].PasswordHash ||
+		loaded[1].Username != users[1].Username || loaded[1].PasswordHash != users[1].PasswordHash {
 		t.Fatalf("LoadHtpasswdFile mismatch: %+v", loaded)
 	}
 

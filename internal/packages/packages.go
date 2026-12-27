@@ -127,6 +127,28 @@ func DecodeTag(tag string) string {
 	return strings.ReplaceAll(s, "_5f_", "_")
 }
 
+// SanitizeOCISegment converts an arbitrary lowercase package identifier segment
+// into a valid OCI repository path component by keeping ASCII alphanumerics and
+// collapsing any separator run ('.', '-', '_') into a single '-'.
+func SanitizeOCISegment(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSep := true
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastSep = false
+			continue
+		}
+		if (c == '.' || c == '-' || c == '_') && !lastSep {
+			b.WriteByte('-')
+			lastSep = true
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
 // PushBytesBlob uploads data to repo as a content-addressed OCI blob and returns
 // its descriptor with mediaType populated.
 func PushBytesBlob(ctx context.Context, reg oci.Registry, repo, mediaType string, data []byte) (oci.Descriptor, error) {
@@ -143,21 +165,115 @@ func PushBytesBlob(ctx context.Context, reg oci.Registry, repo, mediaType string
 	return pushed, nil
 }
 
-// RequireBasicAuth enforces HTTP Basic auth when authenticator is non-nil.
+// RequireBasicAuth enforces authentication when authenticator is non-nil.
 // On success it returns the enriched request and true; on failure it writes
 // a 401 challenge and returns false.
 func RequireBasicAuth(w http.ResponseWriter, r *http.Request, authenticator *auth.BasicAuthenticator) (*http.Request, bool) {
 	if authenticator == nil {
 		return r, true
 	}
-	username, password, ok := r.BasicAuth()
-	if !ok || authenticator.VerifyCredentials(r.Context(), username, password) != nil {
+	p, ok := authenticator.AuthenticateRequest(r)
+	if !ok {
 		w.Header().Set("WWW-Authenticate", authenticator.Challenge())
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return r, false
 	}
-	ctx := auth.WithPrincipal(r.Context(), auth.Principal{Username: username})
-	return r.WithContext(ctx), true
+	return r.WithContext(auth.WithPrincipal(r.Context(), p)), true
+}
+
+func defaultWriteAuthError(w http.ResponseWriter, status int, msg string) {
+	http.Error(w, msg, status)
+}
+
+// Authorize enforces authentication and repository-scoped authorization for a
+// known OCI repository and action. When authenticator is nil, it returns a
+// full-access principal and true.
+func Authorize(
+	w http.ResponseWriter,
+	r *http.Request,
+	authenticator *auth.BasicAuthenticator,
+	repo string,
+	action auth.Action,
+	writeErr func(http.ResponseWriter, int, string),
+) (auth.Principal, bool) {
+	if authenticator == nil {
+		return auth.Principal{FullAccess: true}, true
+	}
+	if writeErr == nil {
+		writeErr = defaultWriteAuthError
+	}
+	p, status := authenticator.AuthorizeAction(r, repo, action)
+	switch status {
+	case http.StatusOK:
+		return p, true
+	case http.StatusForbidden:
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return auth.Principal{}, false
+	default:
+		w.Header().Set("WWW-Authenticate", authenticator.Challenge())
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return auth.Principal{}, false
+	}
+}
+
+// AuthorizeAny authenticates r and checks that the caller holds at least one
+// permission granting action (used for search/listing endpoints and before
+// reading request bodies on body-routed uploads).
+func AuthorizeAny(
+	w http.ResponseWriter,
+	r *http.Request,
+	authenticator *auth.BasicAuthenticator,
+	action auth.Action,
+	writeErr func(http.ResponseWriter, int, string),
+) (auth.Principal, bool) {
+	if authenticator == nil {
+		return auth.Principal{FullAccess: true}, true
+	}
+	if writeErr == nil {
+		writeErr = defaultWriteAuthError
+	}
+	p, ok := authenticator.AuthenticateRequest(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", authenticator.Challenge())
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return auth.Principal{}, false
+	}
+	if p.HasAnyAction(action) {
+		return p, true
+	}
+	if p.Anonymous {
+		w.Header().Set("WWW-Authenticate", authenticator.Challenge())
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return auth.Principal{}, false
+	}
+	writeErr(w, http.StatusForbidden, "forbidden")
+	return auth.Principal{}, false
+}
+
+// AuthorizeRepo checks whether an already-authenticated principal may perform
+// action on repo, writing 401 (for anonymous) or 403 (for authenticated) on
+// denial.
+func AuthorizeRepo(
+	w http.ResponseWriter,
+	authenticator *auth.BasicAuthenticator,
+	p auth.Principal,
+	repo string,
+	action auth.Action,
+	writeErr func(http.ResponseWriter, int, string),
+) bool {
+	if authenticator == nil || p.Can(repo, action) {
+		return true
+	}
+	if writeErr == nil {
+		writeErr = defaultWriteAuthError
+	}
+	if p.Anonymous {
+		w.Header().Set("WWW-Authenticate", authenticator.Challenge())
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	writeErr(w, http.StatusForbidden, "forbidden")
+	return false
 }
 
 // ExternalBaseURL resolves the externally visible scheme://host for generating

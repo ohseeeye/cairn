@@ -43,6 +43,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		switch args[0] {
 		case "hash-password":
 			return auth.RunHashPassword(args[1:], stdin, stdout, stderr)
+		case "generate-token":
+			return auth.RunGenerateToken(args[1:], stdout, stderr)
 		case "validate":
 			return runValidate(args[1:], stdout, stderr)
 		case "serve":
@@ -80,8 +82,17 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	}
 	listener := "http"
 	authMode := "none"
-	if cfg.Auth != nil && cfg.Auth.Basic != nil {
-		authMode = "basic"
+	if cfg.Auth != nil {
+		hasBasic := cfg.Auth.Basic != nil
+		hasTokens := len(cfg.Auth.Tokens) > 0
+		switch {
+		case hasBasic && hasTokens:
+			authMode = "basic+tokens"
+		case hasBasic:
+			authMode = "basic"
+		case hasTokens:
+			authMode = "tokens"
+		}
 	}
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))

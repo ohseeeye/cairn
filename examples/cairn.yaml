@@ -22,8 +22,8 @@ server:
   http:
     listen: 0.0.0.0:5000
 
-# Optional HTTP Basic authentication.
-# Omit auth entirely to leave the registry open to anyone who can reach it.
+# Optional authentication and repository-scoped authorization for /v2, /pkg/*,
+# and the web UI. Omit auth entirely to leave the registry open.
 # auth:
 #   basic:
 #     realm: cairn # optional; defaults to "cairn"
@@ -34,8 +34,26 @@ server:
 #     users:
 #       - username: alice
 #         password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
-#       - username: bob
+#         # Omitting permissions grants full access across all repositories.
+#       - username: ci-reader
 #         password_hash: "$2y$10$..."
+#         permissions:
+#           - match: ["**"]
+#             actions: ["pull"]
+#   # Optional API tokens (accepted via Authorization: Bearer, Cargo raw
+#   # Authorization, NuGet X-NuGet-ApiKey, and PyPI Basic __token__:<token>).
+#   # Generate tokens + $sha256$ hashes with `cairn generate-token`.
+#   tokens:
+#     - name: release-bot
+#       token_hash: "$sha256$..."
+#       permissions:
+#         - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi"]
+#           actions: ["pull", "push", "delete"]
+#   # Optional unauthenticated permissions (for example public pull with authenticated push).
+#   anonymous:
+#     permissions:
+#       - match: ["public/**"]
+#         actions: ["pull"]
 
 # Optional web UI (ociui) served alongside /v2. Enabled with management actions by default.
 ui:

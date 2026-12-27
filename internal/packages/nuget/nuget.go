@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -127,14 +128,26 @@ func ValidatePackageID(id string) (string, error) {
 
 // RepoForPackage maps a NuGet package ID to its lowercase ID and OCI repository
 // name using the "/nuget" suffix (for example "Acme.Sdk" -> "acme.sdk/nuget").
+// Valid NuGet IDs containing OCI-incompatible separator sequences (such as
+// "Acme._Legacy") are sanitized with a deterministic hash suffix so distinct
+// package IDs never collide.
 func RepoForPackage(id string) (string, string, error) {
 	lower, err := ValidatePackageID(id)
 	if err != nil {
 		return "", "", err
 	}
 	repo := lower + "/" + ModuleName
+	if ociref.IsValidRepository(repo) && len(repo) <= 255 {
+		return lower, repo, nil
+	}
+	clean := packages.SanitizeOCISegment(lower)
+	if clean == "" {
+		clean = "p"
+	}
+	sum := sha256.Sum256([]byte(lower))
+	repo = clean + "-h" + hex.EncodeToString(sum[:4]) + "/" + ModuleName
 	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
-		return "", "", fmt.Errorf("NuGet package %q cannot map to a valid OCI repository", id)
+		repo = "pkg-" + hex.EncodeToString(sum[:16]) + "/" + ModuleName
 	}
 	return lower, repo, nil
 }
@@ -237,10 +250,6 @@ type handler struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.checkAuth(w, r) {
-		return
-	}
-
 	rawPath := r.URL.EscapedPath()
 	rel, ok := strings.CutPrefix(rawPath, h.deps.MountPrefix)
 	if !ok {
@@ -331,14 +340,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (h *handler) checkAuth(w http.ResponseWriter, r *http.Request) bool {
-	if h.deps.Auth == nil {
-		return true
-	}
-	_, ok := packages.RequireBasicAuth(w, r, h.deps.Auth)
-	return ok
-}
-
 func (h *handler) handleServiceIndex(w http.ResponseWriter, r *http.Request) {
 	base := packages.ExternalBaseURL(r, h.deps.ExternalURL) + h.deps.MountPrefix
 	doc := map[string]any{
@@ -378,6 +379,10 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any, cacheC
 }
 
 func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPush, nil)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxNupkgBytes+4096)
 
 	nupkgBytes, err := readPushedNupkg(r)
@@ -403,6 +408,9 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	lowerID, repo, err := RepoForPackage(meta.ID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, nil) {
 		return
 	}
 	version := strings.TrimSpace(meta.Version)
@@ -677,6 +685,9 @@ func (h *handler) handleUnlist(w http.ResponseWriter, r *http.Request, id, versi
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionDelete, nil); !ok {
+		return
+	}
 	lowerVer := strings.ToLower(version)
 	err = h.updateIndex(r.Context(), repo, id, lowerID, func(idx *packageIndex) error {
 		for i := range idx.Versions {
@@ -713,6 +724,9 @@ func (h *handler) routeFlatContainer(w http.ResponseWriter, r *http.Request, res
 	lowerID, repo, err := RepoForPackage(idRaw)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
 
@@ -863,6 +877,9 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
+		return
+	}
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -993,6 +1010,10 @@ func nonNilStrings(in []string) []string {
 }
 
 func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, nil)
+	if !ok {
+		return
+	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	skip := 0
 	if raw := r.URL.Query().Get("skip"); raw != "" {
@@ -1019,7 +1040,7 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
 			}
-			if _, ok := PackageFromRepo(summary.Name); ok {
+			if _, ok := PackageFromRepo(summary.Name); ok && principal.Can(summary.Name, auth.ActionPull) {
 				repoNames = append(repoNames, summary.Name)
 			}
 		}
@@ -1029,7 +1050,7 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
 			}
-			if _, ok := PackageFromRepo(repoName); ok {
+			if _, ok := PackageFromRepo(repoName); ok && principal.Can(repoName, auth.ActionPull) {
 				repoNames = append(repoNames, repoName)
 			}
 		}

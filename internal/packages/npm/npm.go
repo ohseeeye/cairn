@@ -14,6 +14,7 @@ package npm
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
@@ -29,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -142,18 +144,36 @@ func isValidNPMSegment(s string) bool {
 // using the "/npm" suffix:
 //   - "lodash"    -> "lodash/npm"
 //   - "@acme/sdk" -> "acme/sdk/npm"
+//
+// Valid npm names containing OCI-incompatible separator sequences (such as
+// "lodash._baseclone") or exceeding 255 bytes are sanitized with a deterministic
+// hash suffix so distinct package names never collide.
 func RepoForPackage(pkgName string) (string, error) {
 	if err := ValidatePackageName(pkgName); err != nil {
 		return "", err
 	}
-	var repo string
+	raw := pkgName
 	if strings.HasPrefix(pkgName, "@") {
-		repo = pkgName[1:] + "/" + ModuleName
-	} else {
-		repo = pkgName + "/" + ModuleName
+		raw = pkgName[1:]
 	}
+	repo := raw + "/" + ModuleName
+	if ociref.IsValidRepository(repo) && len(repo) <= 255 {
+		return repo, nil
+	}
+	parts := strings.Split(raw, "/")
+	norm := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		clean := packages.SanitizeOCISegment(strings.ToLower(seg))
+		if clean == "" {
+			clean = "p"
+		}
+		norm = append(norm, clean)
+	}
+	sum := sha256.Sum256([]byte(pkgName))
+	norm[len(norm)-1] += "-h" + hex.EncodeToString(sum[:4])
+	repo = strings.Join(norm, "/") + "/" + ModuleName
 	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
-		return "", fmt.Errorf("npm package %q cannot map to a valid OCI repository", pkgName)
+		repo = "pkg-" + hex.EncodeToString(sum[:16]) + "/" + ModuleName
 	}
 	return repo, nil
 }
@@ -198,10 +218,6 @@ type handler struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.checkAuth(w, r) {
-		return
-	}
-
 	rawPath := r.URL.EscapedPath()
 	rel, ok := strings.CutPrefix(rawPath, h.deps.MountPrefix)
 	if !ok {
@@ -269,19 +285,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *handler) checkAuth(w http.ResponseWriter, r *http.Request) bool {
-	if h.deps.Auth == nil {
-		return true
-	}
-	username, password, ok := r.BasicAuth()
-	if !ok || h.deps.Auth.VerifyCredentials(r.Context(), username, password) != nil {
-		w.Header().Set("WWW-Authenticate", h.deps.Auth.Challenge())
-		writeNPMError(w, http.StatusUnauthorized, "unauthorized")
-		return false
-	}
-	return true
-}
-
 func unescapePackageName(raw string) (string, error) {
 	decoded, err := url.PathUnescape(raw)
 	if err != nil {
@@ -318,6 +321,9 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 	repo, err := RepoForPackage(pkgName)
 	if err != nil {
 		writeNPMError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPush, writeNPMError); !ok {
 		return
 	}
 
@@ -669,6 +675,9 @@ func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, pkgNam
 		writeNPMError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, writeNPMError); !ok {
+		return
+	}
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -756,6 +765,9 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 		writeNPMError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, writeNPMError); !ok {
+		return
+	}
 
 	// 1. Check local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
@@ -840,6 +852,9 @@ func (h *handler) routeDistTags(w http.ResponseWriter, r *http.Request, rest str
 			writeNPMError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, writeNPMError); !ok {
+			return
+		}
 		idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 		if err != nil {
 			writeNPMError(w, http.StatusInternalServerError, "internal server error")
@@ -867,6 +882,9 @@ func (h *handler) routeDistTags(w http.ResponseWriter, r *http.Request, rest str
 
 	switch r.Method {
 	case http.MethodPut:
+		if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPush, writeNPMError); !ok {
+			return
+		}
 		var targetVersion string
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&targetVersion); err != nil || targetVersion == "" {
 			writeNPMError(w, http.StatusBadRequest, "dist-tag value must be a JSON string version")
@@ -900,6 +918,9 @@ func (h *handler) routeDistTags(w http.ResponseWriter, r *http.Request, rest str
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 
 	case http.MethodDelete:
+		if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionDelete, writeNPMError); !ok {
+			return
+		}
 		if distTag == "latest" {
 			writeNPMError(w, http.StatusBadRequest, "cannot delete latest dist-tag")
 			return
@@ -935,6 +956,10 @@ func (h *handler) routeDistTags(w http.ResponseWriter, r *http.Request, rest str
 }
 
 func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, writeNPMError)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	text := strings.TrimSpace(q.Get("text"))
 	size := 20
@@ -970,6 +995,9 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 				h.deps.Logger.ErrorContext(r.Context(), "npm: catalog search", "error", err)
 				writeNPMError(w, http.StatusInternalServerError, "internal server error")
 				return
+			}
+			if !principal.Can(summary.Name, auth.ActionPull) {
+				continue
 			}
 			name := summary.Annotations[AnnotationPackage]
 			if name == "" {

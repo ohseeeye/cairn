@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -287,10 +288,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.checkAuth(w, r) {
-		return
-	}
-
 	// Sparse index files: GET/HEAD /pkg/cargo/index/<prefix>/<crate>
 	if idxRel, ok := strings.CutPrefix(rel, "index/"); ok {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -368,19 +365,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeCargoError(w, http.StatusNotFound, "not found")
 }
 
-func (h *handler) checkAuth(w http.ResponseWriter, r *http.Request) bool {
-	if h.deps.Auth == nil {
-		return true
-	}
-	username, password, ok := r.BasicAuth()
-	if !ok || h.deps.Auth.VerifyCredentials(r.Context(), username, password) != nil {
-		w.Header().Set("WWW-Authenticate", h.deps.Auth.Challenge())
-		writeCargoError(w, http.StatusUnauthorized, "unauthorized")
-		return false
-	}
-	return true
-}
-
 func writeCargoError(w http.ResponseWriter, status int, detail string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -391,10 +375,11 @@ func writeCargoError(w http.ResponseWriter, status int, detail string) {
 
 func (h *handler) handleConfigJSON(w http.ResponseWriter, r *http.Request) {
 	baseURL := packages.ExternalBaseURL(r, h.deps.ExternalURL)
+	authRequired := h.deps.Auth != nil && !h.deps.Auth.AllowsAnonymousPull()
 	doc := map[string]any{
 		"dl":            fmt.Sprintf("%s%s/api/v1/crates/{crate}/{version}/download", baseURL, h.deps.MountPrefix),
 		"api":           baseURL + h.deps.MountPrefix,
-		"auth-required": h.deps.Auth != nil,
+		"auth-required": authRequired,
 	}
 	body, err := json.Marshal(doc)
 	if err != nil {
@@ -412,6 +397,10 @@ func (h *handler) handleConfigJSON(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPush, writeCargoError)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxMetaBytes+maxCrateBytes+16)
 
 	var metaLen uint32
@@ -458,6 +447,9 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 	repo, err := RepoForCrate(meta.Name)
 	if err != nil {
 		writeCargoError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !packages.AuthorizeRepo(w, h.deps.Auth, principal, repo, auth.ActionPush, writeCargoError) {
 		return
 	}
 	if meta.Vers == "" || strings.HasPrefix(meta.Vers, "_") || strings.ContainsAny(meta.Vers, "/\\ \t\r\n") {
@@ -659,6 +651,9 @@ func (h *handler) handleSparseIndex(w http.ResponseWriter, r *http.Request, idxR
 		writeCargoError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, writeCargoError); !ok {
+		return
+	}
 
 	// 1. Local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
@@ -713,6 +708,9 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 	repo, err := RepoForCrate(crateName)
 	if err != nil {
 		writeCargoError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, writeCargoError); !ok {
 		return
 	}
 
@@ -788,6 +786,13 @@ func (h *handler) handleYank(w http.ResponseWriter, r *http.Request, crateName, 
 		writeCargoError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	action := auth.ActionPush
+	if yanked {
+		action = auth.ActionDelete
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, action, writeCargoError); !ok {
+		return
+	}
 	err = h.updateIndex(r.Context(), repo, crateName, func(idx *crateIndex) error {
 		if len(idx.Versions) == 0 {
 			return errVersionNotFound
@@ -815,6 +820,10 @@ func (h *handler) handleYank(w http.ResponseWriter, r *http.Request, crateName, 
 }
 
 func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	principal, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, writeCargoError)
+	if !ok {
+		return
+	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	perPage := 10
 	if raw := r.URL.Query().Get("per_page"); raw != "" {
@@ -840,6 +849,9 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 				writeCargoError(w, http.StatusInternalServerError, "internal server error")
 				return
 			}
+			if !principal.Can(summary.Name, auth.ActionPull) {
+				continue
+			}
 			name := summary.Annotations[AnnotationCrate]
 			if name == "" {
 				var ok bool
@@ -862,6 +874,9 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if _, ok := CrateFromRepo(repoName); !ok {
+				continue
+			}
+			if !principal.Can(repoName, auth.ActionPull) {
 				continue
 			}
 			idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repoName)
