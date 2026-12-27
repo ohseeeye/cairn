@@ -158,6 +158,7 @@ run_open_suite() {
   if should_run pypi;  then run_suite_container "open/pypi"  "$PYTHON_IMAGE" "$SCRIPT_DIR/suites/pypi.sh"; fi
   if should_run cargo; then run_suite_container "open/cargo" "$RUST_IMAGE"   "$SCRIPT_DIR/suites/cargo.sh"; fi
   if should_run nuget; then run_suite_container "open/nuget" "$DOTNET_IMAGE" "$SCRIPT_DIR/suites/nuget.sh"; fi
+  if should_run apt;   then run_suite_container "open/apt"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/apt.sh"; fi
   if should_run git;   then run_suite_container "open/git"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/git.sh"; fi
   if should_run oci;   then run_suite_container "open/oci"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/oci.sh"; fi
 
@@ -204,7 +205,7 @@ auth:
     - name: release-bot
       token_hash: "$rw_hash"
       permissions:
-        - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi", "example.com/acme/**"]
+        - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi", "**/apt", "example.com/acme/**"]
           actions: ["pull", "push", "delete"]
     - name: ci-reader
       token_hash: "$ro_hash"
@@ -222,6 +223,7 @@ EOF
   if should_run pypi;  then run_suite_container "auth/pypi"  "$PYTHON_IMAGE" "$SCRIPT_DIR/suites/pypi.sh"  "$WORK_DIR/auth.env"; fi
   if should_run cargo; then run_suite_container "auth/cargo" "$RUST_IMAGE"   "$SCRIPT_DIR/suites/cargo.sh" "$WORK_DIR/auth.env"; fi
   if should_run nuget; then run_suite_container "auth/nuget" "$DOTNET_IMAGE" "$SCRIPT_DIR/suites/nuget.sh" "$WORK_DIR/auth.env"; fi
+  if should_run apt;   then run_suite_container "auth/apt"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/apt.sh"   "$WORK_DIR/auth.env"; fi
   if should_run git;   then run_suite_container "auth/git"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/git.sh"   "$WORK_DIR/auth.env"; fi
   if should_run oci;   then run_suite_container "auth/oci"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/oci.sh"   "$WORK_DIR/auth.env"; fi
 

@@ -286,7 +286,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		t.Fatalf("expected working SQLite readyCheck")
 	}
 
-	router, err := buildPackageRouter(cfg, rt.ExternalURL, reg, cat, man, newCache, nil)
+	router, err := buildPackageRouter(cfg, rt, reg, cat, man, newCache, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +301,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		{"/pkg/pypi/simple/", http.StatusOK, "Simple Index"},
 		{"/pkg/cargo/index/config.json", http.StatusOK, "https://cairn.example.com/pkg/cargo/api/v1/crates/{crate}/{version}/download"},
 		{"/pkg/nuget/v3/index.json", http.StatusOK, "https://cairn.example.com/pkg/nuget/v3-flatcontainer/"},
+		{"/pkg/apt/key.gpg", http.StatusOK, "BEGIN PGP PUBLIC KEY BLOCK"},
 	}
 	for _, tc := range checks {
 		rec := httptest.NewRecorder()

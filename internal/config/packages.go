@@ -19,7 +19,24 @@ type PackagesConfig struct {
 	PyPI  *PackageEcosystemConfig `yaml:"pypi"`
 	Cargo *PackageEcosystemConfig `yaml:"cargo"`
 	NuGet *PackageEcosystemConfig `yaml:"nuget"`
+	APT   *APTConfig              `yaml:"apt"`
 	Git   *GitConfig              `yaml:"git"`
+}
+
+// APTConfig configures Debian/Ubuntu APT repository hosting under /pkg/apt.
+type APTConfig struct {
+	Enabled        *bool  `yaml:"enabled"`
+	SigningKeyFile string `yaml:"signing_key_file"`
+	Origin         string `yaml:"origin"`
+	Label          string `yaml:"label"`
+}
+
+// IsEnabled reports whether APT hosting is enabled (defaults to true).
+func (a *APTConfig) IsEnabled() bool {
+	if a == nil || a.Enabled == nil {
+		return true
+	}
+	return *a.Enabled
 }
 
 // GitConfig configures OCI-backed Git Smart HTTP hosting under /git/.
@@ -122,6 +139,9 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	p.PyPI.resolvePaths(baseDir)
 	p.Cargo.resolvePaths(baseDir)
 	p.NuGet.resolvePaths(baseDir)
+	if p.APT != nil && p.APT.SigningKeyFile != "" && !filepath.IsAbs(p.APT.SigningKeyFile) {
+		p.APT.SigningKeyFile = filepath.Join(baseDir, p.APT.SigningKeyFile)
+	}
 }
 
 func (e *PackageEcosystemConfig) resolvePaths(baseDir string) {
@@ -165,6 +185,9 @@ func (p PackagesConfig) Validate() error {
 		if err := p.NuGet.Validate(); err != nil {
 			return fmt.Errorf("nuget: %w", err)
 		}
+	}
+	if p.APT != nil && p.APT.SigningKeyFile != "" && strings.TrimSpace(p.APT.SigningKeyFile) == "" {
+		return errors.New("apt: signing_key_file must not be whitespace")
 	}
 	return nil
 }

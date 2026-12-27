@@ -10,6 +10,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -32,6 +33,7 @@ var allEcosystems = []ecosystemMeta{
 	{Key: "pypi", Label: "PyPI", ArtifactType: pypi.ArtifactType},
 	{Key: "cargo", Label: "Cargo", ArtifactType: cargo.ArtifactType},
 	{Key: "nuget", Label: "NuGet", ArtifactType: nuget.ArtifactType},
+	{Key: "apt", Label: "APT", ArtifactType: apt.ArtifactType},
 }
 
 func classifyRepository(repo string, artifactTypes []string, annotations map[string]string) (ecoKey, ecoLabel, displayName string) {
@@ -93,6 +95,16 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 				}
 			}
 			return "nuget", "NuGet", name
+		case apt.ArtifactType:
+			name := annotations[apt.AnnotationPackage]
+			if name == "" {
+				if p, ok := apt.PackageFromRepo(repo); ok {
+					name = p
+				} else {
+					name = repo
+				}
+			}
+			return "apt", "APT", name
 		}
 	}
 
@@ -120,6 +132,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	case strings.HasSuffix(repo, "/"+nuget.ModuleName):
 		if p, ok := nuget.PackageFromRepo(repo); ok {
 			return "nuget", "NuGet", p
+		}
+	case strings.HasSuffix(repo, "/"+apt.ModuleName):
+		if p, ok := apt.PackageFromRepo(repo); ok {
+			return "apt", "APT", p
 		}
 	}
 	return "oci", "OCI", repo
@@ -227,6 +243,9 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
+			if isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
+				continue
+			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
 			detailURL := "/" + summary.Name + "/tags/list"
 			if ecoKey == "git" {
@@ -258,6 +277,9 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 		for repoName, err := range h.scopedReg.Repositories(ctx, "") {
 			if err != nil {
 				return nil, err
+			}
+			if isInternalAPTDistRepo(repoName, nil) {
+				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil)
 			if qLower != "" && !strings.Contains(strings.ToLower(repoName), qLower) && !strings.Contains(strings.ToLower(displayName), qLower) {
@@ -291,6 +313,13 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 		return strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName))
 	})
 	return items, nil
+}
+
+func isInternalAPTDistRepo(repo string, artifactTypes []string) bool {
+	if strings.HasPrefix(repo, "dists/") && strings.HasSuffix(repo, "/"+apt.ModuleName) {
+		return true
+	}
+	return slices.Contains(artifactTypes, apt.ArtifactTypeDist)
 }
 
 func formatUpdatedTime(t time.Time) string {

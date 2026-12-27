@@ -52,6 +52,7 @@ SSH:
 ## Storage & Ecosystems
 
 - [ ] **PostgreSQL metadata & discovery backend** — `internal/storage/postgres` implementing `oci.Registry`, `CatalogSearch`, and `ManifestSearch` (paired with S3/object storage for blobs) for multi-instance HA deployments with indexed discovery.
-- [ ] **Additional package managers** — Maven, RubyGems, Composer, Debian (APT), Alpine (APK), RPM, Conda, and Terraform provider/module registries.
+- [x] **Debian / Ubuntu APT repository (`/pkg/apt`)** — hosted binary `.deb` (`control.tar.{gz,xz,zst}`) and `deb-src` source packages (`.dsc` + tarballs via multipart `POST` or stateless multi-node staged `PUT`), pure-Go OpenPGP `InRelease`/`Release.gpg` signing (`cairn generate-apt-key`, `packages.apt.signing_key_file`, or auto-persisted single-node key), CAS-updated per-dist indexes, S3 presigned redirects, scoped auth, UI integration, and real Debian `apt-get` E2E tests.
+- [ ] **Additional package managers** — Maven, RubyGems, Composer, Alpine (APK), RPM, Conda, and Terraform provider/module registries.
 - [ ] **Multi-cloud pool backbone (optional mesh)** — optional `tsnet` / WireGuard overlay strictly for inter-cluster pool replication across disparate clouds (leaving client-facing listeners on plain HTTP behind Caddy/ingress).
 - [ ] **Retention policies & webhooks** — keep-last-*N* / prerelease expiration rules, immutability locks, and outbound webhooks on publish/yank/delete events.

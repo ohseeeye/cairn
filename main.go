@@ -20,6 +20,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/config"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -50,6 +51,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return auth.RunHashPassword(args[1:], stdin, stdout, stderr)
 		case "generate-token":
 			return auth.RunGenerateToken(args[1:], stdout, stderr)
+		case "generate-apt-key":
+			return apt.RunGenerateKey(args[1:], stdout, stderr)
 		case "validate":
 			return runValidate(args[1:], stdout, stderr)
 		case "serve":
@@ -251,7 +254,7 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	pkgRouter, err := buildPackageRouter(cfg, rt.ExternalURL, registry, catalog, manifests, newCache, basicAuth)
+	pkgRouter, err := buildPackageRouter(cfg, rt, registry, catalog, manifests, newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, closeBackends())
 	}
@@ -296,7 +299,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 func buildPackageRouter(
 	cfg config.Config,
-	externalURL string,
+	rt runtimeSettings,
 	registry oci.Registry,
 	catalog storage.CatalogSearch,
 	manifests storage.ManifestSearch,
@@ -305,12 +308,14 @@ func buildPackageRouter(
 ) (*packages.Router, error) {
 	var modules []packages.Module
 	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	var aptCfg *config.APTConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
 		npmCfg = cfg.Packages.NPM
 		pypiCfg = cfg.Packages.PyPI
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
+		aptCfg = cfg.Packages.APT
 	}
 	if goCfg.IsEnabled() {
 		var goUpstreams []*packages.Upstream
@@ -367,14 +372,40 @@ func buildPackageRouter(
 		}
 		modules = append(modules, nuget.NewWithOptions(&nuget.Options{Upstreams: nugetUpstreams}))
 	}
+	if aptCfg.IsEnabled() {
+		aptSigner, err := resolveAPTSigner(aptCfg, rt)
+		if err != nil {
+			return nil, fmt.Errorf("packages.apt: %w", err)
+		}
+		aptOpts := &apt.Options{Signer: aptSigner}
+		if aptCfg != nil {
+			aptOpts.Origin = aptCfg.Origin
+			aptOpts.Label = aptCfg.Label
+		}
+		modules = append(modules, apt.NewWithOptions(aptOpts))
+	}
 	return packages.NewRouter(packages.Deps{
 		Registry:    registry,
 		Catalog:     catalog,
 		Manifests:   manifests,
 		Auth:        basicAuth,
-		ExternalURL: externalURL,
+		ExternalURL: rt.ExternalURL,
 		Logger:      slog.Default(),
 	}, modules...)
+}
+
+func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer, error) {
+	if aptCfg != nil && aptCfg.SigningKeyFile != "" {
+		return apt.LoadSignerFromFile(aptCfg.SigningKeyFile)
+	}
+	if rt.Storage == "sqlite" && rt.DataDir != "" {
+		return apt.LoadOrCreateSigner(filepath.Join(rt.DataDir, "apt-signing-key.asc"))
+	}
+	if rt.Storage == "s3" {
+		slog.Warn("packages.apt.signing_key_file is unset with S3 storage; generating ephemeral per-instance APT signing key")
+	}
+	signer, _, err := apt.GenerateSigner("", "")
+	return signer, err
 }
 
 func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, config.CacheFactory, func(context.Context) error, func() error, error) {
@@ -484,6 +515,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 	}
 
 	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	var aptCfg *config.APTConfig
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
@@ -491,6 +523,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		pypiCfg = cfg.Packages.PyPI
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
+		aptCfg = cfg.Packages.APT
 		gitCfg = cfg.Packages.Git
 	}
 
@@ -530,6 +563,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 			toEco("pypi", "PyPI", "/pkg/pypi", pypiCfg),
 			toEco("cargo", "Cargo", "/pkg/cargo", cargoCfg),
 			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
+			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
 		},
 	}
 }

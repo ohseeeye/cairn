@@ -17,6 +17,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -96,6 +97,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail, err = h.loadCargoDetail(r.Context(), repo, baseURL)
 	case "nuget":
 		detail, err = h.loadNuGetDetail(r.Context(), repo, baseURL)
+	case "apt":
+		detail, err = h.loadAPTDetail(r.Context(), repo, baseURL)
 	default:
 		http.NotFound(w, r)
 		return
@@ -594,6 +597,102 @@ func (h *handler) loadGitDetail(ctx context.Context, repo, baseURL string) (pack
 			{Label: "Push existing repo", Code: fmt.Sprintf("git remote add origin %s && git push -u origin %s", cloneURL, strings.TrimPrefix(st.Head, "refs/heads/"))},
 		},
 		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadAPTDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx apt.PackageIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	pkgName := idx.Name
+	if pkgName == "" {
+		if p, ok := apt.PackageFromRepo(repo); ok {
+			pkgName = p
+		} else {
+			pkgName = repo
+		}
+	}
+
+	prefix := pkgName[:1]
+	if strings.HasPrefix(pkgName, "lib") && len(pkgName) >= 4 {
+		prefix = pkgName[:4]
+	}
+
+	distSample := "bookworm"
+	compSample := "main"
+	rows := make([]versionRow, 0, len(idx.Binaries)+len(idx.Sources))
+	for i := len(idx.Binaries) - 1; i >= 0; i-- {
+		b := idx.Binaries[i]
+		distSample, compSample = b.Dist, b.Component
+		meta := b.Section
+		if len(b.SHA256) >= 12 {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += "sha256:" + b.SHA256[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     b.Version,
+			Filename:    b.Filename,
+			Badges:      []string{b.Dist + "/" + b.Component, b.Architecture},
+			Meta:        meta,
+			Size:        formatBytes(b.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/apt/pool/%s/%s/%s/%s", baseURL, url.PathEscape(b.Component), url.PathEscape(prefix), url.PathEscape(pkgName), url.PathEscape(b.Filename)),
+			OCIURL:      "/" + repo + ":" + apt.EncodeAPTTag(b.Version+"-"+b.Architecture),
+		})
+	}
+	for i := len(idx.Sources) - 1; i >= 0; i-- {
+		s := idx.Sources[i]
+		distSample, compSample = s.Dist, s.Component
+		var totalSize int64
+		for _, f := range s.Files {
+			totalSize += f.Size
+		}
+		rows = append(rows, versionRow{
+			Version:     s.Version,
+			Filename:    s.DSCFile,
+			Badges:      []string{s.Dist + "/" + s.Component, "source"},
+			Meta:        fmt.Sprintf("%d source file(s)", len(s.Files)),
+			Size:        formatBytes(totalSize),
+			DownloadURL: fmt.Sprintf("%s/pkg/apt/pool/%s/%s/%s/%s", baseURL, url.PathEscape(s.Component), url.PathEscape(prefix), url.PathEscape(pkgName), url.PathEscape(s.DSCFile)),
+			OCIURL:      "/" + repo + ":" + apt.EncodeAPTTag(s.Version+"-source"),
+		})
+	}
+
+	snippets := []snippet{
+		{
+			Label: "Configure APT source",
+			Code: fmt.Sprintf(
+				"curl -fsSL %s/pkg/apt/key.gpg -o /etc/apt/keyrings/cairn.asc\ncat <<EOF > /etc/apt/sources.list.d/cairn.sources\nTypes: deb deb-src\nURIs: %s/pkg/apt\nSuites: %s\nComponents: %s\nSigned-By: /etc/apt/keyrings/cairn.asc\nEOF",
+				baseURL, baseURL, distSample, compSample,
+			),
+		},
+		{
+			Label: "Install package",
+			Code:  fmt.Sprintf("apt-get update && apt-get install %s", pkgName),
+		},
+	}
+	if len(idx.Sources) > 0 {
+		snippets = append(snippets, snippet{
+			Label: "Fetch source package",
+			Code:  fmt.Sprintf("apt-get source %s", pkgName),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "apt",
+		EcoLabel:      "APT",
+		Repo:          repo,
+		DisplayName:   pkgName,
+		LatestVersion: idx.Latest,
+		Description:   idx.Description,
+		Snippets:      snippets,
+		Versions:      rows,
 	}, nil
 }
 
