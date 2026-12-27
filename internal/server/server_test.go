@@ -428,3 +428,44 @@ func TestHandlerUIRoutingAndAuth(t *testing.T) {
 		t.Fatalf("GET / with UI disabled: code=%d; want 404", rec.Code)
 	}
 }
+
+func TestHandlerPackagesRoutingCoexistsWithV2AndUI(t *testing.T) {
+	backend := ocimem.New()
+	pkgHit := false
+	pkgHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pkgHit = true
+		_, _ = io.WriteString(w, "pkg:"+r.URL.Path)
+	})
+	uiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ui:"+r.URL.Path)
+	})
+
+	handler, err := newHandler(backend, &Options{
+		PackagesHandler: pkgHandler,
+		UIHandler:       uiHandler,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /v2/ hits ociserver.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "{}" {
+		t.Fatalf("GET /v2/ = %d %q", rec.Code, rec.Body.String())
+	}
+
+	// /pkg/go/... hits PackagesHandler.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/go/example.com/acme/lib/@v/list", nil))
+	if !pkgHit || rec.Code != http.StatusOK || rec.Body.String() != "pkg:/pkg/go/example.com/acme/lib/@v/list" {
+		t.Fatalf("GET /pkg/go/... = %d %q (pkgHit=%t)", rec.Code, rec.Body.String(), pkgHit)
+	}
+
+	// OCI repo view for the same package (<module>/go/tags/list) hits UIHandler with zero collision.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/example.com/acme/lib/go/tags/list", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ui:/example.com/acme/lib/go/tags/list" {
+		t.Fatalf("GET /example.com/acme/lib/go/tags/list = %d %q", rec.Code, rec.Body.String())
+	}
+}

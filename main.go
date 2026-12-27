@@ -17,10 +17,14 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
+	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/server"
+	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
-	"github.com/ohseeeye/oci/ocisqlite"
 	"github.com/ohseeeye/oci/ociui"
 )
 
@@ -221,15 +225,22 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	registry, closeBackends, err := openRegistry(rt, cfg)
+	registry, catalog, manifests, newCache, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		return err
+	}
+
+	pkgRouter, err := buildPackageRouter(cfg, registry, catalog, manifests, newCache, basicAuth)
+	if err != nil {
+		return errors.Join(err, closeBackends())
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srvOpts := &server.Options{}
+	srvOpts := &server.Options{
+		PackagesHandler: pkgRouter,
+	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
 	}
@@ -245,40 +256,87 @@ func runServe(args []string, stderr io.Writer) error {
 	return closeBackends()
 }
 
-func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, func() error, error) {
+func buildPackageRouter(
+	cfg config.Config,
+	registry oci.Registry,
+	catalog storage.CatalogSearch,
+	manifests storage.ManifestSearch,
+	newCache config.CacheFactory,
+	basicAuth *auth.BasicAuthenticator,
+) (*packages.Router, error) {
+	var modules []packages.Module
+	var goCfg, npmCfg *config.PackageEcosystemConfig
+	if cfg.Packages != nil {
+		goCfg = cfg.Packages.Go
+		npmCfg = cfg.Packages.NPM
+	}
+	if goCfg.IsEnabled() {
+		var goUpstreams []*packages.Upstream
+		if goCfg != nil && len(goCfg.Upstreams) > 0 {
+			var err error
+			goUpstreams, err = packages.OpenUpstreams(gomod.ModuleName, goCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, gomod.NewWithOptions(&gomod.Options{Upstreams: goUpstreams}))
+	}
+	if npmCfg.IsEnabled() {
+		var npmUpstreams []*packages.Upstream
+		if npmCfg != nil && len(npmCfg.Upstreams) > 0 {
+			var err error
+			npmUpstreams, err = packages.OpenUpstreams(npm.ModuleName, npmCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, npm.NewWithOptions(&npm.Options{Upstreams: npmUpstreams}))
+	}
+	return packages.NewRouter(packages.Deps{
+		Registry:  registry,
+		Catalog:   catalog,
+		Manifests: manifests,
+		Auth:      basicAuth,
+		Logger:    slog.Default(),
+	}, modules...)
+}
+
+func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, config.CacheFactory, func() error, error) {
 	switch rt.Storage {
 	case "memory":
-		registry, err := cfg.Wrap(ocimem.New(), func(string) (oci.Registry, error) {
+		newCache := func(string) (oci.Registry, error) {
 			return ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}), nil
-		})
-		if err != nil {
-			return nil, nil, err
 		}
-		return registry, func() error { return nil }, nil
+		registry, err := cfg.Wrap(ocimem.New(), newCache)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		return registry, nil, nil, newCache, func() error { return nil }, nil
 
 	case "s3":
 		bucket, err := rt.S3.OpenBucket()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
 		if err != nil {
-			return nil, nil, fmt.Errorf("storage.s3: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
 		}
-		registry, err := cfg.Wrap(backend, func(namespace string) (oci.Registry, error) {
+		newCache := func(namespace string) (oci.Registry, error) {
 			return rt.S3.OpenRegistry(bucket, rt.S3.CachePrefix(namespace), true)
-		})
-		if err != nil {
-			return nil, nil, err
 		}
-		return registry, func() error { return nil }, nil
+		registry, err := cfg.Wrap(backend, newCache)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		return registry, nil, nil, newCache, func() error { return nil }, nil
 	}
 
-	backend, err := ocisqlite.New(rt.DataDir, nil)
+	backend, err := sqlite.New(rt.DataDir, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
-	backends := []*ocisqlite.Registry{backend}
+	backends := []*sqlite.Registry{backend}
 	closeBackends := func() error {
 		var err error
 		for _, b := range backends {
@@ -287,18 +345,19 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, func() e
 		return err
 	}
 
-	registry, err := cfg.Wrap(backend, func(namespace string) (oci.Registry, error) {
-		cache, err := ocisqlite.New(filepath.Join(rt.DataDir, "caches", namespace), &ocisqlite.Options{AllowSparseManifests: true})
+	newCache := func(namespace string) (oci.Registry, error) {
+		cache, err := sqlite.New(filepath.Join(rt.DataDir, "caches", namespace), &sqlite.Options{AllowSparseManifests: true})
 		if err != nil {
 			return nil, err
 		}
 		backends = append(backends, cache)
 		return cache, nil
-	})
-	if err != nil {
-		return nil, nil, errors.Join(err, closeBackends())
 	}
-	return registry, closeBackends, nil
+	registry, err := cfg.Wrap(backend, newCache)
+	if err != nil {
+		return nil, nil, nil, nil, nil, errors.Join(err, closeBackends())
+	}
+	return registry, backend, backend, newCache, closeBackends, nil
 }
 
 func buildBasicUIHandler(registry oci.Registry, allowManage bool, sessionTTL time.Duration, authenticator *auth.BasicAuthenticator) http.Handler {

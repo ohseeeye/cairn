@@ -57,3 +57,26 @@ upstreams:
 
   # Unmatched repositories stay in local storage. Use match: ["**"] as a
   # final entry to cache all remaining repository names from one upstream.
+
+# Optional composable non-OCI package registries mounted under /pkg/<ecosystem>.
+# Hosted uploads always go to local storage; reads check local storage first
+# and then fall through to the first matching upstream (excluding `exclude`).
+# packages:
+#   go:
+#     enabled: true # default: true (mounted at /pkg/go)
+#     upstreams:
+#       - name: golang
+#         url: https://proxy.golang.org
+#         match: ["**"]
+#         exclude: ["example.com/private/**"] # prevent private prefixes from leaking upstream
+#         index_ttl: 5m                       # cache @v/list and @latest for 5m
+#         fallback_on_error: true             # serve stale list/latest on upstream network errors
+#   npm:
+#     enabled: true # default: true (mounted at /pkg/npm)
+#     upstreams:
+#       - name: npmjs
+#         url: https://registry.npmjs.org
+#         match: ["**"]
+#         exclude: ["@mycorp/**"]
+#         index_ttl: 5m                       # cache packuments for 5m
+#         fallback_on_error: true             # serve stale packuments on upstream network errors

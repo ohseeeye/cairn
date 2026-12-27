@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociclient"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/oci/ocisqlite"
 	"github.com/ohseeeye/oci/pkg/ocidigest"
 )
 
@@ -99,7 +99,7 @@ func TestAuthenticatedPullThrough(t *testing.T) {
 				local := ocimem.New()
 				registry, err := cfg.Wrap(local, func(string) (oci.Registry, error) {
 					if storage == "sqlite" {
-						db, err := ocisqlite.New(t.TempDir(), &ocisqlite.Options{AllowSparseManifests: true})
+						db, err := sqlite.New(t.TempDir(), &sqlite.Options{AllowSparseManifests: true})
 						if err != nil {
 							return nil, err
 						}

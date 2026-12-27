@@ -21,8 +21,12 @@ type Options struct {
 	// for built-in /v2 OCI routes via ociserver.WithAuthorizer.
 	Authorizer ociserver.Authorizer
 
-	// UIHandler, when non-nil, serves non-/v2 HTTP requests (for example ociui).
-	// Requests to /v2 and /v2/... always route exclusively to ociserver.
+	// PackagesHandler, when non-nil, serves /pkg and /pkg/... routes for
+	// composable non-OCI package ecosystems (for example Go, PyPI, npm).
+	PackagesHandler http.Handler
+
+	// UIHandler, when non-nil, serves remaining non-/v2, non-/pkg HTTP requests
+	// (for example ociui).
 	UIHandler http.Handler
 }
 
@@ -41,16 +45,25 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts == nil || opts.UIHandler == nil {
+	if opts == nil || (opts.UIHandler == nil && opts.PackagesHandler == nil) {
 		return ociHandler, nil
 	}
+	pkgHandler := opts.PackagesHandler
 	uiHandler := opts.UIHandler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
 			ociHandler.ServeHTTP(w, r)
 			return
 		}
-		uiHandler.ServeHTTP(w, r)
+		if pkgHandler != nil && (r.URL.Path == "/pkg" || strings.HasPrefix(r.URL.Path, "/pkg/")) {
+			pkgHandler.ServeHTTP(w, r)
+			return
+		}
+		if uiHandler != nil {
+			uiHandler.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	}), nil
 }
 

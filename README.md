@@ -5,7 +5,7 @@
 <h1 align="center">cairn</h1>
 
 <p align="center">
-  <strong>An opinionated, single-binary OCI container registry built on <a href="https://github.com/ohseeeye/oci"><code>ohseeeye/oci</code></a>.</strong>
+  <strong>An opinionated, single-binary OCI container &amp; package registry built on <a href="https://github.com/ohseeeye/oci"><code>ohseeeye/oci</code></a>.</strong>
 </p>
 
 ---
@@ -13,10 +13,11 @@
 Cairn targets the common self-hosted case — personal, homelab, CI, and
 small-team registries — with a small, strictly validated YAML configuration:
 
-- **Storage**: `sqlite` (persistent single directory, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
+- **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default) or `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file)
-- **Batteries included**: read-only pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
+- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`) and **npm** (`/pkg/npm`), each with local hosting and optional pull-through caching
+- **Batteries included**: OCI pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
 
 ### Need something else?
 
@@ -261,6 +262,85 @@ Optional per-upstream fields:
 | `insecure` | `false` | Use plain HTTP for the upstream (useful for local testing) |
 | `cache_tags` | `false` | Cache tag assignments indefinitely |
 | `fallback_tags_on_error` | `false` | Fall back to saved tag assignments on upstream network errors |
+
+### Package registries (`packages`)
+
+Cairn hosts non-OCI package ecosystems directly on its OCI storage under
+`/pkg/<ecosystem>/`, storing each package as a standard OCI 1.1 artifact in a
+repository suffixed with its ecosystem (`<module>/go`, `<pkg>/npm`,
+`<scope>/<pkg>/npm`). Packages are browsable in `ociui` and pullable with
+standard OCI tools while remaining isolated from container image tags.
+
+Both **Go** (`/pkg/go`) and **npm** (`/pkg/npm`) are enabled by default and can
+optionally pull through and cache from upstream registries:
+
+```yaml
+packages:
+  go:
+    enabled: true
+    upstreams:
+      - name: golang
+        url: https://proxy.golang.org
+        match: ["**"]
+        exclude: ["example.com/private/**"] # prevent private prefixes from leaking upstream
+        index_ttl: 5m                       # TTL for @v/list and @latest
+        fallback_on_error: true             # serve stale list/latest on upstream network errors
+
+  npm:
+    enabled: true
+    upstreams:
+      - name: npmjs
+        url: https://registry.npmjs.org
+        match: ["**"]
+        exclude: ["@mycorp/**"]
+        index_ttl: 5m                       # TTL for packuments
+        fallback_on_error: true
+```
+
+Reads are **local-first**: locally published packages always take precedence
+over upstreams, and `exclude` patterns prevent private namespaces from ever
+querying public upstreams. Immutable version artifacts (`.zip`/`.mod`/`.info`,
+`.tgz`) are cached in dedicated per-upstream OCI caches
+(`<data>/caches/pkg-<ecosystem>-<name>-<hash>/` for SQLite;
+`<prefix>/caches/...` for S3) with singleflight request deduplication.
+
+#### Go modules (`/pkg/go`)
+
+- **Endpoints:** `PUT /pkg/go/upload` (module `.zip`), `GET /pkg/go/<module>/@v/list`, `/@latest`, `/@v/<version>.{info,mod,zip}`
+- **Client usage:**
+
+```sh
+# Publish a Go module zip
+curl -X PUT --data-binary @v1.0.0.zip http://127.0.0.1:5000/pkg/go/upload
+
+# Fetch modules through Cairn
+GOPROXY=http://127.0.0.1:5000/pkg/go go list -m -versions example.com/acme/lib
+```
+
+#### npm (`/pkg/npm`)
+
+- **Endpoints:** `PUT /pkg/npm/<pkg>` (`npm publish`), `GET /pkg/npm/<pkg>` (full and `application/vnd.npm.install-v1+json` abbreviated packuments), `GET /pkg/npm/<pkg>/-/<file>.tgz`, `GET`/`PUT`/`DELETE /pkg/npm/-/package/<pkg>/dist-tags[/:tag]`, `GET /pkg/npm/-/v1/search`
+- **Client usage:**
+
+```sh
+# Configure npm to use Cairn
+npm config set registry http://127.0.0.1:5000/pkg/npm/
+
+# Publish or install packages (unscoped or @scope/pkg)
+npm publish
+npm install @acme/sdk
+```
+
+Optional per-upstream fields under `packages.<ecosystem>.upstreams`:
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `match` | `["**"]` | Package name globs routed to this upstream |
+| `exclude` | `[]` | Package name globs kept strictly local (never forwarded upstream) |
+| `username` / `password_file` | *(unset)* | Optional HTTP Basic credentials for the upstream |
+| `token_file` | *(unset)* | Optional Bearer token file (mutually exclusive with Basic) |
+| `index_ttl` | `0s` | How long mutable listings/packuments stay fresh before revalidating |
+| `fallback_on_error` | `false` | Serve stale cached listings/packuments on upstream network errors |
 
 ## CI and releases
 

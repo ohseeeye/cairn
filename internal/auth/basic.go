@@ -115,6 +115,11 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 	}, nil
 }
 
+// Challenge returns the formatted WWW-Authenticate Basic challenge header value.
+func (a *BasicAuthenticator) Challenge() string {
+	return a.challenge
+}
+
 // VerifyCredentials validates username and password against the configured user
 // set. It returns nil on success and oci.ErrUnauthorized on failure, and can be
 // passed directly to ociui.Options.Authenticate.

@@ -159,7 +159,7 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
 	}
 
-	reg, closeBackends, err := openRegistry(got, cfg)
+	reg, _, _, _, closeBackends, err := openRegistry(got, cfg)
 	if err != nil {
 		t.Fatalf("openRegistry(s3): %v", err)
 	}
