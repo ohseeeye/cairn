@@ -33,17 +33,27 @@ packages:
         exclude: ["@mycorp/**"]
         index_ttl: 5m
         fallback_on_error: true
+  pypi:
+    upstreams:
+      - name: pypi
+        url: https://pypi.org/simple
+        exclude: ["mycorp-*"]
+        index_ttl: 5m
+        fallback_on_error: true
 `)
 
 	cfg, err := Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Packages == nil || cfg.Packages.Go == nil || cfg.Packages.NPM == nil {
-		t.Fatal("expected packages.go and packages.npm config")
+	if cfg.Packages == nil || cfg.Packages.Go == nil || cfg.Packages.NPM == nil || cfg.Packages.PyPI == nil {
+		t.Fatal("expected packages.go, packages.npm, and packages.pypi config")
 	}
 	if !cfg.Packages.NPM.IsEnabled() || len(cfg.Packages.NPM.Upstreams) != 1 || cfg.Packages.NPM.Upstreams[0].Name != "npmjs" {
 		t.Fatalf("unexpected packages.npm config: %+v", cfg.Packages.NPM)
+	}
+	if !cfg.Packages.PyPI.IsEnabled() || len(cfg.Packages.PyPI.Upstreams) != 1 || cfg.Packages.PyPI.Upstreams[0].Name != "pypi" {
+		t.Fatalf("unexpected packages.pypi config: %+v", cfg.Packages.PyPI)
 	}
 	if !cfg.Packages.Go.IsEnabled() {
 		t.Fatal("expected packages.go to default to enabled=true")

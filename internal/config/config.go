@@ -51,6 +51,7 @@ type MemoryStorageConfig struct{}
 // server defaults to HTTP on 127.0.0.1:5000.
 type ServerConfig struct {
 	ShutdownTimeout string            `yaml:"shutdown_timeout"`
+	ExternalURL     string            `yaml:"external_url"`
 	HTTP            *HTTPServerConfig `yaml:"http"`
 }
 
@@ -218,6 +219,11 @@ func (s StorageConfig) Validate() error {
 func (s ServerConfig) Validate() error {
 	if _, err := s.ParsedShutdownTimeout(); err != nil {
 		return err
+	}
+	if s.ExternalURL != "" {
+		if err := validateUpstreamURL(s.ExternalURL); err != nil {
+			return fmt.Errorf("external_url: %w", err)
+		}
 	}
 	if s.HTTP != nil && s.HTTP.Listen != "" {
 		if err := ValidateListenAddress(s.HTTP.Listen); err != nil {

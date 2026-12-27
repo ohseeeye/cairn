@@ -127,6 +127,7 @@ func MatchUpstream(upstreams []*Upstream, name string) *Upstream {
 
 type authTransport struct {
 	base     http.RoundTripper
+	host     string
 	username string
 	password string
 	token    string
@@ -134,10 +135,12 @@ type authTransport struct {
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	if t.token != "" {
-		clone.Header.Set("Authorization", "Bearer "+t.token)
-	} else if t.username != "" {
-		clone.SetBasicAuth(t.username, t.password)
+	if t.host == "" || strings.EqualFold(clone.URL.Host, t.host) {
+		if t.token != "" {
+			clone.Header.Set("Authorization", "Bearer "+t.token)
+		} else if t.username != "" {
+			clone.SetBasicAuth(t.username, t.password)
+		}
 	}
 	return t.base.RoundTrip(clone)
 }
@@ -179,8 +182,13 @@ func OpenUpstreams(ecosystem string, cfgs []config.PackageUpstream, newCache con
 		baseTransport.ResponseHeaderTimeout = 30 * time.Second
 		var rt http.RoundTripper = baseTransport
 		if password != "" || token != "" {
+			var host string
+			if parsed, err := url.Parse(u.URL); err == nil {
+				host = parsed.Host
+			}
 			rt = &authTransport{
 				base:     baseTransport,
+				host:     host,
 				username: u.Username,
 				password: password,
 				token:    token,

@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default) or `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file)
-- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`) and **npm** (`/pkg/npm`), each with local hosting and optional pull-through caching
+- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), and **PyPI** (`/pkg/pypi`), each with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
 
 ### Need something else?
@@ -174,6 +174,7 @@ defaults to `127.0.0.1:5000` with a `30s` shutdown timeout):
 ```yaml
 server:
   shutdown_timeout: 30s
+  # external_url: https://cairn.example.com # optional; used for package download URLs behind a proxy
   http:
     listen: 0.0.0.0:5000
 ```
@@ -268,11 +269,12 @@ Optional per-upstream fields:
 Cairn hosts non-OCI package ecosystems directly on its OCI storage under
 `/pkg/<ecosystem>/`, storing each package as a standard OCI 1.1 artifact in a
 repository suffixed with its ecosystem (`<module>/go`, `<pkg>/npm`,
-`<scope>/<pkg>/npm`). Packages are browsable in `ociui` and pullable with
-standard OCI tools while remaining isolated from container image tags.
+`<scope>/<pkg>/npm`, `<project>/pypi`). Packages are browsable in `ociui` and
+pullable with standard OCI tools while remaining isolated from container image
+tags.
 
-Both **Go** (`/pkg/go`) and **npm** (`/pkg/npm`) are enabled by default and can
-optionally pull through and cache from upstream registries:
+**Go** (`/pkg/go`), **npm** (`/pkg/npm`), and **PyPI** (`/pkg/pypi`) are enabled
+by default and can optionally pull through and cache from upstream registries:
 
 ```yaml
 packages:
@@ -295,12 +297,22 @@ packages:
         exclude: ["@mycorp/**"]
         index_ttl: 5m                       # TTL for packuments
         fallback_on_error: true
+
+  pypi:
+    enabled: true
+    upstreams:
+      - name: pypi
+        url: https://pypi.org/simple
+        match: ["**"]
+        exclude: ["mycorp-*"]
+        index_ttl: 5m                       # TTL for simple project indexes
+        fallback_on_error: true
 ```
 
 Reads are **local-first**: locally published packages always take precedence
 over upstreams, and `exclude` patterns prevent private namespaces from ever
 querying public upstreams. Immutable version artifacts (`.zip`/`.mod`/`.info`,
-`.tgz`) are cached in dedicated per-upstream OCI caches
+`.tgz`, `.whl`/`.tar.gz`) are cached in dedicated per-upstream OCI caches
 (`<data>/caches/pkg-<ecosystem>-<name>-<hash>/` for SQLite;
 `<prefix>/caches/...` for S3) with singleflight request deduplication.
 
@@ -329,6 +341,22 @@ npm config set registry http://127.0.0.1:5000/pkg/npm/
 # Publish or install packages (unscoped or @scope/pkg)
 npm publish
 npm install @acme/sdk
+```
+
+#### PyPI (`/pkg/pypi`)
+
+- **Endpoints:** `POST /pkg/pypi/` (and `/pkg/pypi/legacy/`) for `twine upload` / `uv publish`, `GET /pkg/pypi/simple/` and `/pkg/pypi/simple/<project>/` (PEP 503 HTML + PEP 691 JSON content negotiation), `GET /pkg/pypi/packages/<project>/<file>`
+- **OCI layout:** `<normalized-project>/pypi:<version>` holds a multi-layer OCI manifest with all sdists and wheels uploaded for that release; `<normalized-project>/pypi:_index` maintains the project file index
+- **Client usage:**
+
+```sh
+# Publish distributions (sdists and wheels) with twine or uv
+twine upload --repository-url http://127.0.0.1:5000/pkg/pypi/ dist/*
+uv publish --publish-url http://127.0.0.1:5000/pkg/pypi/
+
+# Install packages with pip or uv
+pip install --index-url http://127.0.0.1:5000/pkg/pypi/simple/ acme-sdk
+uv pip install --default-index http://127.0.0.1:5000/pkg/pypi/simple/ acme-sdk
 ```
 
 Optional per-upstream fields under `packages.<ecosystem>.upstreams`:

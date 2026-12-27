@@ -47,6 +47,7 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 		},
 		Server: &config.ServerConfig{
 			ShutdownTimeout: "45s",
+			ExternalURL:     "https://cairn.example.com",
 			HTTP:            &config.HTTPServerConfig{Listen: "0.0.0.0:6000"},
 		},
 		UI: &config.UIConfig{
@@ -65,7 +66,7 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Storage != "sqlite" || got.DataDir != "/yaml/data" || got.HTTPListen != "0.0.0.0:6000" || got.ShutdownTimeout != 45*time.Second || got.UIEnabled || got.UIAllowManage || got.UISessionTTL != 12*time.Hour {
+	if got.Storage != "sqlite" || got.DataDir != "/yaml/data" || got.HTTPListen != "0.0.0.0:6000" || got.ShutdownTimeout != 45*time.Second || got.ExternalURL != "https://cairn.example.com" || got.UIEnabled || got.UIAllowManage || got.UISessionTTL != 12*time.Hour {
 		t.Fatalf("unexpected YAML settings: %+v", got)
 	}
 

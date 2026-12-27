@@ -14,8 +14,9 @@ import (
 // PackagesConfig configures Cairn's composable non-OCI package ecosystems
 // mounted under /pkg/<ecosystem>.
 type PackagesConfig struct {
-	Go  *PackageEcosystemConfig `yaml:"go"`
-	NPM *PackageEcosystemConfig `yaml:"npm"`
+	Go   *PackageEcosystemConfig `yaml:"go"`
+	NPM  *PackageEcosystemConfig `yaml:"npm"`
+	PyPI *PackageEcosystemConfig `yaml:"pypi"`
 }
 
 // PackageEcosystemConfig configures one package ecosystem (such as go, pypi,
@@ -102,6 +103,7 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	}
 	p.Go.resolvePaths(baseDir)
 	p.NPM.resolvePaths(baseDir)
+	p.PyPI.resolvePaths(baseDir)
 }
 
 func (e *PackageEcosystemConfig) resolvePaths(baseDir string) {
@@ -129,6 +131,11 @@ func (p PackagesConfig) Validate() error {
 	if p.NPM != nil {
 		if err := p.NPM.Validate(); err != nil {
 			return fmt.Errorf("npm: %w", err)
+		}
+	}
+	if p.PyPI != nil {
+		if err := p.PyPI.Validate(); err != nil {
+			return fmt.Errorf("pypi: %w", err)
 		}
 	}
 	return nil

@@ -20,6 +20,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
+	"github.com/ohseeeye/cairn/internal/packages/pypi"
 	"github.com/ohseeeye/cairn/internal/server"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
@@ -100,6 +101,7 @@ type runtimeSettings struct {
 	DataDir         string
 	S3              *config.ResolvedS3Config
 	ShutdownTimeout time.Duration
+	ExternalURL     string
 	UIEnabled       bool
 	UIAllowManage   bool
 	UISessionTTL    time.Duration
@@ -178,6 +180,7 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		} else if d > 0 {
 			rt.ShutdownTimeout = d
 		}
+		rt.ExternalURL = cfg.Server.ExternalURL
 	}
 	if visited["shutdown-timeout"] {
 		rt.ShutdownTimeout = flags.shutdownTimeout
@@ -230,7 +233,7 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	pkgRouter, err := buildPackageRouter(cfg, registry, catalog, manifests, newCache, basicAuth)
+	pkgRouter, err := buildPackageRouter(cfg, rt.ExternalURL, registry, catalog, manifests, newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, closeBackends())
 	}
@@ -258,6 +261,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 func buildPackageRouter(
 	cfg config.Config,
+	externalURL string,
 	registry oci.Registry,
 	catalog storage.CatalogSearch,
 	manifests storage.ManifestSearch,
@@ -265,10 +269,11 @@ func buildPackageRouter(
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
 	var modules []packages.Module
-	var goCfg, npmCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg *config.PackageEcosystemConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
 		npmCfg = cfg.Packages.NPM
+		pypiCfg = cfg.Packages.PyPI
 	}
 	if goCfg.IsEnabled() {
 		var goUpstreams []*packages.Upstream
@@ -292,12 +297,24 @@ func buildPackageRouter(
 		}
 		modules = append(modules, npm.NewWithOptions(&npm.Options{Upstreams: npmUpstreams}))
 	}
+	if pypiCfg.IsEnabled() {
+		var pypiUpstreams []*packages.Upstream
+		if pypiCfg != nil && len(pypiCfg.Upstreams) > 0 {
+			var err error
+			pypiUpstreams, err = packages.OpenUpstreams(pypi.ModuleName, pypiCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, pypi.NewWithOptions(&pypi.Options{Upstreams: pypiUpstreams}))
+	}
 	return packages.NewRouter(packages.Deps{
-		Registry:  registry,
-		Catalog:   catalog,
-		Manifests: manifests,
-		Auth:      basicAuth,
-		Logger:    slog.Default(),
+		Registry:    registry,
+		Catalog:     catalog,
+		Manifests:   manifests,
+		Auth:        basicAuth,
+		ExternalURL: externalURL,
+		Logger:      slog.Default(),
 	}, modules...)
 }
 

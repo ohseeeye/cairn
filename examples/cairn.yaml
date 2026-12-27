@@ -16,6 +16,9 @@ storage:
 # Put a reverse proxy (for example Caddy) in front for TLS or private tailnet exposure.
 server:
   shutdown_timeout: 30s
+  # Optional explicit public base URL when behind a reverse proxy (used for
+  # generated npm tarball URLs and PyPI simple-index file links).
+  # external_url: https://cairn.example.com
   http:
     listen: 0.0.0.0:5000
 
@@ -80,3 +83,12 @@ upstreams:
 #         exclude: ["@mycorp/**"]
 #         index_ttl: 5m                       # cache packuments for 5m
 #         fallback_on_error: true             # serve stale packuments on upstream network errors
+#   pypi:
+#     enabled: true # default: true (mounted at /pkg/pypi)
+#     upstreams:
+#       - name: pypi
+#         url: https://pypi.org/simple
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache simple project indexes for 5m
+#         fallback_on_error: true             # serve stale indexes on upstream network errors

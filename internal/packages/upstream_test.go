@@ -83,6 +83,22 @@ func TestOpenUpstreamsAuthHeaders(t *testing.T) {
 	if gotAuth != "Bearer tok-123" {
 		t.Fatalf("bearer auth = %q; want Bearer tok-123", gotAuth)
 	}
+
+	// Credentials must not leak to a different host (for example a CDN or presigned S3 URL).
+	var otherAuth string
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherSrv.Close()
+	resp, err = upstreams[1].Client.Get(otherSrv.URL + "/file.whl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if otherAuth != "" {
+		t.Fatalf("credentials leaked to another host: Authorization=%q", otherAuth)
+	}
 }
 
 func TestTTLCacheAndFallbackOnError(t *testing.T) {
