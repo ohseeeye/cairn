@@ -15,6 +15,8 @@ type basePageData struct {
 	SignedIn    bool
 	Principal   string
 	BaseURL     string
+	ChromaCSS   template.CSS
+	HasMermaid  bool
 }
 
 type loginPageData struct {
@@ -261,7 +263,91 @@ const layoutHTML = `<!DOCTYPE html>
     .kv-k { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
     .kv-v { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
     .readme { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 0.9rem; color: var(--text); }
+
+    /* Git code browser & Markdown */
+    .git-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      flex-wrap: wrap; margin-bottom: 18px;
+    }
+    .git-subnav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .ref-select {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.82rem;
+    }
+    .clone-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 3px 4px 3px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface); font-size: 0.8rem;
+    }
+    .breadcrumbs {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      margin-bottom: 12px; font-size: 0.88rem; color: var(--muted);
+    }
+    .commit-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; margin-bottom: 12px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+      font-size: 0.86rem;
+    }
+    .tree-table td { padding: 8px 14px; }
+    .tree-icon { opacity: 0.8; margin-right: 4px; }
+    .blob-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    }
+    .code-wrap { overflow-x: auto; font-size: 13px; line-height: 1.5; }
+    .code-wrap .chroma { margin: 0; padding: 8px 0; background: var(--surface) !important; }
+    .code-wrap .chroma table { width: 100%; border-collapse: collapse; }
+    .code-wrap .chroma td { border: 0; padding: 0; vertical-align: top; }
+    .code-wrap .chroma .lntd:first-child {
+      width: 1%; min-width: 48px; text-align: right; user-select: none;
+      border-right: 1px solid var(--border); background: var(--surface-2);
+    }
+    .code-wrap .chroma pre { margin: 0; padding: 0 12px; background: transparent !important; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; }
+    .code-wrap .chroma .ln, .code-wrap .chroma .lnt { color: var(--muted); }
+    .code-wrap .chroma .lnt a, .code-wrap .chroma .ln a { color: var(--muted); text-decoration: none; }
+    .code-table, .diff-table {
+      width: 100%; border-collapse: collapse;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5;
+    }
+    .code-table td, .diff-table td { border: 0; padding: 0 12px; vertical-align: top; }
+    .code-table .ln {
+      width: 1%; min-width: 48px; text-align: right; color: var(--muted); user-select: none;
+      border-right: 1px solid var(--border); background: var(--surface-2);
+    }
+    .code-table .lc, .diff-table .lc { white-space: pre; }
+    .diff-table tr.diff-add td { background: rgba(34, 197, 94, 0.14); }
+    .diff-table tr.diff-del td { background: rgba(239, 68, 68, 0.14); }
+    .image-stage { padding: 24px; text-align: center; background: var(--surface-2); }
+    .image-stage img { max-width: 100%; max-height: 70vh; border-radius: 6px; }
+    .markdown-body { line-height: 1.65; font-size: 0.94rem; }
+    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { margin: 1.3em 0 0.5em; line-height: 1.25; }
+    .markdown-body h1:first-child, .markdown-body h2:first-child { margin-top: 0; }
+    .markdown-body h1 { font-size: 1.65rem; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
+    .markdown-body h2 { font-size: 1.3rem; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+    .markdown-body p { margin: 0 0 0.9em; }
+    .markdown-body img { max-width: 100%; height: auto; border-radius: 6px; }
+    .markdown-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.87em; background: var(--surface-2); padding: 0.15em 0.4em; border-radius: 4px;
+    }
+    .markdown-body pre {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px; overflow-x: auto; line-height: 1.45;
+    }
+    .markdown-body pre code { background: transparent; padding: 0; }
+    .markdown-body blockquote {
+      margin: 0 0 1em; padding: 0 1em; color: var(--muted); border-left: 3px solid var(--border);
+    }
+    .markdown-body table { border-collapse: collapse; width: auto; max-width: 100%; margin-bottom: 1em; display: block; overflow-x: auto; }
+    .markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 6px 12px; }
+    .markdown-body th { background: var(--surface-2); }
+    .mermaid-block {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 18px; margin: 14px 0; overflow-x: auto;
+    }
   </style>
+  {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
 </head>
 <body>
   <header class="topbar">
@@ -294,9 +380,14 @@ const layoutHTML = `<!DOCTYPE html>
   </main>
   <script>
     document.addEventListener("click", function (e) {
-      var btn = e.target.closest("[data-copy]");
+      var btn = e.target.closest("[data-copy], [data-copy-target]");
       if (!btn) return;
       var text = btn.getAttribute("data-copy");
+      if (!text) {
+        var targetId = btn.getAttribute("data-copy-target");
+        var el = targetId && document.getElementById(targetId);
+        if (el) text = el.value || el.textContent;
+      }
       if (navigator.clipboard && text) {
         navigator.clipboard.writeText(text).then(function () {
           var orig = btn.textContent;
@@ -306,6 +397,13 @@ const layoutHTML = `<!DOCTYPE html>
       }
     });
   </script>
+  {{if .HasMermaid}}
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    const isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({ startOnLoad: true, theme: isDark ? 'dark' : 'default', securityLevel: 'strict' });
+  </script>
+  {{end}}
 </body>
 </html>
 `
@@ -433,7 +531,12 @@ const packageDetailContentHTML = `
   </table>
 </div>
 
-{{if .Readme}}
+{{if .ReadmeHTML}}
+  <div class="card">
+    <div class="snippet-label" style="margin-bottom:14px;">README</div>
+    <article class="markdown-body">{{.ReadmeHTML}}</article>
+  </div>
+{{else if .Readme}}
   <div class="card">
     <div class="snippet-label">README</div>
     <pre class="readme">{{.Readme}}</pre>

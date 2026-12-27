@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"net/http"
 	"net/url"
@@ -50,6 +51,7 @@ type packageDetailData struct {
 	LatestVersion string
 	Description   string
 	Readme        string
+	ReadmeHTML    template.HTML
 	OCIURL        string
 	Snippets      []snippet
 	DistTags      map[string]string
@@ -107,7 +109,12 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
+	hasMermaid := detail.basePageData.HasMermaid
 	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
+	detail.basePageData.HasMermaid = hasMermaid
+	if detail.ReadmeHTML != "" {
+		detail.basePageData.ChromaCSS = chromaThemeCSS()
+	}
 	detail.OCIURL = "/" + repo + "/tags/list"
 	renderTemplate(w, r, packageDetailTmpl, detail)
 }
@@ -261,7 +268,16 @@ func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (pack
 		latest = verKeys[0]
 	}
 
-	return packageDetailData{
+	var readmeHTML template.HTML
+	var hasMermaid bool
+	if strings.TrimSpace(idx.Readme) != "" {
+		if res, err := renderMarkdown([]byte(idx.Readme), "", "", ""); err == nil {
+			readmeHTML = res.HTML
+			hasMermaid = res.HasMermaid
+		}
+	}
+
+	out := packageDetailData{
 		Ecosystem:     "npm",
 		EcoLabel:      "npm",
 		Repo:          repo,
@@ -269,13 +285,18 @@ func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (pack
 		LatestVersion: latest,
 		Description:   idx.Description,
 		Readme:        idx.Readme,
+		ReadmeHTML:    readmeHTML,
 		DistTags:      idx.DistTags,
 		Snippets: []snippet{
 			{Label: "Configure registry", Code: fmt.Sprintf("npm config set registry %s/pkg/npm/", baseURL)},
 			{Label: "Install package", Code: fmt.Sprintf("npm install %s", pkgName)},
 		},
 		Versions: rows,
-	}, nil
+	}
+	if hasMermaid {
+		out.basePageData.HasMermaid = true
+	}
+	return out, nil
 }
 
 func (h *handler) loadPyPIDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {

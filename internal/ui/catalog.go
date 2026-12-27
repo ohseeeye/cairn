@@ -229,7 +229,9 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
 			detailURL := "/" + summary.Name + "/tags/list"
-			if ecoKey != "oci" {
+			if ecoKey == "git" {
+				detailURL = "/git/" + displayName
+			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + summary.Name
 			}
 			tagCount := summary.TagCount
@@ -262,7 +264,9 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				continue
 			}
 			detailURL := "/" + repoName + "/tags/list"
-			if ecoKey != "oci" {
+			if ecoKey == "git" {
+				detailURL = "/git/" + displayName
+			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + repoName
 			}
 			items = append(items, catalogItem{

@@ -234,7 +234,8 @@ layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) and
 enabled with tag/manifest management on by default:
 
 - **`/`** — Unified catalog across OCI images, Git repositories, and Go, npm, PyPI, Cargo, and NuGet packages with search and ecosystem filter pills
-- **`/packages/<ecosystem>/<repo>`** — Package detail pages with version tables (dist-tags, yanked/unlisted badges, wheels/sdists), copyable client install/setup snippets, README/description, and an **"Inspect OCI Artifact →"** link into `ociui`
+- **`/git/<repo>`** — Full OCI-backed Git code browser (`/-/tree`, `/-/blob` with pure-Go Chroma syntax highlighting & linkable line numbers, safe GFM Markdown + Mermaid rendering, sandboxed `/-/raw`, commit history, unified commit diffs, branch/tag switcher, `.tar.gz`/`.zip` source archives, and **"Inspect OCI Artifact →"**)
+- **`/packages/<ecosystem>/<repo>`** — Package detail pages with version tables (dist-tags, yanked/unlisted badges, wheels/sdists), copyable client install/setup snippets, rendered README/description, and an **"Inspect OCI Artifact →"** link into `ociui`
 - **`/status`** — Read-only overview of storage backend, auth mode, enabled ecosystems, configured upstreams, and operational probes (`/healthz`, `/readyz`)
 - **`/_oci` & `/<repo>/tags/list`** — Full `ociui` explorer for deep OCI inspection (manifests, layers, filesystems, SBOMs, tag management), sharing a single `cairn_session` cookie (supports both Basic users and API tokens) and repository-scoped permissions
 
