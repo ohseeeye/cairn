@@ -452,4 +452,8 @@ To configure OIDC publishing:
 ```sh
 go test -race -count=1 ./...
 go vet ./...
+
+# Repeatable Docker-based real-CLI E2E suite (go, npm, pip/twine, cargo, dotnet, OCI):
+./scripts/e2e/run.sh            # open + scoped-auth suites
+./scripts/e2e/run.sh --mode all # also tests live pull-through against public upstreams
 ```
