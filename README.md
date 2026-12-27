@@ -432,8 +432,8 @@ dotnet add package Acme.Sdk --source cairn
 
 #### Git Smart HTTP (`/git`)
 
-- **Endpoints:** `GET /git/<repo>[.git]/info/refs?service=git-upload-pack|git-receive-pack`, `POST /git/<repo>[.git]/git-upload-pack` (Protocol v2 `ls-refs`/`fetch` + Protocol v1 fallback + `--depth` shallow clones), `POST /git/<repo>[.git]/git-receive-pack` (`report-status`, `delete-refs`, `atomic`, `side-band-64k`, thin-pack resolution)
-- **OCI layout:** `<repo>/git:_refs` references self-contained `.pack` and `.idx` blob layers updated atomically via OCI CAS (`If-Match`) with automatic pack compaction — safe across multiple stateless nodes on SQLite or S3 without NFS or distributed locks. Disable with `packages.git.enabled: false`.
+- **Endpoints:** `GET /git/<repo>[.git]/info/refs?service=git-upload-pack|git-receive-pack`, `POST /git/<repo>[.git]/git-upload-pack` (Protocol v2 `ls-refs`/`fetch`/`bundle-uri` + Protocol v1 fallback + `--depth` shallow clones), `POST /git/<repo>[.git]/git-receive-pack` (`report-status`, `delete-refs`, `atomic`, `side-band-64k`, thin-pack resolution), `GET /git/<repo>[.git]/bundle/<digest>` (pre-built Git v2 bundle download with S3 presigned redirects on `storage.s3`)
+- **OCI layout:** `<repo>/git:_refs` references self-contained `.pack`, `.idx`, and L2 `.bundle` blob layers updated atomically via OCI CAS (`If-Match`) with LSM-tree tiered compaction (`L0 → L1 → L2`) — safe across multiple stateless nodes on SQLite or S3 without NFS or distributed locks. Disable with `packages.git.enabled: false`.
 - **Client usage:**
 
 ```sh

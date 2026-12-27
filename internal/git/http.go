@@ -2,14 +2,17 @@ package git
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/ociserver"
 )
 
 // MountPrefix is the URL path prefix under which Git Smart HTTP endpoints are
@@ -20,16 +23,18 @@ const MountPrefix = "/git"
 type HTTPOptions struct {
 	Registry            oci.Registry
 	Auth                *auth.BasicAuthenticator
+	ExternalURL         string
 	Logger              *slog.Logger
 	CompactionThreshold int
 }
 
 // HTTPHandler serves Git Smart HTTP (Protocol v1 and v2) requests mounted
-// under /git/<repo>[.git]/{info/refs,git-upload-pack,git-receive-pack}.
+// under /git/<repo>[.git]/{info/refs,git-upload-pack,git-receive-pack,bundle/<digest>}.
 type HTTPHandler struct {
-	service *Service
-	auth    *auth.BasicAuthenticator
-	logger  *slog.Logger
+	service     *Service
+	auth        *auth.BasicAuthenticator
+	externalURL string
+	logger      *slog.Logger
 }
 
 // NewHTTPHandler constructs Cairn's Git Smart HTTP handler.
@@ -43,9 +48,10 @@ func NewHTTPHandler(opts HTTPOptions) *HTTPHandler {
 		logger = slog.Default()
 	}
 	return &HTTPHandler{
-		service: NewService(store),
-		auth:    opts.Auth,
-		logger:  logger,
+		service:     NewService(store),
+		auth:        opts.Auth,
+		externalURL: opts.ExternalURL,
+		logger:      logger,
 	}
 }
 
@@ -56,15 +62,16 @@ func (h *HTTPHandler) Store() *Store { return h.service.Store }
 func (h *HTTPHandler) Service() *Service { return h.service }
 
 // IsSmartHTTPPath reports whether path targets a Git Smart HTTP protocol
-// endpoint under /git/. Browser requests to /git/<repo> return false so they
-// can fall through to Cairn's web UI.
+// endpoint (including bundle-uri downloads) under /git/. Browser requests to
+// /git/<repo> return false so they can fall through to Cairn's web UI.
 func IsSmartHTTPPath(path string) bool {
 	if !strings.HasPrefix(path, MountPrefix+"/") {
 		return false
 	}
 	return strings.HasSuffix(path, "/info/refs") ||
 		strings.HasSuffix(path, "/git-upload-pack") ||
-		strings.HasSuffix(path, "/git-receive-pack")
+		strings.HasSuffix(path, "/git-receive-pack") ||
+		strings.Contains(path, "/bundle/")
 }
 
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +91,9 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(rest, "/git-receive-pack"):
 		rawRepo := strings.TrimSuffix(rest, "/git-receive-pack")
 		h.handleReceivePack(w, r, rawRepo)
+	case strings.Contains(rest, "/bundle/"):
+		rawRepo, rawDigest, _ := strings.Cut(rest, "/bundle/")
+		h.handleBundleDownload(w, r, rawRepo, rawDigest)
 	default:
 		http.NotFound(w, r)
 	}
@@ -141,7 +151,7 @@ func (h *HTTPHandler) handleUploadPack(w http.ResponseWriter, r *http.Request, r
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	_, ociRepo, err := RepoForGit(rawRepo)
+	displayName, ociRepo, err := RepoForGit(rawRepo)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -157,14 +167,85 @@ func (h *HTTPHandler) handleUploadPack(w http.ResponseWriter, r *http.Request, r
 	}
 	defer closeBody()
 
+	baseURL := packages.ExternalBaseURL(r, h.externalURL)
 	protoVer := parseGitProtocolVersion(r.Header.Get("Git-Protocol"))
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	if err := h.service.UploadPack(r.Context(), ociRepo, protoVer, true, body, w); err != nil {
+	uploadOpts := &UploadPackOptions{
+		BundleURI: func(b BundleEntry) string {
+			return fmt.Sprintf("%s/git/%s.git/bundle/%s", baseURL, displayName, b.Digest)
+		},
+	}
+	if err := h.service.UploadPackWithOptions(r.Context(), ociRepo, protoVer, true, body, w, uploadOpts); err != nil {
 		h.logger.Error("git upload-pack failed", "repo", ociRepo, "proto", protoVer, "error", err)
 	}
+}
+
+func (h *HTTPHandler) handleBundleDownload(w http.ResponseWriter, r *http.Request, rawRepo, rawDigest string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	_, ociRepo, err := RepoForGit(rawRepo)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.auth, ociRepo, auth.ActionPull, nil); !ok {
+		return
+	}
+
+	digest := oci.Digest(rawDigest)
+	if err := digest.Validate(); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	st, _, err := h.service.Store.LoadState(r.Context(), ociRepo)
+	if err != nil {
+		h.logger.Error("git bundle load state failed", "repo", ociRepo, "error", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if st == nil || st.Bundle == nil || st.Bundle.Digest != digest {
+		http.NotFound(w, r)
+		return
+	}
+
+	desc := oci.Descriptor{
+		MediaType: MediaTypeBundle,
+		Digest:    digest,
+		Size:      st.Bundle.Size,
+	}
+	if rd, ok := h.service.Store.Registry().(ociserver.Redirecter); ok {
+		if redirected, target, err := rd.Redirect(r, desc, ociRepo); err == nil && redirected && target != "" {
+			w.Header().Set("Location", target)
+			w.Header().Set("Cache-Control", "private, max-age=60")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+	}
+
+	br, err := h.service.Store.Registry().GetBlob(r.Context(), ociRepo, digest)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer br.Close()
+
+	w.Header().Set("Content-Type", "application/x-git-bundle")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if st.Bundle.Size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(st.Bundle.Size, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, br)
 }
 
 func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, rawRepo string) {

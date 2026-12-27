@@ -53,6 +53,7 @@ func (s *Service) AdvertiseRefs(ctx context.Context, ociRepo, service string, pr
 			"agent=" + s.agent() + "\n",
 			"ls-refs=unborn\n",
 			"fetch=shallow\n",
+			"bundle-uri\n",
 			"object-format=sha1\n",
 		} {
 			if err := writePktString(w, line); err != nil {
@@ -150,17 +151,30 @@ func (s *Service) AdvertiseRefs(ctx context.Context, ociRepo, service string, pr
 	return writeFlush(w)
 }
 
+// UploadPackOptions supplies optional per-request callbacks for [Service.UploadPackWithOptions].
+type UploadPackOptions struct {
+	// BundleURI builds the externally reachable download URL for a repository's
+	// pre-built Git v2 bundle when clients invoke Protocol v2 command=bundle-uri.
+	BundleURI func(BundleEntry) string
+}
+
 // UploadPack executes a git-upload-pack session (Protocol v1 or v2).
 // When stateless is true (Smart HTTP), UploadPack reads commands until EOF;
 // when stateless is false (SSH), UploadPack runs the interactive session loop.
 func (s *Service) UploadPack(ctx context.Context, ociRepo string, protoVersion int, stateless bool, r io.Reader, w io.Writer) error {
+	return s.UploadPackWithOptions(ctx, ociRepo, protoVersion, stateless, r, w, nil)
+}
+
+// UploadPackWithOptions behaves like [Service.UploadPack] with optional
+// protocol callbacks (such as bundle-uri URL generation).
+func (s *Service) UploadPackWithOptions(ctx context.Context, ociRepo string, protoVersion int, stateless bool, r io.Reader, w io.Writer, opts *UploadPackOptions) error {
 	if protoVersion == 2 {
-		return s.uploadPackV2(ctx, ociRepo, stateless, r, w)
+		return s.uploadPackV2(ctx, ociRepo, stateless, r, w, opts)
 	}
 	return s.uploadPackV1(ctx, ociRepo, stateless, r, w)
 }
 
-func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bool, r io.Reader, w io.Writer) error {
+func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bool, r io.Reader, w io.Writer, opts *UploadPackOptions) error {
 	for {
 		var cmd string
 		var args []string
@@ -211,6 +225,10 @@ func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bo
 			}
 		case "fetch":
 			if err := s.handleV2Fetch(ctx, ociRepo, args, w); err != nil {
+				return err
+			}
+		case "bundle-uri":
+			if err := s.handleV2BundleURI(ctx, ociRepo, opts, w); err != nil {
 				return err
 			}
 		default:
@@ -303,6 +321,32 @@ func (s *Service) handleV2LsRefs(ctx context.Context, ociRepo string, args []str
 			}
 			if err := writePktString(w, line+"\n"); err != nil {
 				return err
+			}
+		}
+	}
+	return writeFlush(w)
+}
+
+func (s *Service) handleV2BundleURI(ctx context.Context, ociRepo string, opts *UploadPackOptions, w io.Writer) error {
+	if opts != nil && opts.BundleURI != nil {
+		st, _, err := s.Store.LoadState(ctx, ociRepo)
+		if err != nil {
+			return err
+		}
+		if st != nil && st.Bundle != nil && st.Bundle.Digest != "" {
+			if uri := opts.BundleURI(*st.Bundle); uri != "" {
+				lines := []string{
+					"bundle.version=1\n",
+					"bundle.mode=all\n",
+					"bundle.heuristic=creationToken\n",
+					"bundle.base.uri=" + uri + "\n",
+					"bundle.base.creationtoken=" + strconv.FormatInt(st.Bundle.CreationToken, 10) + "\n",
+				}
+				for _, line := range lines {
+					if err := writePktString(w, line); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
@@ -739,7 +783,6 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 
 	// Apply ref updates via OCI CAS on _refs.
 	var results []refResult
-	var finalPackCount int
 	errAtomicAbort := errors.New("atomic abort")
 
 	updatedState, updateErr := s.Store.UpdateState(ctx, ociRepo, displayName, func(st *RepoState) error {
@@ -810,7 +853,6 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 				}
 			}
 		}
-		finalPackCount = len(st.Packs)
 		return nil
 	})
 	if updateErr != nil && !errors.Is(updateErr, errAtomicAbort) {
@@ -818,7 +860,7 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 	}
 
 	if updatedState != nil {
-		s.Store.MaybeCompact(ctx, ociRepo, finalPackCount)
+		s.Store.MaybeCompact(ctx, ociRepo, updatedState)
 	}
 	return writeReport("", results)
 }

@@ -96,7 +96,8 @@ func isGitSmartHTTPPath(path string) bool {
 	}
 	return strings.HasSuffix(path, "/info/refs") ||
 		strings.HasSuffix(path, "/git-upload-pack") ||
-		strings.HasSuffix(path, "/git-receive-pack")
+		strings.HasSuffix(path, "/git-receive-pack") ||
+		strings.Contains(path, "/bundle/")
 }
 
 func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {

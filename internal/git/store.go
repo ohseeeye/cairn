@@ -47,6 +47,9 @@ const (
 	MediaTypePack = "application/vnd.ohseeeye.git.pack.v1"
 	// MediaTypeIdx is the layer media type for a Git .idx v2 pack index file.
 	MediaTypeIdx = "application/vnd.ohseeeye.git.idx.v1"
+	// MediaTypeBundle is the layer media type for a pre-built Git v2 bundle
+	// served via Protocol v2 bundle-uri (with S3 presigned redirects on ocis3).
+	MediaTypeBundle = "application/vnd.ohseeeye.git.bundle.v1"
 
 	// AnnotationRepo stores the canonical Git repository path (e.g. "acme/app").
 	AnnotationRepo = "org.ohseeeye.git.repo"
@@ -56,12 +59,14 @@ const (
 	refsTag                    = "_refs"
 	maxPackBytes               = 512 << 20 // 512 MiB
 	maxCASRetries              = 10
-	defaultCompactionThreshold = 20
+	defaultCompactionThreshold = 10 // L0 packs before tiered compaction
 	maxCachedIndexes           = 512
 	defaultPackWindow          = uint(10)
 )
 
 // PackEntry describes one self-contained packfile + v2 index pair stored in OCI.
+// Level implements LSM-tree tiering: 0 = fresh push pack (L0), 1 = compacted
+// delta pack (L1), 2 = compacted base pack (L2, paired with RepoState.Bundle).
 type PackEntry struct {
 	PackDigest  oci.Digest `json:"pack_digest"`
 	PackSize    int64      `json:"pack_size"`
@@ -69,7 +74,17 @@ type PackEntry struct {
 	IdxSize     int64      `json:"idx_size"`
 	Checksum    string     `json:"checksum"`
 	ObjectCount uint32     `json:"object_count"`
+	Level       int        `json:"level,omitempty"`
 	CreatedAt   string     `json:"created_at,omitempty"`
+}
+
+// BundleEntry describes a pre-built Git v2 bundle blob generated alongside an
+// L2 base pack for Protocol v2 bundle-uri clone offloading.
+type BundleEntry struct {
+	Digest        oci.Digest `json:"digest"`
+	Size          int64      `json:"size"`
+	CreationToken int64      `json:"creation_token"`
+	CreatedAt     string     `json:"created_at,omitempty"`
 }
 
 // RepoState is the authoritative repository state persisted in the _refs
@@ -80,6 +95,7 @@ type RepoState struct {
 	Head         string            `json:"head"`
 	Refs         map[string]string `json:"refs"`
 	Packs        []PackEntry       `json:"packs"`
+	Bundle       *BundleEntry      `json:"bundle,omitempty"`
 }
 
 func newEmptyRepoState(name string) *RepoState {
@@ -98,6 +114,10 @@ func (s *RepoState) clone() *RepoState {
 		Head:         s.Head,
 		Refs:         make(map[string]string, len(s.Refs)),
 		Packs:        append([]PackEntry(nil), s.Packs...),
+	}
+	if s.Bundle != nil {
+		b := *s.Bundle
+		cp.Bundle = &b
 	}
 	for k, v := range s.Refs {
 		cp.Refs[k] = v
@@ -270,10 +290,10 @@ func (s *Store) commitState(ctx context.Context, ociRepo string, st *RepoState, 
 		return err
 	}
 
-	// Reference every active .pack and .idx blob in Layers so OCI referential
-	// integrity and GC preserve all live packfiles.
-	seenLayer := make(map[oci.Digest]bool, len(st.Packs)*2)
-	layers := make([]oci.Descriptor, 0, len(st.Packs)*2)
+	// Reference every active .pack, .idx, and optional .bundle blob in Layers
+	// so OCI referential integrity and GC preserve all live artifacts.
+	seenLayer := make(map[oci.Digest]bool, len(st.Packs)*2+1)
+	layers := make([]oci.Descriptor, 0, len(st.Packs)*2+1)
 	for _, p := range st.Packs {
 		if !seenLayer[p.PackDigest] {
 			seenLayer[p.PackDigest] = true
@@ -291,6 +311,14 @@ func (s *Store) commitState(ctx context.Context, ociRepo string, st *RepoState, 
 				Size:      p.IdxSize,
 			})
 		}
+	}
+	if st.Bundle != nil && st.Bundle.Digest != "" && !seenLayer[st.Bundle.Digest] {
+		seenLayer[st.Bundle.Digest] = true
+		layers = append(layers, oci.Descriptor{
+			MediaType: MediaTypeBundle,
+			Digest:    st.Bundle.Digest,
+			Size:      st.Bundle.Size,
+		})
 	}
 
 	ann := map[string]string{
@@ -804,15 +832,151 @@ func (s *Store) encodeAndStorePack(
 	return s.finalizePackEntry(ctx, ociRepo, streamed.Descriptor.Digest, streamed.Size, checksum, uint32(len(hashes)), idx)
 }
 
-// Compact merges all packs referenced by the repository's current _refs state
-// into a single self-contained OFS_DELTA packfile + .idx and swaps them via CAS
-// while preserving any newer packs pushed concurrently during compaction.
+// Compact runs LSM-tree tiered compaction on the repository's pack layers:
+//   - If no L2 base pack exists yet, all reachable objects are merged into a
+//     single L2 pack alongside a pre-built Git v2 bundle for bundle-uri clones.
+//   - If an L2 base pack exists and non-L2 (L0+L1) packs are small (<25% of L2
+//     size), only L0+L1 packs are merged into a single L1 pack while leaving L2
+//     and its bundle untouched.
+//   - Once non-L2 packs grow to >=25% of L2 size, all tiers merge into a fresh
+//     L2 base pack and fresh Git v2 bundle.
+//
+// All swaps use OCI CAS (IfMatch) and preserve any concurrent L0 pushes.
 func (s *Store) Compact(ctx context.Context, ociRepo string) (bool, error) {
 	st, _, err := s.LoadState(ctx, ociRepo)
-	if err != nil || st == nil || len(st.Packs) <= 1 {
+	if err != nil || st == nil || len(st.Packs) == 0 {
 		return false, err
 	}
 
+	var l0, l1, l2 []PackEntry
+	var deltaSize, l2Size int64
+	for _, p := range st.Packs {
+		switch p.Level {
+		case 2:
+			l2 = append(l2, p)
+			l2Size += p.PackSize
+		case 1:
+			l1 = append(l1, p)
+			deltaSize += p.PackSize
+		default:
+			l0 = append(l0, p)
+			deltaSize += p.PackSize
+		}
+	}
+
+	// Tiered L0+L1 -> L1 compaction when a single L2 base pack exists and
+	// accumulated L0+L1 packs are still small relative to L2 (< 25%).
+	if len(l2) == 1 && deltaSize*4 < l2Size {
+		deltaPacks := append(append([]PackEntry(nil), l1...), l0...)
+		if len(l0) == 0 && len(l1) <= 1 {
+			return false, nil
+		}
+		return s.compactToL1(ctx, ociRepo, st, l2[0], deltaPacks)
+	}
+
+	// Initial promotion or L1+L2 -> L2 full compaction + bundle refresh.
+	if len(st.Packs) == 1 && len(l2) == 1 && st.Bundle != nil {
+		return false, nil
+	}
+	return s.compactToL2(ctx, ociRepo, st)
+}
+
+func (s *Store) compactToL1(ctx context.Context, ociRepo string, st *RepoState, l2Pack PackEntry, deltaPacks []PackEntry) (bool, error) {
+	l2Idx, err := s.loadIndex(ctx, ociRepo, l2Pack.IdxDigest)
+	if err != nil {
+		return false, err
+	}
+
+	deltaStore := s.OpenObjectStore(ctx, ociRepo, deltaPacks)
+	defer deltaStore.Close()
+
+	// Collect unique object hashes from L0+L1 not already stored in L2.
+	// Only reads .idx metadata in memory — L2's packfile bytes are never fetched.
+	seen := make(map[plumbing.Hash]struct{})
+	var hashes []plumbing.Hash
+	for i := range deltaPacks {
+		idx, err := deltaStore.indexAt(i)
+		if err != nil {
+			return false, err
+		}
+		entries, err := idx.Entries()
+		if err != nil {
+			return false, err
+		}
+		for {
+			e, err := entries.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = entries.Close()
+				return false, err
+			}
+			if _, dup := seen[e.Hash]; dup {
+				continue
+			}
+			inL2, err := l2Idx.Contains(e.Hash)
+			if err != nil {
+				_ = entries.Close()
+				return false, err
+			}
+			if inL2 {
+				continue
+			}
+			seen[e.Hash] = struct{}{}
+			hashes = append(hashes, e.Hash)
+		}
+		_ = entries.Close()
+	}
+
+	oldDeltaDigests := make(map[oci.Digest]bool, len(deltaPacks))
+	for _, p := range deltaPacks {
+		oldDeltaDigests[p.PackDigest] = true
+	}
+
+	var newL1 *PackEntry
+	if len(hashes) > 0 {
+		newL1, err = s.encodeAndStorePack(ctx, ociRepo, deltaStore, hashes)
+		if err != nil {
+			return false, err
+		}
+		newL1.Level = 1
+	}
+
+	_, err = s.UpdateState(ctx, ociRepo, st.Name, func(cur *RepoState) error {
+		var nextL2, nextL1, nextL0 []PackEntry
+		for _, p := range cur.Packs {
+			if oldDeltaDigests[p.PackDigest] {
+				continue
+			}
+			if newL1 != nil && p.PackDigest == newL1.PackDigest {
+				continue
+			}
+			switch p.Level {
+			case 2:
+				nextL2 = append(nextL2, p)
+			case 1:
+				nextL1 = append(nextL1, p)
+			default:
+				nextL0 = append(nextL0, p)
+			}
+		}
+		if newL1 != nil {
+			nextL1 = append(nextL1, *newL1)
+		}
+		cur.Packs = make([]PackEntry, 0, len(nextL2)+len(nextL1)+len(nextL0))
+		cur.Packs = append(cur.Packs, nextL2...)
+		cur.Packs = append(cur.Packs, nextL1...)
+		cur.Packs = append(cur.Packs, nextL0...)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) (bool, error) {
 	oldPacks := append([]PackEntry(nil), st.Packs...)
 	oldDigests := make(map[oci.Digest]bool, len(oldPacks))
 	for _, p := range oldPacks {
@@ -822,8 +986,6 @@ func (s *Store) Compact(ctx context.Context, ociRepo string) (bool, error) {
 	objStore := s.OpenObjectStore(ctx, ociRepo, oldPacks)
 	defer objStore.Close()
 
-	// Collect all objects reachable from current refs (falling back to all
-	// indexed objects if refs are empty).
 	wants := make([]plumbing.Hash, 0, len(st.Refs))
 	for _, oidHex := range st.Refs {
 		h := plumbing.NewHash(oidHex)
@@ -832,6 +994,7 @@ func (s *Store) Compact(ctx context.Context, ociRepo string) (bool, error) {
 		}
 	}
 	var hashes []plumbing.Hash
+	var err error
 	if len(wants) > 0 {
 		hashes, _, err = collectObjects(objStore, wants, nil, nil, 0, false, nil)
 		if err != nil {
@@ -846,16 +1009,29 @@ func (s *Store) Compact(ctx context.Context, ociRepo string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	compacted.Level = 2
+
+	var prevToken int64
+	if st.Bundle != nil {
+		prevToken = st.Bundle.CreationToken
+	}
+	bundle, err := s.buildBundle(ctx, ociRepo, st, *compacted, prevToken)
+	if err != nil {
+		return false, err
+	}
 
 	_, err = s.UpdateState(ctx, ociRepo, st.Name, func(cur *RepoState) error {
 		nextPacks := []PackEntry{*compacted}
-		// Keep any newer packs pushed while compaction was running.
+		// Preserve any newer packs pushed while compaction was running.
 		for _, p := range cur.Packs {
 			if !oldDigests[p.PackDigest] && p.PackDigest != compacted.PackDigest {
 				nextPacks = append(nextPacks, p)
 			}
 		}
 		cur.Packs = nextPacks
+		if cur.Bundle == nil || bundle.CreationToken > cur.Bundle.CreationToken {
+			cur.Bundle = bundle
+		}
 		return nil
 	})
 	if err != nil {
@@ -864,13 +1040,76 @@ func (s *Store) Compact(ctx context.Context, ociRepo string) (bool, error) {
 	return true, nil
 }
 
-// MaybeCompact triggers Compact when the repository's pack count meets or
-// exceeds the configured threshold.
-func (s *Store) MaybeCompact(ctx context.Context, ociRepo string, packCount int) {
-	if s.compactionThreshold > 0 && packCount >= s.compactionThreshold {
+// buildBundle streams a standard Git v2 bundle ("# v2 git bundle\n" header +
+// L2 packfile) directly into OCI storage without buffering the pack in RAM.
+func (s *Store) buildBundle(ctx context.Context, ociRepo string, st *RepoState, l2Pack PackEntry, prevToken int64) (*BundleEntry, error) {
+	var hdr bytes.Buffer
+	hdr.WriteString("# v2 git bundle\n")
+	if st.Head != "" {
+		if oid := st.Refs[st.Head]; oid != "" {
+			hdr.WriteString(oid)
+			hdr.WriteByte(' ')
+			hdr.WriteString("HEAD\n")
+		}
+	}
+	for _, ref := range SortedRefNames(st.Refs) {
+		oid := st.Refs[ref]
+		if oid == "" {
+			continue
+		}
+		hdr.WriteString(oid)
+		hdr.WriteByte(' ')
+		hdr.WriteString(ref)
+		hdr.WriteByte('\n')
+	}
+	hdr.WriteByte('\n')
+
+	packReader, err := s.reg.GetBlob(ctx, ociRepo, l2Pack.PackDigest)
+	if err != nil {
+		return nil, fmt.Errorf("git: open L2 pack for bundle: %w", err)
+	}
+	defer packReader.Close()
+
+	streamed, err := packages.StreamBlob(ctx, s.reg, ociRepo, io.MultiReader(bytes.NewReader(hdr.Bytes()), packReader), packages.StreamOptions{
+		MaxBytes:  maxPackBytes + int64(hdr.Len()),
+		MediaType: MediaTypeBundle,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("git: store bundle blob: %w", err)
+	}
+
+	now := time.Now().UTC()
+	token := now.Unix()
+	if token <= prevToken {
+		token = prevToken + 1
+	}
+	return &BundleEntry{
+		Digest:        streamed.Descriptor.Digest,
+		Size:          streamed.Size,
+		CreationToken: token,
+		CreatedAt:     now.Format(time.RFC3339),
+	}, nil
+}
+
+// MaybeCompact triggers tiered compaction when the repository's L0 pack count
+// meets or exceeds the configured threshold.
+func (s *Store) MaybeCompact(ctx context.Context, ociRepo string, st *RepoState) {
+	if s.compactionThreshold <= 0 || st == nil {
+		return
+	}
+	l0Count := 0
+	for _, p := range st.Packs {
+		if p.Level == 0 {
+			l0Count++
+		}
+	}
+	if l0Count >= s.compactionThreshold {
 		_, _ = s.Compact(ctx, ociRepo)
 	}
 }
+
+// Registry returns the underlying OCI registry backend.
+func (s *Store) Registry() oci.Registry { return s.reg }
 
 // SortedRefNames returns ref names in lexical order.
 func SortedRefNames(refs map[string]string) []string {

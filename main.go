@@ -269,9 +269,10 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	if gitCfg.IsEnabled() {
 		srvOpts.GitHandler = gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
-			Registry: registry,
-			Auth:     basicAuth,
-			Logger:   slog.Default(),
+			Registry:    registry,
+			Auth:        basicAuth,
+			ExternalURL: rt.ExternalURL,
+			Logger:      slog.Default(),
 		})
 	}
 	if basicAuth != nil {

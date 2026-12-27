@@ -1,6 +1,8 @@
 package git_test
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,12 +12,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/cairn/internal/ui"
+	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/ociserver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -88,8 +93,10 @@ func runGitErr(t *testing.T, dir string, args ...string) (string, error) {
 		"GIT_COMMITTER_NAME=Cairn Test",
 		"GIT_COMMITTER_EMAIL=test@cairn.local",
 	}
-	if v := os.Getenv("GIT_TRACE_PACKET"); v != "" {
-		cmd.Env = append(cmd.Env, "GIT_TRACE_PACKET="+v)
+	for _, k := range []string{"GIT_TRACE_PACKET", "GIT_TRACE", "GIT_CURL_VERBOSE"} {
+		if v := os.Getenv(k); v != "" {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
 	}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -464,5 +471,194 @@ func TestGitConcurrentPushesToDifferentBranches(t *testing.T) {
 		if st.Refs[ref] == "" {
 			t.Errorf("concurrent push lost ref %s", ref)
 		}
+	}
+}
+
+func randomHex(t *testing.T, nBytes int) string {
+	t.Helper()
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func TestGitLSMTieredCompactionAndBundleURI(t *testing.T) {
+	requireGit(t)
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry:            reg,
+		CompactionThreshold: 2, // compact every 2 L0 pushes
+	})
+
+	var bundleHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/bundle/") {
+			bundleHits.Add(1)
+		}
+		gitHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	repoURL := srv.URL + "/git/acme/lsm.git"
+	work := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, work, "init", "-b", "main")
+	runGit(t, work, "remote", "add", "origin", repoURL)
+
+	// Push 1 (seed ~32 KiB incompressible file so L2 pack is substantial).
+	writeFile(t, filepath.Join(work, "seed.dat"), randomHex(t, 16*1024))
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Commit 1: seed data")
+	runGit(t, work, "push", "-u", "origin", "main")
+
+	st, _, err := gitHandler.Store().LoadState(t.Context(), "acme/lsm/git")
+	if err != nil || len(st.Packs) != 1 || st.Packs[0].Level != 0 || st.Bundle != nil {
+		t.Fatalf("after push 1: expected 1 L0 pack and no bundle, got packs=%+v bundle=%+v err=%v", st.Packs, st.Bundle, err)
+	}
+
+	// Push 2 triggers initial promotion straight to L2 + Git v2 bundle.
+	writeFile(t, filepath.Join(work, "note.txt"), "commit 2\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Commit 2: promote to L2")
+	runGit(t, work, "push", "origin", "main")
+
+	st, _, err = gitHandler.Store().LoadState(t.Context(), "acme/lsm/git")
+	if err != nil || len(st.Packs) != 1 || st.Packs[0].Level != 2 || st.Bundle == nil {
+		t.Fatalf("after push 2: expected 1 L2 pack + bundle, got packs=%+v bundle=%+v err=%v", st.Packs, st.Bundle, err)
+	}
+	origL2Digest := st.Packs[0].PackDigest
+	origBundle := *st.Bundle
+
+	// Pushes 3 and 4 are tiny (<25% of L2) -> L0 compacts into L1 WITHOUT rewriting L2!
+	for _, n := range []int{3, 4} {
+		writeFile(t, filepath.Join(work, "note.txt"), fmt.Sprintf("commit %d\n", n))
+		runGit(t, work, "add", ".")
+		runGit(t, work, "commit", "-m", fmt.Sprintf("Commit %d", n))
+		runGit(t, work, "push", "origin", "main")
+	}
+
+	st, _, err = gitHandler.Store().LoadState(t.Context(), "acme/lsm/git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Packs) != 2 || st.Packs[0].Level != 2 || st.Packs[0].PackDigest != origL2Digest || st.Packs[1].Level != 1 {
+		t.Fatalf("expected [L2(unchanged), L1] after tiny pushes, got %+v", st.Packs)
+	}
+	if st.Bundle == nil || st.Bundle.Digest != origBundle.Digest {
+		t.Fatalf("expected bundle to remain unchanged during L1 compaction, got %+v", st.Bundle)
+	}
+
+	// Clone with real Git Protocol v2 bundle-uri enabled: client must fetch the
+	// L2 bundle first and then incrementally fetch commits 3 and 4 from L1!
+	bundleClone := filepath.Join(t.TempDir(), "bundle-clone")
+	cloneOut := runGit(t, t.TempDir(), "-c", "protocol.version=2", "-c", "transfer.bundleURI=true", "clone", repoURL, bundleClone)
+	if bundleHits.Load() < 1 {
+		t.Fatalf("expected git clone to download bundle-uri at least once, got %d hits\n%s", bundleHits.Load(), cloneOut)
+	}
+	if c := runGit(t, bundleClone, "rev-list", "--count", "HEAD"); c != "4" {
+		t.Fatalf("bundle-uri clone commit count = %s; want 4", c)
+	}
+	gotNote, err := os.ReadFile(filepath.Join(bundleClone, "note.txt"))
+	if err != nil || string(gotNote) != "commit 4\n" {
+		t.Fatalf("bundle-uri clone note.txt = %q (err=%v); want commit 4", string(gotNote), err)
+	}
+
+	// Pushes 5 and 6 add >25% new data -> promotes L0+L1+L2 into a fresh L2 + fresh bundle!
+	writeFile(t, filepath.Join(work, "big5.dat"), randomHex(t, 12*1024))
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Commit 5: large data")
+	runGit(t, work, "push", "origin", "main")
+
+	writeFile(t, filepath.Join(work, "big6.dat"), randomHex(t, 12*1024))
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Commit 6: trigger L2 promotion")
+	runGit(t, work, "push", "origin", "main")
+
+	st, _, err = gitHandler.Store().LoadState(t.Context(), "acme/lsm/git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Packs) != 1 || st.Packs[0].Level != 2 || st.Packs[0].PackDigest == origL2Digest {
+		t.Fatalf("expected promotion to 1 fresh L2 pack, got %+v (orig=%s)", st.Packs, origL2Digest)
+	}
+	if st.Bundle == nil || st.Bundle.Digest == origBundle.Digest || st.Bundle.CreationToken <= origBundle.CreationToken {
+		t.Fatalf("expected refreshed bundle with higher creationToken, got %+v (orig=%+v)", st.Bundle, origBundle)
+	}
+
+	// Verify fresh bundle-uri clone gets all 6 commits cleanly.
+	bundleHits.Store(0)
+	bundleClone2 := filepath.Join(t.TempDir(), "bundle-clone-2")
+	runGit(t, t.TempDir(), "-c", "protocol.version=2", "-c", "transfer.bundleURI=true", "clone", repoURL, bundleClone2)
+	if bundleHits.Load() < 1 {
+		t.Fatalf("expected refreshed bundle-uri download, got 0 hits")
+	}
+	if c := runGit(t, bundleClone2, "rev-list", "--count", "HEAD"); c != "6" {
+		t.Fatalf("refreshed bundle-uri clone commit count = %s; want 6", c)
+	}
+}
+
+type mockRedirectRegistry struct {
+	oci.Registry
+	target string
+}
+
+var _ ociserver.Redirecter = (*mockRedirectRegistry)(nil)
+
+func (m *mockRedirectRegistry) Redirect(_ *http.Request, _ oci.Descriptor, _ string) (bool, string, error) {
+	return true, m.target, nil
+}
+
+func TestGitBundleURIS3Redirect(t *testing.T) {
+	requireGit(t)
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	const presigned = "https://s3.example.com/cairn/blobs/bundle?X-Amz-Signature=deadbeef"
+	wrapped := &mockRedirectRegistry{Registry: reg, target: presigned}
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry:            wrapped,
+		CompactionThreshold: 1, // promote immediately on push 1
+	})
+	srv := httptest.NewServer(gitHandler)
+	defer srv.Close()
+
+	work := filepath.Join(t.TempDir(), "work")
+	_ = os.MkdirAll(work, 0o755)
+	runGit(t, work, "init", "-b", "main")
+	writeFile(t, filepath.Join(work, "hello.txt"), "hello\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "initial")
+	runGit(t, work, "push", srv.URL+"/git/acme/redir.git", "main")
+
+	st, _, err := gitHandler.Store().LoadState(t.Context(), "acme/redir/git")
+	if err != nil || st == nil || st.Bundle == nil {
+		t.Fatalf("expected bundle after push, got st=%+v err=%v", st, err)
+	}
+
+	// Active bundle digest redirects 307 to S3 presigned URL.
+	rec := httptest.NewRecorder()
+	gitHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/redir.git/bundle/"+st.Bundle.Digest.String(), nil))
+	if rec.Code != http.StatusTemporaryRedirect || rec.Header().Get("Location") != presigned {
+		t.Fatalf("GET active bundle = %d loc=%q; want 307 %q", rec.Code, rec.Header().Get("Location"), presigned)
+	}
+
+	// Non-active digest (for example the raw pack digest) must return 404.
+	rec = httptest.NewRecorder()
+	gitHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/redir.git/bundle/"+st.Packs[0].PackDigest.String(), nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET non-bundle digest = %d; want 404", rec.Code)
 	}
 }
