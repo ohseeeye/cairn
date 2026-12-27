@@ -12,13 +12,27 @@ import (
 )
 
 // PackagesConfig configures Cairn's composable non-OCI package ecosystems
-// mounted under /pkg/<ecosystem>.
+// mounted under /pkg/<ecosystem> and Git hosting under /git/.
 type PackagesConfig struct {
 	Go    *PackageEcosystemConfig `yaml:"go"`
 	NPM   *PackageEcosystemConfig `yaml:"npm"`
 	PyPI  *PackageEcosystemConfig `yaml:"pypi"`
 	Cargo *PackageEcosystemConfig `yaml:"cargo"`
 	NuGet *PackageEcosystemConfig `yaml:"nuget"`
+	Git   *GitConfig              `yaml:"git"`
+}
+
+// GitConfig configures OCI-backed Git Smart HTTP hosting under /git/.
+type GitConfig struct {
+	Enabled *bool `yaml:"enabled"`
+}
+
+// IsEnabled reports whether Git hosting is enabled (defaults to true).
+func (g *GitConfig) IsEnabled() bool {
+	if g == nil || g.Enabled == nil {
+		return true
+	}
+	return *g.Enabled
 }
 
 // PackageEcosystemConfig configures one package ecosystem (such as go, pypi,

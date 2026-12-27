@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -172,6 +173,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleStatus(w, r, principal)
+	case strings.HasPrefix(r.URL.Path, "/git/"):
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rawRepo := strings.TrimPrefix(r.URL.Path, "/git/")
+		if _, ociRepo, err := gitpkg.RepoForGit(rawRepo); err == nil {
+			http.Redirect(w, r, "/packages/git/"+ociRepo, http.StatusSeeOther)
+			return
+		}
+		http.NotFound(w, r)
 	case strings.HasPrefix(r.URL.Path, "/packages/"):
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")

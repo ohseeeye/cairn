@@ -34,10 +34,24 @@ signatures) and layer a clean, package-aware Cairn UI in front of it powered by
 
 ---
 
+## Git Hosting (OCI-Backed)
+
+Store Git repositories directly in OCI storage (`<owner>/<repo>/git`) as
+self-contained `.pack` + `.idx` layers referenced by a CAS-updated `_refs`
+manifest so multiple stateless nodes share SQLite or S3 storage without NFS or
+distributed locks, with a transport-agnostic protocol core shared by HTTP and
+SSH:
+
+- [x] **Phase 1 — OCI Pack Store & Smart HTTP (Protocol v1 + v2)** — stream incoming `.pack` blobs directly to OCI (resolving thin packs into self-contained `OFS_DELTA` packs), maintain `_refs` via CAS (`If-Match`), auto-compact packs above threshold, serve Smart HTTP v2 (`ls-refs`, `fetch`, `--depth` shallow clones) + v1 fallback + `receive-pack` (`atomic`, `delete-refs`, `side-band-64k`), unify with repository-scoped auth (`pull`/`push`), and surface Git repos in the catalog & status UI.
+- [ ] **Phase 2 — Code Browsing UI** — full repository browser under `/git/<owner>/<repo>` (`tree/<ref>/<path>`, `blob/<ref>/<path>` with pure-Go syntax highlighting, sanitized Markdown README rendering, commit log & unified diffs, branch/tag switchers, and on-the-fly `.tar.gz`/`.zip` source archives).
+- [ ] **Phase 3 — Embedded SSH Server & Commit/Tag Signing Verification** — pure-Go `golang.org/x/crypto/ssh` listener (`server.ssh.listen`) with shared multi-node host keys, user `ssh_keys` & `gpg_keys` behind a pluggable `IdentityStore`/`KeyStore` interface (YAML-first, DB-ready), SSH `git-upload-pack`/`git-receive-pack` piping into the Phase 1 protocol core, and pure-Go SSH (`SSHSIG`) + OpenPGP signature verification ("Verified" badges in UI + optional signed-push policy).
+- [ ] **Phase 4 — Git LFS & Scale Optimizations** — Git LFS batch API backed 1:1 by OCI blobs (with presigned S3 redirects via `ocis3`), optional partial clone filters (`--filter=blob:none`), and optional ephemeral per-node pack cache for multi-GB repos.
+
+---
+
 ## Storage & Ecosystems
 
 - [ ] **PostgreSQL metadata & discovery backend** — `internal/storage/postgres` implementing `oci.Registry`, `CatalogSearch`, and `ManifestSearch` (paired with S3/object storage for blobs) for multi-instance HA deployments with indexed discovery.
-- [ ] **Git HTTP hosting** — smart HTTP Git repositories alongside package artifacts.
 - [ ] **Additional package managers** — Maven, RubyGems, Composer, Debian (APT), Alpine (APK), RPM, Conda, and Terraform provider/module registries.
 - [ ] **Multi-cloud pool backbone (optional mesh)** — optional `tsnet` / WireGuard overlay strictly for inter-cluster pool replication across disparate clouds (leaving client-facing listeners on plain HTTP behind Caddy/ingress).
 - [ ] **Retention policies & webhooks** — keep-last-*N* / prerelease expiration rules, immutability locks, and outbound webhooks on publish/yank/delete events.

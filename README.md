@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd`), `auth.tokens` (Bearer / Cargo / NuGet `X-NuGet-ApiKey` / PyPI `__token__`), and optional repository-scoped `permissions` (`pull`/`push`/`delete`) + `auth.anonymous` rules shared across `/v2/` and `/pkg/*`
-- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), and **NuGet v3** (`/pkg/nuget`), each with local hosting and optional pull-through caching
+- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), and **NuGet v3** (`/pkg/nuget`), with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and Cairn's package-aware web UI layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) (enabled with management actions by default)
 
 ### Need something else?
@@ -233,7 +233,7 @@ Cairn serves a package-aware web interface at `/` alongside `/v2` and `/pkg/*`,
 layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) and
 enabled with tag/manifest management on by default:
 
-- **`/`** — Unified catalog across OCI images and Go, npm, PyPI, Cargo, and NuGet packages with search and ecosystem filter pills
+- **`/`** — Unified catalog across OCI images, Git repositories, and Go, npm, PyPI, Cargo, and NuGet packages with search and ecosystem filter pills
 - **`/packages/<ecosystem>/<repo>`** — Package detail pages with version tables (dist-tags, yanked/unlisted badges, wheels/sdists), copyable client install/setup snippets, README/description, and an **"Inspect OCI Artifact →"** link into `ociui`
 - **`/status`** — Read-only overview of storage backend, auth mode, enabled ecosystems, configured upstreams, and operational probes (`/healthz`, `/readyz`)
 - **`/_oci` & `/<repo>/tags/list`** — Full `ociui` explorer for deep OCI inspection (manifests, layers, filesystems, SBOMs, tag management), sharing a single `cairn_session` cookie (supports both Basic users and API tokens) and repository-scoped permissions
@@ -428,6 +428,18 @@ cargo search --registry cairn acme
 dotnet nuget add source http://127.0.0.1:5000/pkg/nuget/v3/index.json --name cairn
 dotnet nuget push Acme.Sdk.1.0.0.nupkg --source cairn
 dotnet add package Acme.Sdk --source cairn
+```
+
+#### Git Smart HTTP (`/git`)
+
+- **Endpoints:** `GET /git/<repo>[.git]/info/refs?service=git-upload-pack|git-receive-pack`, `POST /git/<repo>[.git]/git-upload-pack` (Protocol v2 `ls-refs`/`fetch` + Protocol v1 fallback + `--depth` shallow clones), `POST /git/<repo>[.git]/git-receive-pack` (`report-status`, `delete-refs`, `atomic`, `side-band-64k`, thin-pack resolution)
+- **OCI layout:** `<repo>/git:_refs` references self-contained `.pack` and `.idx` blob layers updated atomically via OCI CAS (`If-Match`) with automatic pack compaction — safe across multiple stateless nodes on SQLite or S3 without NFS or distributed locks. Disable with `packages.git.enabled: false`.
+- **Client usage:**
+
+```sh
+git clone http://127.0.0.1:5000/git/acme/app.git
+git remote add origin http://127.0.0.1:5000/git/acme/app.git
+git push -u origin main
 ```
 
 Optional per-upstream fields under `packages.<ecosystem>.upstreams`:

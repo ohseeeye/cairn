@@ -18,6 +18,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
@@ -262,6 +263,17 @@ func runServe(args []string, stderr io.Writer) error {
 		PackagesHandler: pkgRouter,
 		ReadyCheck:      readyCheck,
 	}
+	var gitCfg *config.GitConfig
+	if cfg.Packages != nil {
+		gitCfg = cfg.Packages.Git
+	}
+	if gitCfg.IsEnabled() {
+		srvOpts.GitHandler = gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+			Registry: registry,
+			Auth:     basicAuth,
+			Logger:   slog.Default(),
+		})
+	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
 	}
@@ -471,12 +483,14 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 	}
 
 	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
 		npmCfg = cfg.Packages.NPM
 		pypiCfg = cfg.Packages.PyPI
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
+		gitCfg = cfg.Packages.Git
 	}
 
 	toEco := func(name, display, mount string, ecoCfg *config.PackageEcosystemConfig) ui.EcosystemStatus {
@@ -509,6 +523,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		ExternalURL:   rt.ExternalURL,
 		OCIUpstreams:  ociUpstreams,
 		Ecosystems: []ui.EcosystemStatus{
+			{Name: "git", DisplayName: "Git", MountPath: "/git", Enabled: gitCfg.IsEnabled()},
 			toEco("go", "Go", "/pkg/go", goCfg),
 			toEco("npm", "npm", "/pkg/npm", npmCfg),
 			toEco("pypi", "PyPI", "/pkg/pypi", pypiCfg),

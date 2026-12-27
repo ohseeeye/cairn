@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -25,6 +26,7 @@ type ecosystemMeta struct {
 
 var allEcosystems = []ecosystemMeta{
 	{Key: "oci", Label: "OCI"},
+	{Key: "git", Label: "Git", ArtifactType: gitpkg.ArtifactType},
 	{Key: "go", Label: "Go", ArtifactType: gomod.ArtifactType},
 	{Key: "npm", Label: "npm", ArtifactType: npm.ArtifactType},
 	{Key: "pypi", Label: "PyPI", ArtifactType: pypi.ArtifactType},
@@ -35,6 +37,16 @@ var allEcosystems = []ecosystemMeta{
 func classifyRepository(repo string, artifactTypes []string, annotations map[string]string) (ecoKey, ecoLabel, displayName string) {
 	for _, at := range artifactTypes {
 		switch at {
+		case gitpkg.ArtifactType:
+			name := annotations[gitpkg.AnnotationRepo]
+			if name == "" {
+				if r, ok := gitpkg.RepoFromOCI(repo); ok {
+					name = r
+				} else {
+					name = repo
+				}
+			}
+			return "git", "Git", name
 		case gomod.ArtifactType:
 			name := annotations[gomod.AnnotationModule]
 			if name == "" {
@@ -87,6 +99,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	// Suffix fallback when running on non-SQLite storage (memory / S3) without
 	// indexed artifactTypes.
 	switch {
+	case strings.HasSuffix(repo, "/"+gitpkg.ModuleName):
+		if r, ok := gitpkg.RepoFromOCI(repo); ok {
+			return "git", "Git", r
+		}
 	case strings.HasSuffix(repo, "/"+gomod.ModuleName):
 		return "go", "Go", strings.TrimSuffix(repo, "/"+gomod.ModuleName)
 	case strings.HasSuffix(repo, "/"+npm.ModuleName):
@@ -218,7 +234,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			}
 			tagCount := summary.TagCount
 			if ecoKey != "oci" && ecoKey != "go" && tagCount > 0 {
-				// Exclude internal _index tag from displayed version count.
+				// Exclude internal _index / _refs tag from displayed version count.
 				tagCount--
 			}
 			items = append(items, catalogItem{

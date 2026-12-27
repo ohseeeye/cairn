@@ -25,8 +25,12 @@ type Options struct {
 	// composable non-OCI package ecosystems (for example Go, PyPI, npm).
 	PackagesHandler http.Handler
 
+	// GitHandler, when non-nil, serves Git Smart HTTP protocol routes under
+	// /git/<repo>[.git]/{info/refs,git-upload-pack,git-receive-pack}.
+	GitHandler http.Handler
+
 	// UIHandler, when non-nil, serves remaining non-/v2, non-/pkg HTTP requests
-	// (for example ociui).
+	// (for example Cairn's web UI and ociui).
 	UIHandler http.Handler
 
 	// ReadyCheck, when non-nil, is invoked by GET/HEAD /readyz to verify storage
@@ -49,10 +53,11 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pkgHandler, uiHandler http.Handler
+	var pkgHandler, gitHandler, uiHandler http.Handler
 	var readyCheck func(context.Context) error
 	if opts != nil {
 		pkgHandler = opts.PackagesHandler
+		gitHandler = opts.GitHandler
 		uiHandler = opts.UIHandler
 		readyCheck = opts.ReadyCheck
 	}
@@ -73,12 +78,25 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			pkgHandler.ServeHTTP(w, r)
 			return
 		}
+		if gitHandler != nil && isGitSmartHTTPPath(r.URL.Path) {
+			gitHandler.ServeHTTP(w, r)
+			return
+		}
 		if uiHandler != nil {
 			uiHandler.ServeHTTP(w, r)
 			return
 		}
 		http.NotFound(w, r)
 	}), nil
+}
+
+func isGitSmartHTTPPath(path string) bool {
+	if !strings.HasPrefix(path, "/git/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/info/refs") ||
+		strings.HasSuffix(path, "/git-upload-pack") ||
+		strings.HasSuffix(path, "/git-receive-pack")
 }
 
 func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {

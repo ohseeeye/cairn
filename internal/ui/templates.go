@@ -185,6 +185,7 @@ const layoutHTML = `<!DOCTYPE html>
       font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase;
     }
     .badge-oci   { background: rgba(100,116,139,0.16); color: var(--text); }
+    .badge-git   { background: rgba(234,88,12,0.16);   color: #ea580c; }
     .badge-go    { background: rgba(0,173,216,0.16);   color: #0284c7; }
     .badge-npm   { background: rgba(203,56,55,0.16);   color: #dc2626; }
     .badge-pypi  { background: rgba(55,118,171,0.18);  color: #2563eb; }
@@ -193,6 +194,7 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
     @media (prefers-color-scheme: dark) {
+      .badge-git   { color: #fb923c; }
       .badge-go    { color: #38bdf8; }
       .badge-npm   { color: #f87171; }
       .badge-pypi  { color: #60a5fa; }
@@ -311,7 +313,7 @@ const layoutHTML = `<!DOCTYPE html>
 const catalogContentHTML = `
 <form class="search-bar" method="GET" action="/">
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers and packages (Go, npm, PyPI, Cargo, NuGet)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
 </form>

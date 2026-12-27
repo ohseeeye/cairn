@@ -11,7 +11,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
@@ -79,6 +82,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		err    error
 	)
 	switch eco {
+	case "git":
+		detail, err = h.loadGitDetail(r.Context(), repo, baseURL)
 	case "go":
 		detail, err = h.loadGoDetail(r.Context(), repo, baseURL)
 	case "npm":
@@ -481,6 +486,91 @@ func (h *handler) loadNuGetDetail(ctx context.Context, repo, baseURL string) (pa
 		Snippets: []snippet{
 			{Label: "Add NuGet source", Code: fmt.Sprintf("dotnet nuget add source %s/pkg/nuget/v3/index.json --name cairn", baseURL)},
 			{Label: "Add package", Code: fmt.Sprintf("dotnet add package %s --version %s --source cairn", pkgID, idx.Latest)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadGitDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	store := gitpkg.NewStore(h.scopedReg)
+	st, _, err := store.LoadState(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	if st == nil {
+		return packageDetailData{}, oci.ErrNameUnknown
+	}
+	displayName := st.Name
+	if displayName == "" {
+		if n, ok := gitpkg.RepoFromOCI(repo); ok {
+			displayName = n
+		} else {
+			displayName = repo
+		}
+	}
+
+	objStore := store.OpenObjectStore(ctx, repo, st.Packs)
+	defer objStore.Close()
+
+	rows := make([]versionRow, 0, len(st.Refs))
+	for _, refName := range gitpkg.SortedRefNames(st.Refs) {
+		oidHex := st.Refs[refName]
+		shortOID := oidHex
+		if len(shortOID) > 10 {
+			shortOID = shortOID[:10]
+		}
+		var badges []string
+		label := refName
+		switch {
+		case strings.HasPrefix(refName, "refs/heads/"):
+			label = strings.TrimPrefix(refName, "refs/heads/")
+			badges = append(badges, "branch")
+			if refName == st.Head {
+				badges = append(badges, "HEAD")
+			}
+		case strings.HasPrefix(refName, "refs/tags/"):
+			label = strings.TrimPrefix(refName, "refs/tags/")
+			badges = append(badges, "tag")
+		}
+		meta := ""
+		if c, err := object.GetCommit(objStore, plumbing.NewHash(oidHex)); err == nil {
+			subject, _, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
+			if len(subject) > 72 {
+				subject = subject[:72] + "…"
+			}
+			meta = fmt.Sprintf("%s · %s · %s", subject, c.Author.Name, c.Author.When.UTC().Format("2006-01-02"))
+		} else if tag, err := object.GetTag(objStore, plumbing.NewHash(oidHex)); err == nil {
+			subject, _, _ := strings.Cut(strings.TrimSpace(tag.Message), "\n")
+			if len(subject) > 72 {
+				subject = subject[:72] + "…"
+			}
+			meta = fmt.Sprintf("annotated tag · %s", subject)
+		}
+		rows = append(rows, versionRow{
+			Version:  label,
+			Filename: shortOID,
+			Badges:   badges,
+			Meta:     meta,
+			OCIURL:   "/" + repo + ":_refs",
+		})
+	}
+
+	latest := ""
+	if headOID := st.Refs[st.Head]; len(headOID) >= 7 {
+		latest = strings.TrimPrefix(st.Head, "refs/heads/") + "@" + headOID[:7]
+	}
+
+	cloneURL := fmt.Sprintf("%s/git/%s.git", baseURL, displayName)
+	return packageDetailData{
+		Ecosystem:     "git",
+		EcoLabel:      "Git",
+		Repo:          repo,
+		DisplayName:   displayName,
+		LatestVersion: latest,
+		Description:   fmt.Sprintf("%d refs · %d OCI packfile(s)", len(st.Refs), len(st.Packs)),
+		Snippets: []snippet{
+			{Label: "Clone repository", Code: fmt.Sprintf("git clone %s", cloneURL)},
+			{Label: "Push existing repo", Code: fmt.Sprintf("git remote add origin %s && git push -u origin %s", cloneURL, strings.TrimPrefix(st.Head, "refs/heads/"))},
 		},
 		Versions: rows,
 	}, nil

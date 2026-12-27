@@ -1,0 +1,468 @@
+package git_test
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
+	"github.com/ohseeeye/cairn/internal/ui"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func TestRepoForGit(t *testing.T) {
+	valid := []struct {
+		raw      string
+		wantName string
+		wantOCI  string
+	}{
+		{"acme/app", "acme/app", "acme/app/git"},
+		{"acme/app.git", "acme/app", "acme/app/git"},
+		{"/org/team/repo.git/", "org/team/repo", "org/team/repo/git"},
+		{"Acme/My_Repo.git", "Acme/My_Repo", "acme/my_repo/git"},
+	}
+	for _, tc := range valid {
+		name, ociRepo, err := gitpkg.RepoForGit(tc.raw)
+		if err != nil {
+			t.Errorf("RepoForGit(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if name != tc.wantName || ociRepo != tc.wantOCI {
+			t.Errorf("RepoForGit(%q) = (%q, %q); want (%q, %q)", tc.raw, name, ociRepo, tc.wantName, tc.wantOCI)
+		}
+	}
+
+	// Valid Git name with mixed separators falls back to deterministic hash suffix.
+	name, ociRepo, err := gitpkg.RepoForGit("acme/foo._bar.git")
+	if err != nil {
+		t.Fatalf("RepoForGit mixed separators: %v", err)
+	}
+	if name != "acme/foo._bar" || !strings.HasSuffix(ociRepo, "/git") || !strings.Contains(ociRepo, "-h") {
+		t.Fatalf("unexpected fallback mapping: name=%q ociRepo=%q", name, ociRepo)
+	}
+
+	for _, bad := range []string{"", ".git", "../evil", "acme//app", "-bad/app", "acme/.hidden", "acme/has space"} {
+		if _, _, err := gitpkg.RepoForGit(bad); err == nil {
+			t.Errorf("RepoForGit(%q) succeeded; want error", bad)
+		}
+	}
+}
+
+func requireGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := runGitErr(t, dir, args...)
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func runGitErr(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	emptyHome := t.TempDir()
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + emptyHome,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=Cairn Test",
+		"GIT_AUTHOR_EMAIL=test@cairn.local",
+		"GIT_COMMITTER_NAME=Cairn Test",
+		"GIT_COMMITTER_EMAIL=test@cairn.local",
+	}
+	if v := os.Getenv("GIT_TRACE_PACKET"); v != "" {
+		cmd.Env = append(cmd.Env, "GIT_TRACE_PACKET="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitSmartHTTPFullLifecycle(t *testing.T) {
+	requireGit(t)
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry:            reg,
+		CompactionThreshold: 3, // trigger compaction deterministically after 3 pushes
+	})
+	uiHandler, err := ui.New(ui.Options{
+		Registry: reg,
+		Catalog:  reg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gitpkg.IsSmartHTTPPath(r.URL.Path) {
+			gitHandler.ServeHTTP(w, r)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	repoURL := srv.URL + "/git/acme/demo.git"
+
+	// 1. Cloning an empty repository works cleanly in both v2 and v1.
+	emptyV2 := filepath.Join(t.TempDir(), "empty-v2")
+	runGit(t, t.TempDir(), "-c", "protocol.version=2", "clone", repoURL, emptyV2)
+	emptyV1 := filepath.Join(t.TempDir(), "empty-v1")
+	runGit(t, t.TempDir(), "-c", "protocol.version=1", "clone", repoURL, emptyV1)
+
+	// 2. Create initial repo with a large compressible file so subsequent edits
+	// produce a thin pack (REF_DELTA against pack 1) when pushed.
+	work := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, work, "init", "-b", "main")
+	runGit(t, work, "remote", "add", "origin", repoURL)
+
+	baseText := strings.Repeat("The quick brown fox jumps over the lazy dog.\n", 200)
+	writeFile(t, filepath.Join(work, "README.md"), "# Demo Repo\n")
+	writeFile(t, filepath.Join(work, "src/big.txt"), baseText)
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Initial commit")
+	runGit(t, work, "push", "-u", "origin", "main")
+
+	// 3. Push 2nd commit modifying big.txt (sends a thin pack with REF_DELTA).
+	writeFile(t, filepath.Join(work, "src/big.txt"), baseText+"Line added in commit 2\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Second commit modifying big file")
+	runGit(t, work, "push", "origin", "main")
+
+	// 4. Push 3rd commit + annotated tag + lightweight tag (hits compaction threshold = 3).
+	writeFile(t, filepath.Join(work, "src/big.txt"), baseText+"Line added in commit 2\nLine added in commit 3\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Third commit with release tags")
+	runGit(t, work, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+	runGit(t, work, "tag", "v1.0.0-lw")
+	runGit(t, work, "push", "origin", "main", "--tags")
+
+	// Verify auto-compaction collapsed the 3 packs down to 1 self-contained pack.
+	st, _, err := gitHandler.Store().LoadState(t.Context(), "acme/demo/git")
+	if err != nil || st == nil {
+		t.Fatalf("LoadState: st=%v err=%v", st, err)
+	}
+	if len(st.Packs) != 1 {
+		t.Fatalf("expected auto-compaction to collapse packs to 1, got %d", len(st.Packs))
+	}
+
+	// 5. Full clone using Protocol v2 AND Protocol v1.
+	for _, ver := range []string{"2", "1"} {
+		cloneDir := filepath.Join(t.TempDir(), "clone-v"+ver)
+		runGit(t, t.TempDir(), "-c", "protocol.version="+ver, "clone", repoURL, cloneDir)
+		count := runGit(t, cloneDir, "rev-list", "--count", "HEAD")
+		if count != "3" {
+			t.Errorf("protocol v%s clone commit count = %s; want 3", ver, count)
+		}
+		gotBig, err := os.ReadFile(filepath.Join(cloneDir, "src/big.txt"))
+		if err != nil || !strings.Contains(string(gotBig), "Line added in commit 3") {
+			t.Errorf("protocol v%s clone big.txt mismatch: err=%v", ver, err)
+		}
+		tagOut := runGit(t, cloneDir, "tag", "-l")
+		if !strings.Contains(tagOut, "v1.0.0") || !strings.Contains(tagOut, "v1.0.0-lw") {
+			t.Errorf("protocol v%s clone missing tags: %q", ver, tagOut)
+		}
+	}
+
+	// 6. Shallow clone (--depth 1) + unshallow fetch (Protocol v2 and v1).
+	for _, ver := range []string{"2", "1"} {
+		shallowDir := filepath.Join(t.TempDir(), "shallow-v"+ver)
+		runGit(t, t.TempDir(), "-c", "protocol.version="+ver, "clone", "--depth", "1", repoURL, shallowDir)
+		if c := runGit(t, shallowDir, "rev-list", "--count", "HEAD"); c != "1" {
+			t.Errorf("protocol v%s shallow clone commit count = %s; want 1", ver, c)
+		}
+		runGit(t, shallowDir, "-c", "protocol.version="+ver, "fetch", "--unshallow")
+		if c := runGit(t, shallowDir, "rev-list", "--count", "HEAD"); c != "3" {
+			t.Errorf("protocol v%s after --unshallow count = %s; want 3", ver, c)
+		}
+	}
+
+	// 7. Incremental fetch on existing clone after pushing commit 4 + feature branch.
+	incDir := filepath.Join(t.TempDir(), "inc")
+	runGit(t, t.TempDir(), "-c", "protocol.version=2", "clone", repoURL, incDir)
+
+	writeFile(t, filepath.Join(work, "extra.txt"), "commit 4\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Fourth commit")
+	runGit(t, work, "checkout", "-b", "feature/ui")
+	writeFile(t, filepath.Join(work, "feature.txt"), "feature branch\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Feature commit")
+	runGit(t, work, "push", "--atomic", "origin", "main", "feature/ui")
+
+	runGit(t, incDir, "-c", "protocol.version=2", "pull", "origin", "main")
+	if c := runGit(t, incDir, "rev-list", "--count", "HEAD"); c != "4" {
+		t.Errorf("incremental v2 pull commit count = %s; want 4", c)
+	}
+	runGit(t, incDir, "-c", "protocol.version=1", "fetch", "origin", "feature/ui")
+	runGit(t, incDir, "checkout", "FETCH_HEAD")
+	if _, err := os.Stat(filepath.Join(incDir, "feature.txt")); err != nil {
+		t.Errorf("incremental v1 fetch missing feature.txt: %v", err)
+	}
+
+	// 8. Atomic push failure when one ref is stale rolls back ALL refs, and --force-with-lease works.
+	staleClone := filepath.Join(t.TempDir(), "stale")
+	runGit(t, t.TempDir(), "clone", repoURL, staleClone)
+	writeFile(t, filepath.Join(work, "advance.txt"), "advance main\n")
+	runGit(t, work, "checkout", "main")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "Advance main")
+	runGit(t, work, "push", "origin", "main")
+
+	// staleClone has an outdated main; pushing main + new-branch with --atomic MUST fail both.
+	writeFile(t, filepath.Join(staleClone, "conflict.txt"), "stale edit\n")
+	runGit(t, staleClone, "add", ".")
+	runGit(t, staleClone, "commit", "-m", "Conflicting commit")
+	runGit(t, staleClone, "branch", "should-not-exist")
+	if _, err := runGitErr(t, staleClone, "push", "--atomic", "origin", "main", "should-not-exist"); err == nil {
+		t.Fatal("expected atomic push with stale main to fail")
+	}
+	st, _, err = gitHandler.Store().LoadState(t.Context(), "acme/demo/git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := st.Refs["refs/heads/should-not-exist"]; exists {
+		t.Errorf("atomic push failure leaked refs/heads/should-not-exist")
+	}
+
+	// 9. Delete remote branch.
+	runGit(t, work, "push", "origin", "--delete", "feature/ui")
+	st, _, err = gitHandler.Store().LoadState(t.Context(), "acme/demo/git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := st.Refs["refs/heads/feature/ui"]; exists {
+		t.Errorf("expected refs/heads/feature/ui to be deleted")
+	}
+
+	// 10. Multi-node check: a brand-new HTTPHandler (fresh Node 2 with empty
+	// index cache) backed by the same OCI registry serves the full repo cleanly.
+	node2 := httptest.NewServer(gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg}))
+	defer node2.Close()
+	node2Clone := filepath.Join(t.TempDir(), "node2")
+	runGit(t, t.TempDir(), "clone", node2.URL+"/git/acme/demo.git", node2Clone)
+	if c := runGit(t, node2Clone, "rev-list", "--count", "HEAD"); c != "5" {
+		t.Errorf("node2 clone commit count = %s; want 5", c)
+	}
+
+	// 11. Verify Forge UI displays the Git repository in catalog and detail page.
+	resp, err := http.Get(srv.URL + "/?type=git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /?type=git = %d; want 200", resp.StatusCode)
+	}
+
+	detailResp, err := http.Get(srv.URL + "/git/acme/demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	if detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /git/acme/demo = %d; want 200", detailResp.StatusCode)
+	}
+}
+
+func TestGitSmartHTTPScopedAuth(t *testing.T) {
+	requireGit(t)
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	aliceHash, err := auth.HashBcrypt("alice-pass", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerHash, err := auth.HashBcrypt("reader-pass", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciToken, ciTokenHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authenticator, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Realm: "cairn",
+		Users: []auth.User{
+			{Username: "alice", PasswordHash: aliceHash},
+			{
+				Username:     "reader",
+				PasswordHash: readerHash,
+				Permissions: []auth.Permission{
+					{Match: []string{"acme/**"}, Actions: []auth.Action{auth.ActionPull}},
+				},
+			},
+		},
+		Tokens: []auth.Token{
+			{
+				Name:      "ci-git",
+				TokenHash: ciTokenHash,
+				Permissions: []auth.Permission{
+					{Match: []string{"acme/app/git"}, Actions: []auth.Action{auth.ActionPull, auth.ActionPush}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry: reg,
+		Auth:     authenticator,
+	})
+	srv := httptest.NewServer(gitHandler)
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	authURL := func(user, pass, repo string) string {
+		cp := *u
+		cp.User = url.UserPassword(user, pass)
+		cp.Path = "/git/" + repo + ".git"
+		return cp.String()
+	}
+
+	// Unauthenticated clone fails.
+	if _, err := runGitErr(t, t.TempDir(), "clone", srv.URL+"/git/acme/app.git", filepath.Join(t.TempDir(), "unauth")); err == nil {
+		t.Fatal("expected unauthenticated clone to fail")
+	}
+
+	// Push as ci-token (__token__:<token>) to acme/app succeeds.
+	work := filepath.Join(t.TempDir(), "work")
+	_ = os.MkdirAll(work, 0o755)
+	runGit(t, work, "init", "-b", "main")
+	writeFile(t, filepath.Join(work, "hello.txt"), "hi\n")
+	runGit(t, work, "add", ".")
+	runGit(t, work, "commit", "-m", "initial")
+	runGit(t, work, "push", authURL("__token__", ciToken, "acme/app"), "main")
+
+	// ci-token cannot push to other/repo.
+	if _, err := runGitErr(t, work, "push", authURL("__token__", ciToken, "other/repo"), "main"); err == nil {
+		t.Fatal("expected scoped token push to other/repo to fail")
+	}
+
+	// reader can clone acme/app, but cannot push.
+	readerClone := filepath.Join(t.TempDir(), "reader")
+	runGit(t, t.TempDir(), "clone", authURL("reader", "reader-pass", "acme/app"), readerClone)
+	writeFile(t, filepath.Join(readerClone, "nope.txt"), "blocked\n")
+	runGit(t, readerClone, "add", ".")
+	runGit(t, readerClone, "commit", "-m", "blocked push")
+	if _, err := runGitErr(t, readerClone, "push", "origin", "main"); err == nil {
+		t.Fatal("expected pull-only reader push to fail")
+	}
+}
+
+func TestGitConcurrentPushesToDifferentBranches(t *testing.T) {
+	requireGit(t)
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	srv := httptest.NewServer(gitHandler)
+	defer srv.Close()
+	repoURL := srv.URL + "/git/acme/concurrent.git"
+
+	// Seed main branch first.
+	seed := filepath.Join(t.TempDir(), "seed")
+	_ = os.MkdirAll(seed, 0o755)
+	runGit(t, seed, "init", "-b", "main")
+	writeFile(t, filepath.Join(seed, "base.txt"), "base\n")
+	runGit(t, seed, "add", ".")
+	runGit(t, seed, "commit", "-m", "base")
+	runGit(t, seed, "push", repoURL, "main")
+
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			dir := filepath.Join(t.TempDir(), fmt.Sprintf("w%d", id))
+			if out, err := runGitErr(t, t.TempDir(), "clone", repoURL, dir); err != nil {
+				errs <- fmt.Errorf("worker %d clone: %v (%s)", id, err, out)
+				return
+			}
+			branch := fmt.Sprintf("branch-%d", id)
+			if out, err := runGitErr(t, dir, "checkout", "-b", branch); err != nil {
+				errs <- fmt.Errorf("worker %d checkout: %v (%s)", id, err, out)
+				return
+			}
+			writeFile(t, filepath.Join(dir, fmt.Sprintf("file-%d.txt", id)), fmt.Sprintf("worker %d\n", id))
+			if out, err := runGitErr(t, dir, "add", "."); err != nil {
+				errs <- fmt.Errorf("worker %d add: %v (%s)", id, err, out)
+				return
+			}
+			if out, err := runGitErr(t, dir, "commit", "-m", fmt.Sprintf("commit %d", id)); err != nil {
+				errs <- fmt.Errorf("worker %d commit: %v (%s)", id, err, out)
+				return
+			}
+			if out, err := runGitErr(t, dir, "push", "origin", branch); err != nil {
+				errs <- fmt.Errorf("worker %d push: %v (%s)", id, err, out)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	st, _, err := gitHandler.Store().LoadState(t.Context(), "acme/concurrent/git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range workers {
+		ref := fmt.Sprintf("refs/heads/branch-%d", i)
+		if st.Refs[ref] == "" {
+			t.Errorf("concurrent push lost ref %s", ref)
+		}
+	}
+}
