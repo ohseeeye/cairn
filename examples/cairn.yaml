@@ -92,3 +92,21 @@ upstreams:
 #         exclude: ["mycorp-*"]
 #         index_ttl: 5m                       # cache simple project indexes for 5m
 #         fallback_on_error: true             # serve stale indexes on upstream network errors
+#   cargo:
+#     enabled: true # default: true (mounted at /pkg/cargo)
+#     upstreams:
+#       - name: cratesio
+#         url: https://index.crates.io
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache sparse index entries for 5m
+#         fallback_on_error: true             # serve stale index entries on upstream network errors
+#   nuget:
+#     enabled: true # default: true (mounted at /pkg/nuget)
+#     upstreams:
+#       - name: nugetorg
+#         url: https://api.nuget.org/v3/index.json
+#         match: ["**"]
+#         exclude: ["MyCorp.*"]
+#         index_ttl: 5m                       # cache version lists for 5m
+#         fallback_on_error: true             # serve stale version lists on upstream network errors

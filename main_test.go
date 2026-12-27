@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,5 +259,46 @@ func TestHashPasswordSubcommandDispatches(t *testing.T) {
 	}
 	if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "$2") {
 		t.Fatalf("unexpected hash output: %q", stdout.String())
+	}
+}
+
+func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
+	rt := runtimeSettings{
+		Storage:     "sqlite",
+		DataDir:     t.TempDir(),
+		ExternalURL: "https://cairn.example.com",
+	}
+	cfg := config.Config{Version: 1}
+	reg, cat, man, newCache, closeBackends, err := openRegistry(rt, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closeBackends() }()
+
+	router, err := buildPackageRouter(cfg, rt.ExternalURL, reg, cat, man, newCache, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checks := []struct {
+		path   string
+		status int
+		substr string
+	}{
+		{"/pkg/go/example.com/missing/@v/list", http.StatusNotFound, ""},
+		{"/pkg/npm/-/v1/search", http.StatusOK, `"objects"`},
+		{"/pkg/pypi/simple/", http.StatusOK, "Simple Index"},
+		{"/pkg/cargo/index/config.json", http.StatusOK, "https://cairn.example.com/pkg/cargo/api/v1/crates/{crate}/{version}/download"},
+		{"/pkg/nuget/v3/index.json", http.StatusOK, "https://cairn.example.com/pkg/nuget/v3-flatcontainer/"},
+	}
+	for _, tc := range checks {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+tc.path, nil))
+		if rec.Code != tc.status {
+			t.Errorf("GET %s = %d; want %d (body=%q)", tc.path, rec.Code, tc.status, rec.Body.String())
+		}
+		if tc.substr != "" && !strings.Contains(rec.Body.String(), tc.substr) {
+			t.Errorf("GET %s body missing %q: %s", tc.path, tc.substr, rec.Body.String())
+		}
 	}
 }

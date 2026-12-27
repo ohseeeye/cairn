@@ -14,9 +14,11 @@ import (
 // PackagesConfig configures Cairn's composable non-OCI package ecosystems
 // mounted under /pkg/<ecosystem>.
 type PackagesConfig struct {
-	Go   *PackageEcosystemConfig `yaml:"go"`
-	NPM  *PackageEcosystemConfig `yaml:"npm"`
-	PyPI *PackageEcosystemConfig `yaml:"pypi"`
+	Go    *PackageEcosystemConfig `yaml:"go"`
+	NPM   *PackageEcosystemConfig `yaml:"npm"`
+	PyPI  *PackageEcosystemConfig `yaml:"pypi"`
+	Cargo *PackageEcosystemConfig `yaml:"cargo"`
+	NuGet *PackageEcosystemConfig `yaml:"nuget"`
 }
 
 // PackageEcosystemConfig configures one package ecosystem (such as go, pypi,
@@ -104,6 +106,8 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	p.Go.resolvePaths(baseDir)
 	p.NPM.resolvePaths(baseDir)
 	p.PyPI.resolvePaths(baseDir)
+	p.Cargo.resolvePaths(baseDir)
+	p.NuGet.resolvePaths(baseDir)
 }
 
 func (e *PackageEcosystemConfig) resolvePaths(baseDir string) {
@@ -136,6 +140,16 @@ func (p PackagesConfig) Validate() error {
 	if p.PyPI != nil {
 		if err := p.PyPI.Validate(); err != nil {
 			return fmt.Errorf("pypi: %w", err)
+		}
+	}
+	if p.Cargo != nil {
+		if err := p.Cargo.Validate(); err != nil {
+			return fmt.Errorf("cargo: %w", err)
+		}
+	}
+	if p.NuGet != nil {
+		if err := p.NuGet.Validate(); err != nil {
+			return fmt.Errorf("nuget: %w", err)
 		}
 	}
 	return nil

@@ -18,8 +18,10 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
+	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
 	"github.com/ohseeeye/cairn/internal/server"
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -269,11 +271,13 @@ func buildPackageRouter(
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
 	var modules []packages.Module
-	var goCfg, npmCfg, pypiCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
 		npmCfg = cfg.Packages.NPM
 		pypiCfg = cfg.Packages.PyPI
+		cargoCfg = cfg.Packages.Cargo
+		nugetCfg = cfg.Packages.NuGet
 	}
 	if goCfg.IsEnabled() {
 		var goUpstreams []*packages.Upstream
@@ -307,6 +311,28 @@ func buildPackageRouter(
 			}
 		}
 		modules = append(modules, pypi.NewWithOptions(&pypi.Options{Upstreams: pypiUpstreams}))
+	}
+	if cargoCfg.IsEnabled() {
+		var cargoUpstreams []*packages.Upstream
+		if cargoCfg != nil && len(cargoCfg.Upstreams) > 0 {
+			var err error
+			cargoUpstreams, err = packages.OpenUpstreams(cargo.ModuleName, cargoCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, cargo.NewWithOptions(&cargo.Options{Upstreams: cargoUpstreams}))
+	}
+	if nugetCfg.IsEnabled() {
+		var nugetUpstreams []*packages.Upstream
+		if nugetCfg != nil && len(nugetCfg.Upstreams) > 0 {
+			var err error
+			nugetUpstreams, err = packages.OpenUpstreams(nuget.ModuleName, nugetCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, nuget.NewWithOptions(&nuget.Options{Upstreams: nugetUpstreams}))
 	}
 	return packages.NewRouter(packages.Deps{
 		Registry:    registry,

@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default) or `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file)
-- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), and **PyPI** (`/pkg/pypi`), each with local hosting and optional pull-through caching
+- **Packages**: OCI containers/artifacts at `/v2/` plus composable package registries backed directly by OCI storage — currently **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), and **NuGet v3** (`/pkg/nuget`), each with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
 
 ### Need something else?
@@ -269,12 +269,13 @@ Optional per-upstream fields:
 Cairn hosts non-OCI package ecosystems directly on its OCI storage under
 `/pkg/<ecosystem>/`, storing each package as a standard OCI 1.1 artifact in a
 repository suffixed with its ecosystem (`<module>/go`, `<pkg>/npm`,
-`<scope>/<pkg>/npm`, `<project>/pypi`). Packages are browsable in `ociui` and
-pullable with standard OCI tools while remaining isolated from container image
-tags.
+`<scope>/<pkg>/npm`, `<project>/pypi`, `<crate>/cargo`, `<id>/nuget`). Packages
+are browsable in `ociui` and pullable with standard OCI tools while remaining
+isolated from container image tags.
 
-**Go** (`/pkg/go`), **npm** (`/pkg/npm`), and **PyPI** (`/pkg/pypi`) are enabled
-by default and can optionally pull through and cache from upstream registries:
+**Go** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo**
+(`/pkg/cargo`), and **NuGet v3** (`/pkg/nuget`) are enabled by default and can
+optionally pull through and cache from upstream registries:
 
 ```yaml
 packages:
@@ -307,14 +308,34 @@ packages:
         exclude: ["mycorp-*"]
         index_ttl: 5m                       # TTL for simple project indexes
         fallback_on_error: true
+
+  cargo:
+    enabled: true
+    upstreams:
+      - name: cratesio
+        url: https://index.crates.io
+        match: ["**"]
+        exclude: ["mycorp-*"]
+        index_ttl: 5m                       # TTL for sparse index files
+        fallback_on_error: true
+
+  nuget:
+    enabled: true
+    upstreams:
+      - name: nugetorg
+        url: https://api.nuget.org/v3/index.json
+        match: ["**"]
+        exclude: ["MyCorp.*"]
+        index_ttl: 5m                       # TTL for version listings
+        fallback_on_error: true
 ```
 
 Reads are **local-first**: locally published packages always take precedence
 over upstreams, and `exclude` patterns prevent private namespaces from ever
 querying public upstreams. Immutable version artifacts (`.zip`/`.mod`/`.info`,
-`.tgz`, `.whl`/`.tar.gz`) are cached in dedicated per-upstream OCI caches
-(`<data>/caches/pkg-<ecosystem>-<name>-<hash>/` for SQLite;
-`<prefix>/caches/...` for S3) with singleflight request deduplication.
+`.tgz`, `.whl`/`.tar.gz`, `.crate`, `.nupkg`/`.nuspec`) are cached in dedicated
+per-upstream OCI caches (`<data>/caches/pkg-<ecosystem>-<name>-<hash>/` for
+SQLite; `<prefix>/caches/...` for S3) with singleflight request deduplication.
 
 #### Go modules (`/pkg/go`)
 
@@ -357,6 +378,35 @@ uv publish --publish-url http://127.0.0.1:5000/pkg/pypi/
 # Install packages with pip or uv
 pip install --index-url http://127.0.0.1:5000/pkg/pypi/simple/ acme-sdk
 uv pip install --default-index http://127.0.0.1:5000/pkg/pypi/simple/ acme-sdk
+```
+
+#### Cargo (`/pkg/cargo`)
+
+- **Endpoints:** `GET /pkg/cargo/index/config.json`, `GET /pkg/cargo/index/<prefix>/<crate>` (sparse index NDJSON with `ETag` / `304`), `PUT /pkg/cargo/api/v1/crates/new` (`cargo publish`), `GET /pkg/cargo/api/v1/crates/<crate>/<vers>/download`, `DELETE .../yank`, `PUT .../unyank`, `GET /pkg/cargo/api/v1/crates` (`cargo search`)
+- **OCI layout:** `<normalized-crate>/cargo:<version>` stores the `.crate` archive layer + metadata config; `_index` maintains the crate's sparse index entries
+- **Client usage:**
+
+```toml
+# .cargo/config.toml
+[registries.cairn]
+index = "sparse+http://127.0.0.1:5000/pkg/cargo/index/"
+```
+
+```sh
+cargo publish --registry cairn
+cargo search --registry cairn acme
+```
+
+#### NuGet v3 (`/pkg/nuget`)
+
+- **Endpoints:** `GET /pkg/nuget/v3/index.json` (service index), `PUT /pkg/nuget/api/v2/package` (`dotnet nuget push`, multipart or raw `.nupkg`), `DELETE /pkg/nuget/api/v2/package/<id>/<version>` (unlist), `GET /pkg/nuget/v3-flatcontainer/...` (`PackageBaseAddress/3.0.0`), `GET /pkg/nuget/v3/registration/...` (`RegistrationsBaseUrl/3.6.0`), `GET /pkg/nuget/v3/query` (`SearchQueryService/3.5.0`)
+- **OCI layout:** `<lower-id>/nuget:<lower-version>` stores both the `.nupkg` and extracted `.nuspec` layers + parsed metadata config; `_index` maintains the package index
+- **Client usage:**
+
+```sh
+dotnet nuget add source http://127.0.0.1:5000/pkg/nuget/v3/index.json --name cairn
+dotnet nuget push Acme.Sdk.1.0.0.nupkg --source cairn
+dotnet add package Acme.Sdk --source cairn
 ```
 
 Optional per-upstream fields under `packages.<ecosystem>.upstreams`:
