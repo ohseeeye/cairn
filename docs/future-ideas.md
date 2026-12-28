@@ -29,8 +29,17 @@ signatures) and layer a clean, package-aware Cairn UI in front of it powered by
 
 ## Auth & Identity
 
-- [ ] **OCI Bearer Token Exchange Endpoint (`/auth/token`)** — respond to `/v2/` `401` with `WWW-Authenticate: Bearer realm="<external_url>/auth/token",service="cairn",scope="repository:<repo>:<actions>"`, exchanging Basic credentials, static `cairn_...` tokens, or `auth.anonymous` grants for short-lived signed JWTs narrowed to the intersection of requested `scope` and principal `permissions` (while continuing to accept direct `Basic` and static Bearer tokens).
-- [ ] **OIDC / OAuth2 login & CI federation** — delegate human UI logins to an external IdP (Pocket ID, Authelia, Authentik, GitHub) with self-service DB-backed personal API tokens, and support GitHub Actions / Kubernetes OIDC token exchange at `/auth/token`.
+Avoid building user/password/RBAC CRUD inside Cairn by delegating identity to
+popular external systems while unifying every auth path onto the same
+`auth.Principal` + repository-scoped `permissions` engine across `/v2/`,
+`/git/`, `/pkg/*`, and the Web UI:
+
+- [ ] **Generic OIDC Login + YAML Permission Mapping (`auth.oidc`)** — single standards-based OIDC client (Discovery + PKCE + JWKS) compatible with lightweight homelab IdPs (**Pocket ID**, **Authelia**, **Tailscale `tsidp`**), self-hosted/enterprise IdPs (**Authentik**, **Keycloak**, **Okta**), and personal accounts (**Google**, plus optional **GitHub** OAuth2 preset). Map both `groups` claims and individual `email`/`sub` identities to repository `permissions` in YAML so solo hobby setups and teams work without a users table.
+- [ ] **UI-Minted Scoped Personal, One-Off & Server Tokens (`/tokens`)** — tiny single-table token store (`id`, `owner_sub`, `name`, `sha256_hash`, `permissions`, `expires_at`, `revoked_at` in SQLite / future Postgres) allowing OIDC-authenticated users to mint long-lived or short-lived (`24h`/`30d`/`1y`) revocable `cairn_...` tokens for personal CLIs, one-off scripts, or servers without editing YAML or restarting Cairn (strictly narrowed to a subset of the creator's own permissions, alongside existing static YAML `auth.tokens`).
+- [ ] **Zero-Secret Workload Identity (`auth.workload_identities`)** — verify short-lived signed OIDC JWTs directly (via cached JWKS + `aud`/`exp`/`match_claims`) for **GitHub Actions**, **GitLab CI**, **Kubernetes ServiceAccounts**, and OAuth2 **Client Credentials** across `/v2/`, `/git/`, and `/pkg/*` with zero static machine secrets.
+- [ ] **`cairn login` CLI & Native Credential Helpers** — `cairn login <url>` (OIDC Device Flow / browser callback) to automatically configure local package CLIs (`~/.npmrc`, `~/.netrc`, Cargo, NuGet, APT) plus native `docker-credential-cairn`, `git-credential-cairn`, and Cargo credential-provider helpers for automatic silent token refresh.
+- [ ] **Trusted Reverse-Proxy Header Auth (`auth.proxy`)** *(optional)* — trust verified identity headers (`Tailscale-User-Login`, `Remote-User`, `X-Forwarded-User`) strictly from `trusted_cidrs` for passwordless tailnet/proxy setups (e.g. Caddy + `caddy-tailscale-auth`, `tailscale.nginx-auth`, Authelia, Cloudflare Access).
+- [ ] **OCI Bearer Token Exchange Endpoint (`/auth/token`)** — respond to `/v2/` `401` with `WWW-Authenticate: Bearer realm="<external_url>/auth/token",service="cairn",scope="repository:<repo>:<actions>"`, exchanging Basic credentials, static/UI `cairn_...` tokens, OIDC workload JWTs, or `auth.anonymous` grants for short-lived signed JWTs narrowed to the intersection of requested `scope` and principal `permissions` (while continuing to accept direct `Basic` and Bearer tokens).
 
 ---
 
