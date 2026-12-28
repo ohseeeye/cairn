@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -422,5 +423,54 @@ func TestCargoUpstreamPullThroughAndChecksumVerification(t *testing.T) {
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/cargo/api/v1/crates/badcrate/0.1.0/download", nil))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("tampered crate = %d; want 502", rec.Code)
+	}
+}
+
+func TestCargoConfigJSONProxyAuth(t *testing.T) {
+	proxyAuth, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Proxy: &auth.ProxyAuthOptions{
+			UserHeader:   "Tailscale-User-Login",
+			TrustedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			Users: []auth.ProxyUser{
+				{Username: "alice@example.com"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, _ := newTestRouter(t, nil, proxyAuth, "https://cairn.internal")
+
+	// Trusted proxy user gets auth-required: false so `cargo build` pulls without a token.
+	req := httptest.NewRequest(http.MethodGet, "https://cairn.internal/pkg/cargo/index/config.json", nil)
+	req.RemoteAddr = "127.0.0.1:4242"
+	req.Header.Set("Tailscale-User-Login", "alice@example.com")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy config.json = %d; want 200", rec.Code)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["auth-required"] != false {
+		t.Fatalf("proxy auth-required = %v; want false", cfg["auth-required"])
+	}
+
+	// Unauthenticated / untrusted caller still sees auth-required: true.
+	unauthReq := httptest.NewRequest(http.MethodGet, "https://cairn.internal/pkg/cargo/index/config.json", nil)
+	unauthReq.RemoteAddr = "203.0.113.10:4242"
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, unauthReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unauth config.json = %d; want 200", rec.Code)
+	}
+	cfg = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["auth-required"] != true {
+		t.Fatalf("unauth auth-required = %v; want true", cfg["auth-required"])
 	}
 }

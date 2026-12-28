@@ -415,6 +415,11 @@ func writeCargoError(w http.ResponseWriter, status int, detail string) {
 func (h *handler) handleConfigJSON(w http.ResponseWriter, r *http.Request) {
 	baseURL := packages.ExternalBaseURL(r, h.deps.ExternalURL)
 	authRequired := h.deps.Auth != nil && !h.deps.Auth.AllowsAnonymousPull()
+	if authRequired {
+		if p, ok := h.deps.Auth.AuthenticateRequest(r); ok && p.ViaProxy && p.HasAnyAction(auth.ActionPull) {
+			authRequired = false
+		}
+	}
 	doc := map[string]any{
 		"dl":            fmt.Sprintf("%s%s/api/v1/crates/{crate}/{version}/download", baseURL, h.deps.MountPrefix),
 		"api":           baseURL + h.deps.MountPrefix,
