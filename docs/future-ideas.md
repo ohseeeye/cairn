@@ -58,6 +58,20 @@ SSH:
 
 ---
 
+## CI/CD & Merge Requests
+
+Keep CI 100% locally reproducible using standard **Dockerfile + BuildKit** (inspired by Earthly/Dagger's BuildKit-native model, without inventing a proprietary YAML or SDK DSL) while pairing lightweight forge metadata (SQLite / future Postgres) with Cairn's OCI storage for caches, logs, and artifacts:
+
+- [ ] **Dockerfile / BuildKit-native CI runner (`cairn-runner`)** — triggered on `git receive-pack` ref updates (branches, tags, and later MRs); runs standard multi-stage `Dockerfile` targets (`lint`, `test`, `build`, `image`) via a separate rootless `buildkitd` runner with ephemeral repo-scoped Cairn tokens, remote BuildKit layer caching directly inside Cairn's `/v2/` registry (`--cache-from` / `--cache-to`), and live build log streaming + commit status badges in the UI.
+- [ ] **Zero-DSL trigger & publish wiring** — convention-over-configuration (auto-running `.cairn/ci.Dockerfile` targets) plus optional standard `docker-bake.hcl` or a minimal trigger/destination manifest that maps ref events (`push`, `tag: v*`, `mr`) to Dockerfile targets without putting shell scripts in YAML.
+- [ ] **Built-in artifact export & publish helpers** — solve the "build package inside container, publish to Cairn" problem cleanly in two ways:
+  1. **Declarative `FROM scratch` artifact stages (`--output`)**: BuildKit exports built files (`.tgz` npm packs, `.whl`/`.tar.gz` PyPI dists, `.crate`, `.nupkg`, `.deb`/`.dsc`, Go module zips) out of a scratch stage and the runner publishes them directly to Cairn's `/pkg/<ecosystem>` endpoints (or via a `cairn publish` helper) with zero credentials inside the Dockerfile.
+  2. **Scoped secret/env injection for native CLIs**: optional uncached `publish` container step with ephemeral Cairn token (`--mount=type=secret,id=cairn_token`) and pre-populated `CAIRN_*` registry env vars for projects that prefer running `npm publish`, `cargo publish`, or `twine upload` directly.
+- [ ] **Multi-container integration tests (`compose.ci.yaml`)** — optional escape hatch using standard Docker Compose (locally runnable with `docker compose up --abort-on-container-exit`) for integration tests that need sidecar services like Postgres or Redis.
+- [ ] **Merge Requests / Pull Requests** — lightweight forge metadata (SQLite / future Postgres) for MRs (source/target branches, diff view reusing the Git browser, comments/reviews, CI commit status checks, and merge/squash/fast-forward actions via Cairn's Git pack store).
+
+---
+
 ## Storage & Ecosystems
 
 - [ ] **PostgreSQL metadata & discovery backend** — `internal/storage/postgres` implementing `oci.Registry`, `CatalogSearch`, and `ManifestSearch` (paired with S3/object storage for blobs) for multi-instance HA deployments with indexed discovery.
