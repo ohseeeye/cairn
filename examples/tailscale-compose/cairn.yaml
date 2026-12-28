@@ -1,0 +1,57 @@
+version: 1
+
+storage:
+  sqlite:
+    dir: /data
+  # For Multi-Node HA, switch all replicas to shared S3 storage (see examples/s3.yaml):
+  # s3:
+  #   bucket: my-cairn-registry
+  #   region: us-east-1
+
+server:
+  shutdown_timeout: 30s
+  # Match the DOMAIN value in .env so npm/PyPI/Git URLs point at your custom domain.
+  external_url: https://registry.internal.example.com
+  http:
+    # Bound strictly to loopback inside the shared Tailscale pod namespace so
+    # all external traffic must pass through Caddy.
+    listen: 127.0.0.1:5000
+
+auth:
+  # Passwordless Tailscale user identity verified by the co-located Caddy sidecar.
+  # Headers are trusted ONLY when arriving from loopback (trusted_cidrs).
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs:
+      - "127.0.0.1/32"
+      - "::1/128"
+    users:
+      # Full access across all OCI repos, Git repos, and package ecosystems:
+      - username: alice@example.com
+      # Scoped developer access: read everything, push only to acme/*:
+      - username: bob@example.com
+        permissions:
+          - match: ["acme/**"]
+            actions: ["pull", "push"]
+          - match: ["**"]
+            actions: ["pull"]
+    # Optional fallback for any other authenticated Tailscale user in your
+    # tailnet. Omit default_permissions to deny unlisted users by default.
+    # default_permissions:
+    #   - match: ["**"]
+    #     actions: ["pull"]
+
+  # Optional scoped machine/CI tokens. Explicit Authorization / X-NuGet-ApiKey
+  # headers bypass tailscale_auth in Caddy and take strict precedence in Cairn,
+  # so tagged CI servers and automation work alongside passwordless human access.
+  # Generate a token + hash with: docker compose run --rm cairn generate-token
+  # tokens:
+  #   - name: ci-release-bot
+  #     token_hash: "$sha256$..."
+  #     permissions:
+  #       - match: ["acme/**"]
+  #         actions: ["pull", "push"]
+
+ui:
+  enabled: true
+  allow_manage: true

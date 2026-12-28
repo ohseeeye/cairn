@@ -49,6 +49,27 @@ server:
 #       permissions:
 #         - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi"]
 #           actions: ["pull", "push", "delete"]
+#   # Optional trusted reverse-proxy identity header auth (for example Caddy +
+#   # Tailscale, Authelia, or Cloudflare Access). Headers are honored ONLY when
+#   # the immediate peer IP matches trusted_cidrs. Explicit Authorization or
+#   # X-NuGet-ApiKey headers always take precedence over proxy auth.
+#   proxy:
+#     user_header: Tailscale-User-Login
+#     trusted_cidrs: ["127.0.0.1/32", "::1/128"]
+#     users:
+#       - username: alice@example.com
+#         # Omitting permissions grants full access across all repositories.
+#       - username: bob@example.com
+#         permissions:
+#           - match: ["acme/**"]
+#             actions: ["pull", "push"]
+#           - match: ["**"]
+#             actions: ["pull"]
+#     # Optional fallback permissions for authenticated proxy users not listed
+#     # above. Omit to deny unlisted users by default.
+#     # default_permissions:
+#     #   - match: ["**"]
+#     #     actions: ["pull"]
 #   # Optional unauthenticated permissions (for example public pull with authenticated push).
 #   anonymous:
 #     permissions:

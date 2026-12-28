@@ -89,19 +89,7 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	listener := "http"
-	authMode := "none"
-	if cfg.Auth != nil {
-		hasBasic := cfg.Auth.Basic != nil
-		hasTokens := len(cfg.Auth.Tokens) > 0
-		switch {
-		case hasBasic && hasTokens:
-			authMode = "basic+tokens"
-		case hasBasic:
-			authMode = "basic"
-		case hasTokens:
-			authMode = "tokens"
-		}
-	}
+	authMode := cfg.Auth.Mode()
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))
 	return err
@@ -489,19 +477,7 @@ func buildUIHandler(
 }
 
 func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *auth.BasicAuthenticator) ui.StatusInfo {
-	authMode := "none"
-	if cfg.Auth != nil {
-		hasBasic := cfg.Auth.Basic != nil
-		hasTokens := len(cfg.Auth.Tokens) > 0
-		switch {
-		case hasBasic && hasTokens:
-			authMode = "basic+tokens"
-		case hasBasic:
-			authMode = "basic"
-		case hasTokens:
-			authMode = "tokens"
-		}
-	}
+	authMode := cfg.Auth.Mode()
 	anonPull := authenticator != nil && authenticator.AllowsAnonymousPull()
 
 	var ociUpstreams []ui.UpstreamStatus

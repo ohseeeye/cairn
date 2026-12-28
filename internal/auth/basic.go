@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 	"unicode"
 
@@ -23,6 +24,7 @@ type Principal struct {
 	Username    string
 	TokenName   string
 	Anonymous   bool
+	ViaProxy    bool
 	FullAccess  bool
 	Permissions []Permission
 }
@@ -56,12 +58,86 @@ type Token struct {
 	Permissions []Permission
 }
 
+// ProxyUser pairs an identity value delivered by a trusted reverse proxy
+// header (for example "alice@example.com") with optional repository
+// permissions. Omitting Permissions grants full access.
+type ProxyUser struct {
+	Username    string
+	Permissions []Permission
+}
+
+// ProxyAuthOptions configures trusted reverse-proxy header authentication.
+// Identity headers are honored only when the immediate peer IP in
+// r.RemoteAddr matches one of TrustedCIDRs.
+type ProxyAuthOptions struct {
+	UserHeader         string
+	TrustedCIDRs       []netip.Prefix
+	Users              []ProxyUser
+	DefaultPermissions []Permission
+}
+
 // AuthenticatorOptions configures [NewAuthenticator].
 type AuthenticatorOptions struct {
 	Realm                string
 	Users                []User
 	Tokens               []Token
+	Proxy                *ProxyAuthOptions
 	AnonymousPermissions []Permission
+}
+
+// ValidateHeaderName checks that name is a non-empty RFC 9110 HTTP header
+// field name (token characters only).
+func ValidateHeaderName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("header name must not be empty")
+	}
+	for i := 0; i < len(name); i++ {
+		if !isHTTPTokenChar(name[i]) {
+			return fmt.Errorf("invalid header name %q", name)
+		}
+	}
+	return nil
+}
+
+func isHTTPTokenChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+// ParseTrustedCIDR parses either a CIDR prefix (for example "127.0.0.1/32" or
+// "10.0.0.0/8") or a single IP address (converted to a /32 or /128 prefix).
+func ParseTrustedCIDR(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return netip.Prefix{}, errors.New("trusted CIDR must not be empty")
+	}
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid trusted CIDR %q: %w", raw, err)
+		}
+		return normalizePrefix(p), nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid trusted IP or CIDR %q: %w", raw, err)
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+func normalizePrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	return p.Masked()
 }
 
 // ValidateUsername checks that username is non-empty and contains no ':',
@@ -102,13 +178,28 @@ type compiledToken struct {
 	permissions []Permission
 }
 
-// BasicAuthenticator verifies HTTP Basic users and API tokens against a static
-// configuration and enforces repository-scoped permissions across /v2 and /pkg.
+type compiledProxyUser struct {
+	username    string
+	fullAccess  bool
+	permissions []Permission
+}
+
+type compiledProxy struct {
+	header       string
+	trustedCIDRs []netip.Prefix
+	users        map[string]compiledProxyUser
+	defaultPerms []Permission
+}
+
+// BasicAuthenticator verifies HTTP Basic users, API tokens, and optional
+// trusted reverse-proxy identity headers against a static configuration and
+// enforces repository-scoped permissions across /v2, /git, /pkg, and the UI.
 // It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
 	challenge string
 	users     map[string]compiledUser
 	tokens    []compiledToken
+	proxy     *compiledProxy
 	anonymous *Principal
 	dummy     Verifier
 }
@@ -139,8 +230,8 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(opts.Users) == 0 && len(opts.Tokens) == 0 {
-		return nil, errors.New("at least one user or token is required")
+	if len(opts.Users) == 0 && len(opts.Tokens) == 0 && opts.Proxy == nil {
+		return nil, errors.New("at least one of users, tokens, or proxy auth is required")
 	}
 
 	users := make(map[string]compiledUser, len(opts.Users))
@@ -191,6 +282,52 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		})
 	}
 
+	var proxy *compiledProxy
+	if opts.Proxy != nil {
+		if err := ValidateHeaderName(opts.Proxy.UserHeader); err != nil {
+			return nil, fmt.Errorf("proxy user_header: %w", err)
+		}
+		if len(opts.Proxy.TrustedCIDRs) == 0 {
+			return nil, errors.New("proxy trusted_cidrs must not be empty")
+		}
+		cidrs := make([]netip.Prefix, 0, len(opts.Proxy.TrustedCIDRs))
+		for i, p := range opts.Proxy.TrustedCIDRs {
+			if !p.IsValid() {
+				return nil, fmt.Errorf("proxy trusted_cidrs[%d]: invalid CIDR prefix", i)
+			}
+			cidrs = append(cidrs, normalizePrefix(p))
+		}
+		if len(opts.Proxy.Users) == 0 && len(opts.Proxy.DefaultPermissions) == 0 {
+			return nil, errors.New("proxy: at least one of users or default_permissions is required")
+		}
+		proxyUsers := make(map[string]compiledProxyUser, len(opts.Proxy.Users))
+		for _, u := range opts.Proxy.Users {
+			if err := ValidateUsername(u.Username); err != nil {
+				return nil, fmt.Errorf("proxy user %q: %w", u.Username, err)
+			}
+			if _, exists := proxyUsers[u.Username]; exists {
+				return nil, fmt.Errorf("proxy: duplicate username %q", u.Username)
+			}
+			if err := ValidatePermissions(u.Permissions); err != nil {
+				return nil, fmt.Errorf("proxy user %q: %w", u.Username, err)
+			}
+			proxyUsers[u.Username] = compiledProxyUser{
+				username:    u.Username,
+				fullAccess:  len(u.Permissions) == 0,
+				permissions: clonePermissions(u.Permissions),
+			}
+		}
+		if err := ValidatePermissions(opts.Proxy.DefaultPermissions); err != nil {
+			return nil, fmt.Errorf("proxy default_permissions: %w", err)
+		}
+		proxy = &compiledProxy{
+			header:       http.CanonicalHeaderKey(strings.TrimSpace(opts.Proxy.UserHeader)),
+			trustedCIDRs: cidrs,
+			users:        proxyUsers,
+			defaultPerms: clonePermissions(opts.Proxy.DefaultPermissions),
+		}
+	}
+
 	var anon *Principal
 	if len(opts.AnonymousPermissions) > 0 {
 		if err := ValidatePermissions(opts.AnonymousPermissions); err != nil {
@@ -216,6 +353,7 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		challenge: challenge,
 		users:     users,
 		tokens:    tokens,
+		proxy:     proxy,
 		anonymous: anon,
 		dummy:     dummy,
 	}, nil
@@ -315,6 +453,16 @@ func (a *BasicAuthenticator) HasUsers() bool {
 	return len(a.users) > 0
 }
 
+// HasTokens reports whether at least one API token is configured.
+func (a *BasicAuthenticator) HasTokens() bool {
+	return len(a.tokens) > 0
+}
+
+// HasProxy reports whether trusted reverse-proxy authentication is configured.
+func (a *BasicAuthenticator) HasProxy() bool {
+	return a.proxy != nil
+}
+
 func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {
 	if username == "__token__" && len(a.tokens) > 0 {
 		if p, ok := a.authenticateToken(password); ok {
@@ -352,10 +500,72 @@ func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) 
 	return Principal{}, false
 }
 
-// AuthenticateRequest resolves the caller's [Principal] from HTTP Basic auth,
-// Bearer token, raw Cargo Authorization token, X-NuGet-ApiKey header, or
-// configured anonymous permissions. Invalid credentials are never downgraded to
-// anonymous.
+func (a *BasicAuthenticator) authenticateProxy(r *http.Request) (Principal, bool) {
+	if a.proxy == nil {
+		return Principal{}, false
+	}
+	remoteIP, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok || !a.proxy.trusts(remoteIP) {
+		return Principal{}, false
+	}
+	vals := r.Header.Values(a.proxy.header)
+	if len(vals) != 1 {
+		return Principal{}, false
+	}
+	hdrUser := strings.TrimSpace(vals[0])
+	if hdrUser == "" || ValidateUsername(hdrUser) != nil {
+		return Principal{}, false
+	}
+	if u, exists := a.proxy.users[hdrUser]; exists {
+		return Principal{
+			Username:    u.username,
+			ViaProxy:    true,
+			FullAccess:  u.fullAccess,
+			Permissions: u.permissions,
+		}, true
+	}
+	if len(a.proxy.defaultPerms) > 0 {
+		return Principal{
+			Username:    hdrUser,
+			ViaProxy:    true,
+			FullAccess:  false,
+			Permissions: a.proxy.defaultPerms,
+		}, true
+	}
+	return Principal{}, false
+}
+
+func (p *compiledProxy) trusts(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, prefix := range p.trustedCIDRs {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(remoteAddr, "]"), "[")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// AuthenticateRequest resolves the caller's [Principal] in strict precedence:
+//  1. Explicit credentials (Authorization Basic/Bearer/Cargo token or X-NuGet-ApiKey)
+//  2. Trusted reverse-proxy identity header (only when RemoteAddr matches trusted_cidrs)
+//  3. Configured anonymous permissions
+//
+// Invalid explicit credentials are never downgraded to proxy or anonymous.
 func (a *BasicAuthenticator) AuthenticateRequest(r *http.Request) (Principal, bool) {
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	apiKey := strings.TrimSpace(r.Header.Get("X-NuGet-ApiKey"))
@@ -387,6 +597,10 @@ func (a *BasicAuthenticator) AuthenticateRequest(r *http.Request) (Principal, bo
 
 	if apiKey != "" {
 		return a.authenticateToken(apiKey)
+	}
+
+	if p, ok := a.authenticateProxy(r); ok {
+		return p, true
 	}
 
 	if a.anonymous != nil {

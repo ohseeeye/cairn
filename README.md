@@ -108,8 +108,9 @@ YAML values override defaults. The configuration is read once at startup —
 restart the process to apply changes or rotated secrets. Unknown fields and
 multi-document YAML files fail startup.
 
-See [`examples/cairn.yaml`](examples/cairn.yaml) and
-[`examples/s3.yaml`](examples/s3.yaml) for full annotated examples.
+See [`examples/cairn.yaml`](examples/cairn.yaml),
+[`examples/s3.yaml`](examples/s3.yaml), and
+[`examples/tailscale-compose/`](examples/tailscale-compose/) for full annotated examples.
 
 ### Storage (`storage`)
 
@@ -188,7 +189,8 @@ domains, and private network overlays (such as Caddy, nginx, or Tailscale Serve
 ### Authentication & Authorization (`auth`)
 
 Omit `auth` to leave the registry open to anyone who can reach its listener, or
-configure `auth.basic`, `auth.tokens`, and optional `auth.anonymous` rules:
+configure any combination of `auth.basic`, `auth.tokens`, `auth.proxy`, and
+optional `auth.anonymous` rules:
 
 ```yaml
 auth:
@@ -210,6 +212,21 @@ auth:
       permissions:
         - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi"]
           actions: ["pull", "push", "delete"]
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs: ["127.0.0.1/32", "::1/128"]
+    users:
+      - username: alice@example.com
+      - username: bob@example.com
+        permissions:
+          - match: ["acme/**"]
+            actions: ["pull", "push"]
+          - match: ["**"]
+            actions: ["pull"]
+    # Optional fallback for authenticated proxy users not listed above:
+    # default_permissions:
+    #   - match: ["**"]
+    #     actions: ["pull"]
   anonymous:
     permissions:
       - match: ["public/**"]
@@ -224,7 +241,8 @@ cairn hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
 cairn generate-token                # outputs a random cairn_... token + $sha256$ hash
 ```
 
-- **Unified repository scoping:** every OCI image and non-OCI package maps to an OCI repository name (`acme/app`, `acme/sdk/npm`, `acme-py/pypi`, `acme-hello/cargo`, `acme.hello/nuget`, `example.com/acme/hello/go`), so the same `permissions` rules (`**`, `<prefix>/**`, `**/<suffix>`, or `path.Match` globs with `pull`, `push`, `delete`) govern both `/v2/` and all `/pkg/*` ecosystems. Search and simple-index listings automatically filter results by `pull` permission.
+- **Unified repository scoping:** every OCI image, Git repository, and non-OCI package maps to an OCI repository name (`acme/app`, `acme/app/git`, `acme/sdk/npm`, `acme-py/pypi`, `acme-hello/cargo`, `acme.hello/nuget`, `example.com/acme/hello/go`, `main/apt`), so the same `permissions` rules (`**`, `<prefix>/**`, `**/<suffix>`, or `path.Match` globs with `pull`, `push`, `delete`) govern `/v2/`, `/git/`, `/pkg/*`, and the Web UI. Search and index listings automatically filter results by `pull` permission.
+- **Trusted reverse-proxy auth (`auth.proxy`):** trusts `user_header` (such as `Tailscale-User-Login`, `Remote-User`, or `X-Forwarded-User`) **only** when the immediate peer IP in `RemoteAddr` matches `trusted_cidrs`. Explicit `Authorization` or `X-NuGet-ApiKey` credentials always take strict precedence over `auth.proxy` (and invalid explicit credentials never fall back to proxy or anonymous), allowing passwordless human access over Tailscale/Caddy alongside scoped machine `auth.tokens` or `auth.basic` accounts. See [`examples/tailscale-compose/`](examples/tailscale-compose/) for a ready-to-run Tailscale + Caddy DNS-01 Docker Compose stack.
 - **Native package-client credentials:** API tokens work directly with `Authorization: Bearer <token>` (npm `_authToken`, Docker/OCI, `curl`), raw `Authorization: <token>` (`cargo publish` / `CARGO_REGISTRIES_CAIRN_TOKEN`), `X-NuGet-ApiKey: <token>` (`dotnet nuget push --api-key`), and Basic `__token__:<token>` (`twine` / `uv publish`).
 - **Password & token hash formats:** user passwords support `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`, `$2b$`, `$2y$`, compatible with `htpasswd -nbB`); API tokens additionally support `$sha256$<hex>` (output by `cairn generate-token`). Relative `htpasswd_file` paths resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`, or duplicate usernames/token names fail startup.
 

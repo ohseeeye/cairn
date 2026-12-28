@@ -201,6 +201,8 @@ func (h *handler) handleLoginPage(w http.ResponseWriter, r *http.Request, status
 		Username:     username,
 		Error:        errMsg,
 		HasUsers:     h.opts.Auth != nil && h.opts.Auth.HasUsers(),
+		HasTokens:    h.opts.Auth != nil && h.opts.Auth.HasTokens(),
+		HasProxy:     h.opts.Auth != nil && h.opts.Auth.HasProxy(),
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	renderTemplateStatus(w, r, status, loginTmpl, data)
@@ -244,11 +246,13 @@ func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) baseData(r *http.Request, p auth.Principal, title, activeNav string) basePageData {
+	signedIn := h.opts.Auth != nil && !p.Anonymous && (p.Username != "" || p.TokenName != "")
 	return basePageData{
 		Title:       title,
 		ActiveNav:   activeNav,
 		AuthEnabled: h.opts.Auth != nil,
-		SignedIn:    h.opts.Auth != nil && !p.Anonymous && (p.Username != "" || p.TokenName != ""),
+		SignedIn:    signedIn,
+		CanSignOut:  signedIn && !p.ViaProxy,
 		Principal:   p.DisplayName(),
 		BaseURL:     packages.ExternalBaseURL(r, h.opts.ExternalURL),
 	}

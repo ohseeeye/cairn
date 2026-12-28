@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 
@@ -200,4 +201,174 @@ func TestBasicAuthenticatorMiddleware(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestProxyAuthenticator(t *testing.T) {
+	loopbackV4, err := ParseTrustedCIDR("127.0.0.1/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopbackV6, err := ParseTrustedCIDR("::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyNet, err := ParseTrustedCIDR("10.20.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("validation errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			opts ProxyAuthOptions
+		}{
+			{"empty header", ProxyAuthOptions{TrustedCIDRs: []netip.Prefix{loopbackV4}, Users: []ProxyUser{{Username: "alice"}}}},
+			{"invalid header", ProxyAuthOptions{UserHeader: "Bad Header", TrustedCIDRs: []netip.Prefix{loopbackV4}, Users: []ProxyUser{{Username: "alice"}}}},
+			{"empty cidrs", ProxyAuthOptions{UserHeader: "Remote-User", Users: []ProxyUser{{Username: "alice"}}}},
+			{"invalid prefix", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{{}}, Users: []ProxyUser{{Username: "alice"}}}},
+			{"no users or defaults", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{loopbackV4}}},
+			{"duplicate user", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{loopbackV4}, Users: []ProxyUser{{Username: "alice"}, {Username: "alice"}}}},
+			{"invalid user", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{loopbackV4}, Users: []ProxyUser{{Username: "bad user"}}}},
+			{"invalid user perm", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{loopbackV4}, Users: []ProxyUser{{Username: "alice", Permissions: []Permission{{Match: []string{"**"}, Actions: []Action{"admin"}}}}}}},
+			{"invalid default perm", ProxyAuthOptions{UserHeader: "Remote-User", TrustedCIDRs: []netip.Prefix{loopbackV4}, DefaultPermissions: []Permission{{Match: []string{"**"}, Actions: []Action{"bogus"}}}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := NewAuthenticator(AuthenticatorOptions{Proxy: &tc.opts}); err == nil {
+					t.Fatalf("accepted invalid proxy options %q", tc.name)
+				}
+			})
+		}
+	})
+
+	tok, tokHash, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewAuthenticator(AuthenticatorOptions{
+		Tokens: []Token{
+			{
+				Name:      "ci-bot",
+				TokenHash: tokHash,
+				Permissions: []Permission{
+					{Match: []string{"ci/**"}, Actions: []Action{ActionPull, ActionPush}},
+				},
+			},
+		},
+		Proxy: &ProxyAuthOptions{
+			UserHeader:   "Tailscale-User-Login",
+			TrustedCIDRs: []netip.Prefix{loopbackV4, loopbackV6, proxyNet},
+			Users: []ProxyUser{
+				{Username: "alice@example.com"}, // full access
+				{
+					Username: "bob@example.com",
+					Permissions: []Permission{
+						{Match: []string{"acme/**"}, Actions: []Action{ActionPull, ActionPush}},
+						{Match: []string{"**"}, Actions: []Action{ActionPull}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeReq := func(remoteAddr, proxyUser string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+		req.RemoteAddr = remoteAddr
+		if proxyUser != "" {
+			req.Header.Set("Tailscale-User-Login", proxyUser)
+		}
+		return req
+	}
+
+	// Trusted IPv4, IPv4-mapped IPv6, IPv6, and CIDR peers honor header.
+	for _, addr := range []string{"127.0.0.1:54321", "[::ffff:127.0.0.1]:54321", "[::1]:54321", "10.20.30.40:8080"} {
+		p, status := a.AuthorizeAction(makeReq(addr, "alice@example.com"), "any/repo", ActionDelete)
+		if status != http.StatusOK || p.Username != "alice@example.com" || !p.ViaProxy || !p.FullAccess {
+			t.Fatalf("addr %s: got (%+v, %d); want 200 full-access proxy alice", addr, p, status)
+		}
+	}
+
+	// Scoped proxy user bob@example.com.
+	if p, status := a.AuthorizeAction(makeReq("127.0.0.1:1234", "bob@example.com"), "acme/app", ActionPush); status != http.StatusOK || p.Username != "bob@example.com" || !p.ViaProxy {
+		t.Fatalf("bob push acme/app = (%+v, %d); want 200", p, status)
+	}
+	if _, status := a.AuthorizeAction(makeReq("127.0.0.1:1234", "bob@example.com"), "acme/app", ActionDelete); status != http.StatusForbidden {
+		t.Fatalf("bob delete acme/app = %d; want 403", status)
+	}
+	if _, status := a.AuthorizeAction(makeReq("127.0.0.1:1234", "bob@example.com"), "other/app", ActionPull); status != http.StatusOK {
+		t.Fatalf("bob pull other/app = %d; want 200", status)
+	}
+	if _, status := a.AuthorizeAction(makeReq("127.0.0.1:1234", "bob@example.com"), "other/app", ActionPush); status != http.StatusForbidden {
+		t.Fatalf("bob push other/app = %d; want 403", status)
+	}
+
+	// Untrusted IP spoofing header is rejected.
+	if _, status := a.AuthorizeAction(makeReq("198.51.100.10:1234", "alice@example.com"), "acme/app", ActionPull); status != http.StatusUnauthorized {
+		t.Fatalf("untrusted spoof = %d; want 401", status)
+	}
+
+	// Duplicate identity headers from trusted IP are rejected.
+	dupReq := makeReq("127.0.0.1:1234", "alice@example.com")
+	dupReq.Header.Add("Tailscale-User-Login", "bob@example.com")
+	if _, status := a.AuthorizeAction(dupReq, "acme/app", ActionPull); status != http.StatusUnauthorized {
+		t.Fatalf("duplicate proxy header = %d; want 401", status)
+	}
+
+	// Unlisted proxy user (e.g. tagged-devices) denied when default_permissions is omitted.
+	if _, status := a.AuthorizeAction(makeReq("127.0.0.1:1234", "tagged-devices"), "acme/app", ActionPull); status != http.StatusUnauthorized {
+		t.Fatalf("unlisted proxy user = %d; want 401", status)
+	}
+
+	// Explicit credentials take strict precedence over proxy header.
+	tokReq := makeReq("127.0.0.1:1234", "alice@example.com")
+	tokReq.Header.Set("Authorization", "Bearer "+tok)
+	if p, status := a.AuthorizeAction(tokReq, "ci/app", ActionPush); status != http.StatusOK || p.TokenName != "ci-bot" || p.ViaProxy {
+		t.Fatalf("explicit token over proxy = (%+v, %d); want 200 ci-bot (ViaProxy=false)", p, status)
+	}
+	if _, status := a.AuthorizeAction(tokReq, "acme/app", ActionPush); status != http.StatusForbidden {
+		t.Fatalf("explicit token over proxy acme/app = %d; want 403 (must not use alice)", status)
+	}
+
+	// Invalid explicit credentials NEVER fall back to proxy header.
+	for _, tc := range []struct {
+		name string
+		hdr  string
+		val  string
+	}{
+		{"bad bearer", "Authorization", "Bearer cairn_invalid"},
+		{"bad basic", "Authorization", "Basic dXNlcjp3cm9uZw=="},
+		{"bad nuget key", "X-NuGet-ApiKey", "cairn_invalid"},
+	} {
+		req := makeReq("127.0.0.1:1234", "alice@example.com")
+		req.Header.Set(tc.hdr, tc.val)
+		if _, status := a.AuthorizeAction(req, "acme/app", ActionPull); status != http.StatusUnauthorized {
+			t.Fatalf("%s fell back to proxy header: status=%d; want 401", tc.name, status)
+		}
+	}
+
+	// default_permissions grants scoped access to unlisted proxy users.
+	withDefault, err := NewAuthenticator(AuthenticatorOptions{
+		Proxy: &ProxyAuthOptions{
+			UserHeader:   "Remote-User",
+			TrustedCIDRs: []netip.Prefix{loopbackV4},
+			DefaultPermissions: []Permission{
+				{Match: []string{"public/**"}, Actions: []Action{ActionPull}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defReq := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	defReq.RemoteAddr = "127.0.0.1:9999"
+	defReq.Header.Set("Remote-User", "carol@example.com")
+	if p, status := withDefault.AuthorizeAction(defReq, "public/app", ActionPull); status != http.StatusOK || p.Username != "carol@example.com" || !p.ViaProxy {
+		t.Fatalf("default_permissions pull public/app = (%+v, %d); want 200 carol", p, status)
+	}
+	if _, status := withDefault.AuthorizeAction(defReq, "acme/app", ActionPull); status != http.StatusForbidden {
+		t.Fatalf("default_permissions pull acme/app = %d; want 403", status)
+	}
 }

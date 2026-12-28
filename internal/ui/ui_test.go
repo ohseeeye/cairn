@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -630,5 +631,94 @@ func TestForgeUIAuthSessionsAndScoping(t *testing.T) {
 	anonUI.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/npm/acme/sdk/npm", nil))
 	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/_login?next=") {
 		t.Errorf("anon GET private package = %d loc=%q; want 303 /_login", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestForgeUIProxyAuth(t *testing.T) {
+	reg := seedTestRegistry(t)
+	proxyAuth, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Proxy: &auth.ProxyAuthOptions{
+			UserHeader:   "Tailscale-User-Login",
+			TrustedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			Users: []auth.ProxyUser{
+				{Username: "alice@example.com"},
+				{
+					Username: "bob@example.com",
+					Permissions: []auth.Permission{
+						{Match: []string{"public/**"}, Actions: []auth.Action{auth.ActionPull}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		Auth:        proxyAuth,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Untrusted peer spoofing header redirects to /_login.
+	spoofReq := httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil)
+	spoofReq.RemoteAddr = "203.0.113.5:1234"
+	spoofReq.Header.Set("Tailscale-User-Login", "alice@example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, spoofReq)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_login?next=%2F" {
+		t.Fatalf("spoofed GET / = %d loc=%q; want 303 /_login?next=%%2F", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Proxy-only /_login explains reverse-proxy auth instead of showing a password form.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_login", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "reverse proxy") || strings.Contains(rec.Body.String(), `name="password"`) {
+		t.Fatalf("proxy-only /_login unexpected response: status=%d", rec.Code)
+	}
+
+	// Trusted scoped proxy user bob@example.com signs in automatically without a Sign out button.
+	bobReq := httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil)
+	bobReq.RemoteAddr = "127.0.0.1:4242"
+	bobReq.Header.Set("Tailscale-User-Login", "bob@example.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, bobReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bob proxy GET / = %d; want 200", rec.Code)
+	}
+	bobBody := rec.Body.String()
+	if !strings.Contains(bobBody, "bob@example.com") || strings.Contains(bobBody, "Sign out") {
+		t.Errorf("bob proxy header UI mismatch (want user pill without Sign out)")
+	}
+	if !strings.Contains(bobBody, "public/app") || strings.Contains(bobBody, "acme/app") || strings.Contains(bobBody, "@acme/sdk") {
+		t.Errorf("bob proxy catalog scoping mismatch")
+	}
+
+	// Bob gets 403 on restricted package detail.
+	bobPkgReq := httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/npm/acme/sdk/npm", nil)
+	bobPkgReq.RemoteAddr = "127.0.0.1:4242"
+	bobPkgReq.Header.Set("Tailscale-User-Login", "bob@example.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, bobPkgReq)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("bob proxy restricted package = %d; want 403", rec.Code)
+	}
+
+	// Trusted full-access proxy user alice@example.com sees everything.
+	aliceReq := httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil)
+	aliceReq.RemoteAddr = "127.0.0.1:4242"
+	aliceReq.Header.Set("Tailscale-User-Login", "alice@example.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, aliceReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice proxy GET / = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "alice@example.com") || !strings.Contains(rec.Body.String(), "acme/app") || !strings.Contains(rec.Body.String(), "public/app") {
+		t.Errorf("alice proxy catalog missing expected repos")
 	}
 }

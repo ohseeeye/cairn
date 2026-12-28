@@ -1,0 +1,41 @@
+{
+	order tailscale_auth before reverse_proxy
+}
+
+(cairn_explicit_auth) {
+	reverse_proxy 127.0.0.1:5000 {
+		# Never forward a client-supplied identity header on explicit auth paths.
+		header_up -Tailscale-User-Login
+	}
+}
+
+{$DOMAIN} {
+	# DNS-01 ACME challenge issues a real trusted Let's Encrypt certificate
+	# without exposing ports 80/443 to the public internet.
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+
+	# Explicit machine/CI credentials (Bearer token, Basic auth, Cargo raw
+	# Authorization, or NuGet X-NuGet-ApiKey) bypass tailscale_auth so tagged
+	# Tailscale nodes and CI runners authenticate strictly via Cairn's
+	# auth.tokens / auth.basic configuration.
+	@has_authorization header Authorization *
+	handle @has_authorization {
+		import cairn_explicit_auth
+	}
+
+	@has_nuget_key header X-NuGet-ApiKey *
+	handle @has_nuget_key {
+		import cairn_explicit_auth
+	}
+
+	# Human Tailscale users authenticate automatically via the sidecar's
+	# tailscaled socket — zero passwords or CLI tokens required.
+	handle {
+		tailscale_auth
+		reverse_proxy 127.0.0.1:5000 {
+			header_up Tailscale-User-Login {http.auth.user.tailscale_user}
+		}
+	}
+}

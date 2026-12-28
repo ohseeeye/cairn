@@ -3,18 +3,43 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/oci/ociserver"
 )
 
 // AuthConfig configures optional authentication and repository-scoped
-// authorization for /v2, /pkg/*, and the web UI. Omitting auth leaves the
-// registry open to anyone who can reach its listener.
+// authorization for /v2, /git, /pkg/*, and the web UI. Omitting auth leaves
+// the registry open to anyone who can reach its listener.
 type AuthConfig struct {
 	Basic     *BasicAuthConfig     `yaml:"basic"`
 	Tokens    []TokenConfig        `yaml:"tokens"`
+	Proxy     *ProxyAuthConfig     `yaml:"proxy"`
 	Anonymous *AnonymousAuthConfig `yaml:"anonymous"`
+}
+
+// Mode returns a concise summary of the configured authentication methods
+// (for example "none", "basic", "proxy+tokens", or "basic+proxy+tokens").
+func (cfg *AuthConfig) Mode() string {
+	if cfg == nil {
+		return "none"
+	}
+	var parts []string
+	if cfg.Basic != nil {
+		parts = append(parts, "basic")
+	}
+	if cfg.Proxy != nil {
+		parts = append(parts, "proxy")
+	}
+	if len(cfg.Tokens) > 0 {
+		parts = append(parts, "tokens")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
 }
 
 type BasicAuthConfig struct {
@@ -32,6 +57,18 @@ type UserConfig struct {
 type TokenConfig struct {
 	Name        string             `yaml:"name"`
 	TokenHash   string             `yaml:"token_hash"`
+	Permissions []PermissionConfig `yaml:"permissions"`
+}
+
+type ProxyAuthConfig struct {
+	UserHeader         string             `yaml:"user_header"`
+	TrustedCIDRs       []string           `yaml:"trusted_cidrs"`
+	Users              []ProxyUserConfig  `yaml:"users"`
+	DefaultPermissions []PermissionConfig `yaml:"default_permissions"`
+}
+
+type ProxyUserConfig struct {
+	Username    string             `yaml:"username"`
 	Permissions []PermissionConfig `yaml:"permissions"`
 }
 
@@ -67,11 +104,16 @@ func toAuthPermissions(in []PermissionConfig) []auth.Permission {
 }
 
 func validateAuth(cfg *AuthConfig) error {
-	if cfg.Basic == nil && len(cfg.Tokens) == 0 {
-		return errors.New("auth: configure basic and/or tokens")
+	if cfg.Basic == nil && len(cfg.Tokens) == 0 && cfg.Proxy == nil {
+		return errors.New("auth: configure basic, tokens, and/or proxy")
 	}
 	if cfg.Basic != nil {
 		if err := validateBasicAuth(cfg.Basic); err != nil {
+			return err
+		}
+	}
+	if cfg.Proxy != nil {
+		if err := validateProxyAuth(cfg.Proxy); err != nil {
 			return err
 		}
 	}
@@ -130,13 +172,48 @@ func validateBasicAuth(cfg *BasicAuthConfig) error {
 	return nil
 }
 
+func validateProxyAuth(cfg *ProxyAuthConfig) error {
+	if err := auth.ValidateHeaderName(cfg.UserHeader); err != nil {
+		return fmt.Errorf("auth.proxy.user_header: %w", err)
+	}
+	if len(cfg.TrustedCIDRs) == 0 {
+		return errors.New("auth.proxy: trusted_cidrs must not be empty")
+	}
+	for i, raw := range cfg.TrustedCIDRs {
+		if _, err := auth.ParseTrustedCIDR(raw); err != nil {
+			return fmt.Errorf("auth.proxy.trusted_cidrs[%d]: %w", i, err)
+		}
+	}
+	if len(cfg.Users) == 0 && len(cfg.DefaultPermissions) == 0 {
+		return errors.New("auth.proxy: at least one of users or default_permissions must be configured")
+	}
+	seen := make(map[string]bool, len(cfg.Users))
+	for i, u := range cfg.Users {
+		label := fmt.Sprintf("auth.proxy.users[%d]", i)
+		if err := auth.ValidateUsername(u.Username); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		if seen[u.Username] {
+			return fmt.Errorf("%s: duplicate username %q", label, u.Username)
+		}
+		seen[u.Username] = true
+		if err := auth.ValidatePermissions(toAuthPermissions(u.Permissions)); err != nil {
+			return fmt.Errorf("%s: user %q: %w", label, u.Username, err)
+		}
+	}
+	if err := auth.ValidatePermissions(toAuthPermissions(cfg.DefaultPermissions)); err != nil {
+		return fmt.Errorf("auth.proxy.default_permissions: %w", err)
+	}
+	return nil
+}
+
 // BasicAuthenticator builds the configured unified authenticator, or returns
 // (nil, nil) when auth is not configured.
 func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Auth == nil || (cfg.Auth.Basic == nil && len(cfg.Auth.Tokens) == 0) {
+	if cfg.Auth == nil || (cfg.Auth.Basic == nil && len(cfg.Auth.Tokens) == 0 && cfg.Auth.Proxy == nil) {
 		return nil, nil
 	}
 	var (
@@ -168,6 +245,30 @@ func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 			Permissions: toAuthPermissions(t.Permissions),
 		})
 	}
+	var proxyOpts *auth.ProxyAuthOptions
+	if cfg.Auth.Proxy != nil {
+		cidrs := make([]netip.Prefix, 0, len(cfg.Auth.Proxy.TrustedCIDRs))
+		for _, raw := range cfg.Auth.Proxy.TrustedCIDRs {
+			p, err := auth.ParseTrustedCIDR(raw)
+			if err != nil {
+				return nil, fmt.Errorf("auth.proxy: %w", err)
+			}
+			cidrs = append(cidrs, p)
+		}
+		proxyUsers := make([]auth.ProxyUser, 0, len(cfg.Auth.Proxy.Users))
+		for _, u := range cfg.Auth.Proxy.Users {
+			proxyUsers = append(proxyUsers, auth.ProxyUser{
+				Username:    u.Username,
+				Permissions: toAuthPermissions(u.Permissions),
+			})
+		}
+		proxyOpts = &auth.ProxyAuthOptions{
+			UserHeader:         cfg.Auth.Proxy.UserHeader,
+			TrustedCIDRs:       cidrs,
+			Users:              proxyUsers,
+			DefaultPermissions: toAuthPermissions(cfg.Auth.Proxy.DefaultPermissions),
+		}
+	}
 	var anonPerms []auth.Permission
 	if cfg.Auth.Anonymous != nil {
 		anonPerms = toAuthPermissions(cfg.Auth.Anonymous.Permissions)
@@ -176,6 +277,7 @@ func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 		Realm:                realm,
 		Users:                users,
 		Tokens:               tokens,
+		Proxy:                proxyOpts,
 		AnonymousPermissions: anonPerms,
 	})
 	if err != nil {

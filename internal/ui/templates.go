@@ -13,6 +13,7 @@ type basePageData struct {
 	ActiveNav   string
 	AuthEnabled bool
 	SignedIn    bool
+	CanSignOut  bool
 	Principal   string
 	BaseURL     string
 	ChromaCSS   template.CSS
@@ -21,10 +22,12 @@ type basePageData struct {
 
 type loginPageData struct {
 	basePageData
-	Next     string
-	Username string
-	Error    string
-	HasUsers bool
+	Next      string
+	Username  string
+	Error     string
+	HasUsers  bool
+	HasTokens bool
+	HasProxy  bool
 }
 
 type catalogPageData struct {
@@ -368,9 +371,11 @@ const layoutHTML = `<!DOCTYPE html>
       <div class="auth-box">
         {{if .SignedIn}}
           <span class="user-pill">{{.Principal}}</span>
-          <form method="POST" action="/_logout" style="margin:0;">
-            <button type="submit" class="btn">Sign out</button>
-          </form>
+          {{if .CanSignOut}}
+            <form method="POST" action="/_logout" style="margin:0;">
+              <button type="submit" class="btn">Sign out</button>
+            </form>
+          {{end}}
         {{else if .AuthEnabled}}
           <a class="btn" href="/_login">Sign in</a>
         {{end}}
@@ -623,23 +628,29 @@ const statusContentHTML = `
 const loginContentHTML = `
 <div class="card login-card">
   <h1 style="margin:0 0 6px;font-size:1.3rem;">Sign in to Cairn</h1>
-  <p style="margin:0 0 18px;color:var(--muted);font-size:0.88rem;">
-    {{if .HasUsers}}Enter your registry username and password, or leave username blank to sign in with an API token.{{else}}Enter your Cairn API token to sign in.{{end}}
-  </p>
-  {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
-  <form method="POST" action="/_login">
-    <input type="hidden" name="next" value="{{.Next}}">
-    {{if .HasUsers}}
+  {{if or .HasUsers .HasTokens}}
+    <p style="margin:0 0 18px;color:var(--muted);font-size:0.88rem;">
+      {{if .HasUsers}}Enter your registry username and password, or leave username blank to sign in with an API token.{{else}}Enter your Cairn API token to sign in.{{end}}
+    </p>
+    {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+    <form method="POST" action="/_login">
+      <input type="hidden" name="next" value="{{.Next}}">
+      {{if .HasUsers}}
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" placeholder="alice (or blank for token)">
+        </div>
+      {{end}}
       <div class="field">
-        <label for="username">Username</label>
-        <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" placeholder="alice (or blank for token)">
+        <label for="password">{{if .HasUsers}}Password or API token{{else}}API token{{end}}</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
       </div>
-    {{end}}
-    <div class="field">
-      <label for="password">{{if .HasUsers}}Password or API token{{else}}API token{{end}}</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-    </div>
-    <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Sign in</button>
-  </form>
+      <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Sign in</button>
+    </form>
+  {{else if .HasProxy}}
+    <p style="margin:0;color:var(--muted);font-size:0.9rem;">
+      This registry authenticates users via its reverse proxy. Access is granted automatically when connecting through your identity proxy; contact an administrator if your account is not authorized.
+    </p>
+  {{end}}
 </div>
 `

@@ -232,3 +232,99 @@ auth:
 		t.Fatalf("token other/npm push = %d; want 403", status)
 	}
 }
+
+func TestAuthProxyYAMLAndMode(t *testing.T) {
+	dir := t.TempDir()
+	tok, tokHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "cairn.yaml")
+	writeFile(t, cfgPath, fmt.Sprintf(`version: 1
+auth:
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs:
+      - "127.0.0.1/32"
+      - "::1"
+    users:
+      - username: alice@example.com
+      - username: bob@example.com
+        permissions:
+          - match: ["acme/**"]
+            actions: ["pull", "push"]
+    default_permissions:
+      - match: ["public/**"]
+        actions: ["pull"]
+  tokens:
+    - name: ci-bot
+      token_hash: %q
+      permissions:
+        - match: ["ci/**"]
+          actions: ["pull", "push"]
+`, tokHash))
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Auth.Mode(); got != "proxy+tokens" {
+		t.Fatalf("Auth.Mode() = %q; want proxy+tokens", got)
+	}
+	authenticator, err := cfg.BasicAuthenticator()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Header.Set("Tailscale-User-Login", "bob@example.com")
+	if p, status := authenticator.AuthorizeAction(req, "acme/app", auth.ActionPush); status != http.StatusOK || p.Username != "bob@example.com" {
+		t.Fatalf("bob proxy push = (%+v, %d); want 200", p, status)
+	}
+	if _, status := authenticator.AuthorizeAction(req, "other/app", auth.ActionPull); status != http.StatusForbidden {
+		t.Fatalf("bob proxy pull other/app = %d; want 403", status)
+	}
+
+	// Explicit token overrides proxy header.
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if p, status := authenticator.AuthorizeAction(req, "ci/app", auth.ActionPush); status != http.StatusOK || p.TokenName != "ci-bot" {
+		t.Fatalf("token override = (%+v, %d); want 200 ci-bot", p, status)
+	}
+
+	// Example tailscale-compose cairn.yaml validates cleanly.
+	exampleCfg, err := Load(filepath.Join("..", "..", "examples", "tailscale-compose", "cairn.yaml"))
+	if err != nil {
+		t.Fatalf("load examples/tailscale-compose/cairn.yaml: %v", err)
+	}
+	if got := exampleCfg.Auth.Mode(); got != "proxy" {
+		t.Fatalf("example Auth.Mode() = %q; want proxy", got)
+	}
+	if _, err := exampleCfg.BasicAuthenticator(); err != nil {
+		t.Fatalf("example BasicAuthenticator: %v", err)
+	}
+}
+
+func TestAuthProxyValidationErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{"empty proxy", "version: 1\nauth:\n  proxy: {}\n"},
+		{"missing trusted_cidrs", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    users:\n      - username: alice\n"},
+		{"invalid cidr", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"not-an-ip\"]\n    users:\n      - username: alice\n"},
+		{"invalid header", "version: 1\nauth:\n  proxy:\n    user_header: \"Bad Header\"\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    users:\n      - username: alice\n"},
+		{"no users or defaults", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n"},
+		{"duplicate proxy user", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    users:\n      - username: alice\n      - username: alice\n"},
+		{"invalid default action", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    default_permissions:\n      - match: [\"**\"]\n        actions: [\"admin\"]\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "cairn.yaml")
+			writeFile(t, filename, tt.yaml)
+			if _, err := Load(filename); err == nil {
+				t.Fatalf("Load accepted invalid proxy auth config %q", tt.name)
+			}
+		})
+	}
+}
