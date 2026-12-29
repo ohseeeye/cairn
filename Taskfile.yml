@@ -1,0 +1,54 @@
+# https://taskfile.dev
+
+version: "3"
+
+vars:
+  IMAGE: '{{.IMAGE | default "ohseeeye/cairn"}}'
+  TAG: '{{.TAG | default "latest"}}'
+
+tasks:
+  test:
+    desc: Run all unit tests with the race detector (matches CI)
+    dir: '{{.ROOT_DIR}}'
+    cmd: go test -race -count=1 ./...
+
+  lint:
+    desc: Check Go formatting, run go vet, and verify static build (matches CI)
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - |
+        files=$(gofmt -l .)
+        if [ -n "$files" ]; then
+          printf 'Run gofmt on these files:\n%s\n' "$files"
+          exit 1
+        fi
+      - go vet ./...
+      - CGO_ENABLED=0 go build -o /dev/null .
+
+  fmt:
+    desc: Format all Go files with gofmt
+    dir: '{{.ROOT_DIR}}'
+    cmd: gofmt -w .
+
+  check:
+    desc: Run all pre-commit checks (lint + test)
+    cmds:
+      - task: lint
+      - task: test
+
+  build:
+    desc: Build static cairn binary into ./bin/cairn
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - mkdir -p bin
+      - CGO_ENABLED=0 go build -trimpath -o ./bin/cairn .
+
+  e2e:
+    desc: Run Docker-based E2E suites (pass extra flags after --, e.g. task e2e -- --only git,npm)
+    dir: '{{.ROOT_DIR}}'
+    cmd: ./scripts/e2e/run.sh {{.CLI_ARGS}}
+
+  docker:build:
+    desc: Build the local container image
+    dir: '{{.ROOT_DIR}}'
+    cmd: docker build -t {{.IMAGE}}:{{.TAG}} .
