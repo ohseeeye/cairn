@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
@@ -15,26 +14,19 @@ import (
 func (h *handler) handleUpstreamList(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc string) {
 	key := u.Name + "\x00list\x00" + modPath
 	body, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
-		return fetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@v/list", u.URL, modEsc), maxModBytes)
+		return packages.FetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@v/list", u.URL, modEsc), maxModBytes, "")
 	})
 	if err != nil {
 		h.writeUpstreamError(w, r, u.Name, "list", modPath, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteBytes(w, r, "text/plain; charset=utf-8", "no-cache", body)
 }
 
 func (h *handler) handleUpstreamLatest(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc string) {
 	key := u.Name + "\x00latest\x00" + modPath
 	body, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
-		raw, err := fetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@latest", u.URL, modEsc), maxModBytes)
+		raw, err := packages.FetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@latest", u.URL, modEsc), maxModBytes, "")
 		if err != nil {
 			return nil, err
 		}
@@ -48,14 +40,7 @@ func (h *handler) handleUpstreamLatest(w http.ResponseWriter, r *http.Request, u
 		h.writeUpstreamError(w, r, u.Name, "latest", modPath, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteBytes(w, r, "application/json", "no-cache", body)
 }
 
 func (h *handler) handleUpstreamVersionAsset(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc, version, verEsc, repo, kind string) {
@@ -100,7 +85,7 @@ func (h *handler) fillVersionFromUpstream(ctx context.Context, u *packages.Upstr
 	}
 
 	base := fmt.Sprintf("%s/%s/@v/%s", u.URL, modEsc, verEsc)
-	infoBytes, err := fetchUpstreamBytes(ctx, u, base+".info", maxModBytes)
+	infoBytes, err := packages.FetchUpstreamBytes(ctx, u, base+".info", maxModBytes, "")
 	if err != nil {
 		return err
 	}
@@ -112,12 +97,15 @@ func (h *handler) fillVersionFromUpstream(ctx context.Context, u *packages.Upstr
 		info.Time = time.Now().UTC().Truncate(time.Second)
 	}
 
-	modBytes, err := fetchUpstreamBytes(ctx, u, base+".mod", maxModBytes)
+	modBytes, err := packages.FetchUpstreamBytes(ctx, u, base+".mod", maxModBytes, "")
 	if err != nil {
 		return err
 	}
 
-	zipStreamed, err := streamUpstreamBlob(ctx, u, base+".zip", repo, MediaTypeZip, maxZipBytes)
+	zipStreamed, err := packages.StreamUpstreamBlob(ctx, u, base+".zip", repo, packages.StreamOptions{
+		MaxBytes:  maxZipBytes,
+		MediaType: MediaTypeZip,
+	})
 	if err != nil {
 		return err
 	}
@@ -139,40 +127,15 @@ func (h *handler) fillVersionFromUpstream(ctx context.Context, u *packages.Upstr
 		"org.opencontainers.image.title": version + ".zip",
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{modDesc, zipDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   modPath,
-			"org.opencontainers.image.version": version,
-			"org.opencontainers.image.created": info.Time.UTC().Format(time.RFC3339),
-			AnnotationModule:                   modPath,
-			AnnotationVersion:                  version,
-			AnnotationTime:                     info.Time.UTC().Format(time.RFC3339),
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	_, err = u.Cache.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	})
+	_, err = packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{modDesc, zipDesc}, map[string]string{
+		"org.opencontainers.image.title":   modPath,
+		"org.opencontainers.image.version": version,
+		"org.opencontainers.image.created": info.Time.UTC().Format(time.RFC3339),
+		AnnotationModule:                   modPath,
+		AnnotationVersion:                  version,
+		AnnotationTime:                     info.Time.UTC().Format(time.RFC3339),
+	}, "")
 	return err
-}
-
-func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {
-	return packages.FetchUpstreamBytes(ctx, u, targetURL, maxBytes, "")
-}
-
-func streamUpstreamBlob(ctx context.Context, u *packages.Upstream, targetURL, repo, mediaType string, maxBytes int64) (packages.StreamedBlob, error) {
-	return packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
-		MaxBytes:  maxBytes,
-		MediaType: mediaType,
-	})
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {

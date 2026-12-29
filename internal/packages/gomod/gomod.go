@@ -21,7 +21,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +28,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
@@ -299,29 +297,14 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		"org.opencontainers.image.title": version + ".zip",
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{modDesc, zipDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   modPath,
-			"org.opencontainers.image.version": version,
-			"org.opencontainers.image.created": now.Format(time.RFC3339),
-			AnnotationModule:                   modPath,
-			AnnotationVersion:                  version,
-			AnnotationTime:                     now.Format(time.RFC3339),
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if _, err := h.deps.Registry.PushManifest(r.Context(), repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	}); err != nil {
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{modDesc, zipDesc}, map[string]string{
+		"org.opencontainers.image.title":   modPath,
+		"org.opencontainers.image.version": version,
+		"org.opencontainers.image.created": now.Format(time.RFC3339),
+		AnnotationModule:                   modPath,
+		AnnotationVersion:                  version,
+		AnnotationTime:                     now.Format(time.RFC3339),
+	}, ""); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "gomod: push manifest", "repo", repo, "tag", tag, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
@@ -488,14 +471,7 @@ func (h *handler) handleList(w http.ResponseWriter, r *http.Request, modEsc stri
 		return
 	}
 	body := strings.Join(out, "\n") + "\n"
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.WriteString(w, body)
+	packages.WriteText(w, r, body, "no-cache")
 }
 
 func (h *handler) handleLatest(w http.ResponseWriter, r *http.Request, modEsc string) {
@@ -600,21 +576,14 @@ func (h *handler) handleVersionAsset(w http.ResponseWriter, r *http.Request, mod
 }
 
 func (h *handler) tryServeVersionAsset(w http.ResponseWriter, r *http.Request, reg oci.Registry, modPath, repo, version, kind string, immutable bool) (bool, error) {
-	tag := packages.EncodeTag(version)
-	mr, err := reg.GetTag(r.Context(), repo, tag)
+	manifest, _, err := packages.ReadManifest(r.Context(), reg, repo, packages.EncodeTag(version))
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return false, nil
 		}
 		return false, err
 	}
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return false, readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.ArtifactType != ArtifactType {
+	if manifest.ArtifactType != ArtifactType {
 		return false, nil
 	}
 	if got := manifest.Annotations[AnnotationModule]; got != "" && got != modPath {
@@ -651,37 +620,13 @@ func (h *handler) tryServeVersionAsset(w http.ResponseWriter, r *http.Request, r
 		return false, nil
 	}
 
+	cacheControl := ""
 	if immutable {
-		w.Header().Set("Cache-Control", "public, immutable, max-age=31536000")
+		cacheControl = "public, immutable, max-age=31536000"
 	}
-
-	if kind == "zip" {
-		if rd, ok := reg.(ociserver.Redirecter); ok {
-			redirected, location, err := rd.Redirect(r, target, repo)
-			if err == nil && redirected && location != "" {
-				http.Redirect(w, r, location, http.StatusTemporaryRedirect)
-				return true, nil
-			}
-		}
-	}
-
-	br, err := reg.GetBlob(r.Context(), repo, target.Digest)
-	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", contentType)
-	if target.Size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(target.Size, 10))
-	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return true, nil
-	}
-	_, _ = io.Copy(w, br)
-	return true, nil
+	return packages.ServeBlob(w, r, reg, repo, target, packages.ServeBlobOptions{
+		ContentType:  contentType,
+		CacheControl: cacheControl,
+		SkipRedirect: kind != "zip",
+	})
 }

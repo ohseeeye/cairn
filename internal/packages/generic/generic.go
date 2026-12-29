@@ -26,7 +26,6 @@ import (
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -387,25 +386,13 @@ func (h *handler) handleVersionsJSON(w http.ResponseWriter, r *http.Request, pkg
 			Files:     files,
 		})
 	}
-	raw, err := json.Marshal(map[string]any{
+	packages.WriteJSON(w, r, map[string]any{
 		"name":        idx.Name,
 		"description": idx.Description,
 		"latest":      idx.Latest,
 		"updated_at":  idx.UpdatedAt,
 		"versions":    vers,
-	})
-	if err != nil {
-		http.Error(w, "marshal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(raw)
+	}, "no-cache")
 }
 
 func (h *handler) handleGetFile(w http.ResponseWriter, r *http.Request, pkgName, version, filename string) {

@@ -4,12 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,7 +14,6 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 type upstreamConfig struct {
@@ -30,12 +26,7 @@ func cksumCacheKey(upstreamName, lowerCrate, version string) string {
 }
 
 func crateCacheTag(version string) string {
-	encoded := packages.EncodeTag(version)
-	if ociref.IsValidTag(encoded) && len(encoded) <= 128 {
-		return encoded
-	}
-	sum := sha256.Sum256([]byte(version))
-	return "crate-" + hex.EncodeToString(sum[:16])
+	return packages.EncodeCacheTag("crate", version)
 }
 
 func (h *handler) fetchUpstreamConfig(ctx context.Context, u *packages.Upstream) (*upstreamConfig, error) {
@@ -45,7 +36,7 @@ func (h *handler) fetchUpstreamConfig(ctx context.Context, u *packages.Upstream)
 	}
 	return h.configCache.GetOrFetch(ctx, u.Name, ttl, true, func(fetchCtx context.Context) (*upstreamConfig, error) {
 		targetURL := u.URL + "/config.json"
-		raw, err := fetchUpstreamBytes(fetchCtx, u, targetURL, maxMetaBytes)
+		raw, err := packages.FetchUpstreamBytes(fetchCtx, u, targetURL, maxMetaBytes, "")
 		if err != nil {
 			return nil, err
 		}
@@ -64,7 +55,7 @@ func (h *handler) fetchUpstreamSparseIndex(ctx context.Context, u *packages.Upst
 	key := u.Name + "\x00index\x00" + lowerCrate
 	raw, err := h.indexCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
 		targetURL := u.URL + "/" + sparsePath
-		return fetchUpstreamBytes(fetchCtx, u, targetURL, maxIndexBytes)
+		return packages.FetchUpstreamBytes(fetchCtx, u, targetURL, maxIndexBytes, "")
 	})
 	if err != nil {
 		return nil, err
@@ -145,21 +136,12 @@ func (h *handler) handleUpstreamDownload(w http.ResponseWriter, r *http.Request,
 }
 
 func loadCachedCrateDesc(ctx context.Context, reg oci.Registry, repo, tag string) (oci.Descriptor, string, bool, error) {
-	mr, err := reg.GetTag(ctx, repo, tag)
+	m, _, err := packages.ReadManifest(ctx, reg, repo, tag)
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return oci.Descriptor{}, "", false, nil
 		}
 		return oci.Descriptor{}, "", false, err
-	}
-	data, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, "", false, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return oci.Descriptor{}, "", false, nil
 	}
 	for _, layer := range m.Layers {
 		if layer.MediaType == MediaTypeCrate && layer.Digest != "" {
@@ -199,7 +181,11 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 
 	targetURL := expandDownloadURL(cfg.DL, crateName, version, wantCksum)
 
-	streamed, err := streamUpstreamCrate(ctx, u, targetURL, repo, wantCksum, maxCrateBytes)
+	streamed, err := packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
+		MaxBytes:       maxCrateBytes,
+		MediaType:      MediaTypeCrate,
+		ExpectedSHA256: wantCksum,
+	})
 	if err != nil {
 		return err
 	}
@@ -217,28 +203,14 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 		AnnotationChecksum:               cksum,
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{crateDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   crateName,
-			"org.opencontainers.image.version": version,
-			"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
-			AnnotationCrate:                    crateName,
-			AnnotationVersion:                  version,
-			AnnotationChecksum:                 cksum,
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	_, err = u.Cache.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	})
+	_, err = packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{crateDesc}, map[string]string{
+		"org.opencontainers.image.title":   crateName,
+		"org.opencontainers.image.version": version,
+		"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
+		AnnotationCrate:                    crateName,
+		AnnotationVersion:                  version,
+		AnnotationChecksum:                 cksum,
+	}, "")
 	return err
 }
 
@@ -277,18 +249,6 @@ func sparsePrefixOnly(name string) string {
 	default:
 		return name[:2] + "/" + name[2:4]
 	}
-}
-
-func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {
-	return packages.FetchUpstreamBytes(ctx, u, targetURL, maxBytes, "")
-}
-
-func streamUpstreamCrate(ctx context.Context, u *packages.Upstream, targetURL, repo, wantCksum string, maxBytes int64) (packages.StreamedBlob, error) {
-	return packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
-		MaxBytes:       maxBytes,
-		MediaType:      MediaTypeCrate,
-		ExpectedSHA256: wantCksum,
-	})
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {

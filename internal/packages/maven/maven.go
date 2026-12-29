@@ -791,17 +791,10 @@ func computeChecksum(data []byte, algo string) string {
 
 func writeBytesOrChecksum(w http.ResponseWriter, r *http.Request, data []byte, contentType, algo, cacheControl string) {
 	if algo != "" {
-		writeText(w, r, computeChecksum(data, algo), cacheControl)
+		packages.WriteText(w, r, computeChecksum(data, algo), cacheControl)
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(data)
+	packages.WriteBytes(w, r, contentType, cacheControl, data)
 }
 
 func writeText(w http.ResponseWriter, r *http.Request, body, cacheControl string) {

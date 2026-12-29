@@ -32,7 +32,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -430,22 +429,7 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 			ann["org.opencontainers.image.description"] = descText
 		}
 
-		verManifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{tarDesc},
-			Annotations:   ann,
-		}
-		verManifestBytes, err := json.Marshal(verManifest)
-		if err != nil {
-			writeNPMError(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
-		if _, err := h.deps.Registry.PushManifest(r.Context(), repo, verManifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-			Tags: []string{tag},
-		}); err != nil {
+		if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{tarDesc}, ann, ""); err != nil {
 			h.deps.Logger.ErrorContext(r.Context(), "npm: push version manifest", "repo", repo, "version", version, "error", err)
 			writeNPMError(w, http.StatusInternalServerError, "internal server error")
 			return
@@ -648,18 +632,11 @@ func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, pkgNam
 		writeNPMError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	ct := "application/json"
 	if abbreviated {
-		w.Header().Set("Content-Type", "application/vnd.npm.install-v1+json")
-	} else {
-		w.Header().Set("Content-Type", "application/json")
+		ct = "application/vnd.npm.install-v1+json"
 	}
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteBytes(w, r, ct, "no-cache", body)
 }
 
 func tarballPublicURL(baseURL, mountPrefix, pkgName, filename string) string {
@@ -705,35 +682,18 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 }
 
 func (h *handler) serveTarballBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor) {
-	w.Header().Set("Cache-Control", "public, immutable, max-age=31536000")
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		redirected, location, err := rd.Redirect(r, desc, repo)
-		if err == nil && redirected && location != "" {
-			http.Redirect(w, r, location, http.StatusTemporaryRedirect)
-			return
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
+	served, err := packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  "application/octet-stream",
+		CacheControl: "public, immutable, max-age=31536000",
+	})
 	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			writeNPMError(w, http.StatusNotFound, "tarball not found")
-			return
-		}
 		h.deps.Logger.ErrorContext(r.Context(), "npm: get tarball blob", "repo", repo, "digest", desc.Digest, "error", err)
 		writeNPMError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	if desc.Size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+	if !served {
+		writeNPMError(w, http.StatusNotFound, "tarball not found")
 	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.Copy(w, br)
 }
 
 func (h *handler) routeDistTags(w http.ResponseWriter, r *http.Request, rest string) {

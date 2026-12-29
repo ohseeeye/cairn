@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,7 +34,6 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
-	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -831,13 +829,8 @@ func pushVersionManifest(ctx context.Context, reg oci.Registry, repo string, met
 	if err != nil {
 		return err
 	}
-	cfgSum := sha256.Sum256(cfgBytes)
-	cfgDesc := oci.Descriptor{
-		MediaType: MediaTypeMeta,
-		Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
-		Size:      int64(len(cfgBytes)),
-	}
-	if _, err := reg.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
+	cfgDesc, err := packages.PushBytesBlob(ctx, reg, repo, MediaTypeMeta, cfgBytes)
+	if err != nil {
 		return err
 	}
 	layer := gemDesc
@@ -845,27 +838,13 @@ func pushVersionManifest(ctx context.Context, reg oci.Registry, repo string, met
 	layer.Annotations = map[string]string{
 		"org.opencontainers.image.title": filename,
 	}
-	m := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{layer},
-		Annotations: map[string]string{
-			AnnotationGem:                          meta.Name,
-			AnnotationVersion:                      fullVer,
-			"org.opencontainers.image.title":       meta.Name,
-			"org.opencontainers.image.version":     fullVer,
-			"org.opencontainers.image.description": meta.Summary,
-		},
-	}
-	mBytes, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	_, err = reg.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{packages.EncodeTag(fullVer)},
-	})
+	_, err = packages.PushImageManifest(ctx, reg, repo, packages.EncodeTag(fullVer), ArtifactType, &cfgDesc, []oci.Descriptor{layer}, map[string]string{
+		AnnotationGem:                          meta.Name,
+		AnnotationVersion:                      fullVer,
+		"org.opencontainers.image.title":       meta.Name,
+		"org.opencontainers.image.version":     fullVer,
+		"org.opencontainers.image.description": meta.Summary,
+	}, "")
 	return err
 }
 
@@ -894,42 +873,10 @@ func (h *handler) updateIndex(ctx context.Context, repo, gemName string, mutate 
 }
 
 func (h *handler) listHostedIndexes(ctx context.Context, p auth.Principal) ([]*PackageIndex, error) {
-	var repos []string
-	if h.deps.Catalog != nil {
-		for s, err := range h.deps.Catalog.Catalog(ctx, &storage.CatalogParameters{}) {
-			if err != nil {
-				return nil, err
-			}
-			if !strings.HasSuffix(s.Name, "/"+ModuleName) && !slices.Contains(s.ArtifactTypes, ArtifactType) {
-				continue
-			}
-			if !p.Can(s.Name, auth.ActionPull) {
-				continue
-			}
-			if h.deps.Labels != nil && h.deps.Labels.IsCached(s.Name) {
-				continue
-			}
-			repos = append(repos, s.Name)
-		}
-	} else {
-		for rName, err := range h.deps.Registry.Repositories(ctx, "") {
-			if err != nil {
-				return nil, err
-			}
-			if !strings.HasSuffix(rName, "/"+ModuleName) {
-				continue
-			}
-			if !p.Can(rName, auth.ActionPull) {
-				continue
-			}
-			if h.deps.Labels != nil && h.deps.Labels.IsCached(rName) {
-				continue
-			}
-			repos = append(repos, rName)
-		}
+	repos, err := packages.ListRepos(ctx, h.deps, p, ModuleName, ArtifactType, "", true)
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(repos)
-
 	out := make([]*PackageIndex, 0, len(repos))
 	for _, repo := range repos {
 		if idx, _, err := h.readIndex(ctx, repo); err == nil {

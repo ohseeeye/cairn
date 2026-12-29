@@ -13,10 +13,7 @@ package composer
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +31,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -267,19 +263,7 @@ func (h *handler) handleServiceIndex(w http.ResponseWriter, r *http.Request) {
 			doc["available-packages"] = avail
 		}
 	}
-	body, err := json.Marshal(doc)
-	if err != nil {
-		writeComposerError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteJSON(w, r, doc, "no-cache")
 }
 
 func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, hintVer string) {
@@ -430,13 +414,8 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, 
 		writeComposerError(w, http.StatusInternalServerError, "failed to encode metadata")
 		return
 	}
-	metaSum := sha256.Sum256(cleanMeta)
-	metaDesc := oci.Descriptor{
-		MediaType: MediaTypeMeta,
-		Digest:    oci.Digest("sha256:" + hex.EncodeToString(metaSum[:])),
-		Size:      int64(len(cleanMeta)),
-	}
-	if _, err := h.deps.Registry.PushBlob(r.Context(), repo, metaDesc, bytes.NewReader(cleanMeta)); err != nil {
+	metaDesc, err := packages.PushBytesBlob(r.Context(), h.deps.Registry, repo, MediaTypeMeta, cleanMeta)
+	if err != nil {
 		writeComposerError(w, http.StatusInternalServerError, "failed to store metadata")
 		return
 	}
@@ -445,28 +424,13 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, 
 	zipLayer.Annotations = map[string]string{
 		"org.opencontainers.image.title": zipFilename(pkgName, version),
 	}
-	verManifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &metaDesc,
-		Layers:        []oci.Descriptor{zipLayer},
-		Annotations: map[string]string{
-			AnnotationPackage:                      pkgName,
-			AnnotationVersion:                      version,
-			"org.opencontainers.image.title":       pkgName,
-			"org.opencontainers.image.version":     version,
-			"org.opencontainers.image.description": descStr,
-		},
-	}
-	verManifestBytes, err := json.Marshal(verManifest)
-	if err != nil {
-		writeComposerError(w, http.StatusInternalServerError, "failed to encode version manifest")
-		return
-	}
-	if _, err := h.deps.Registry.PushManifest(r.Context(), repo, verManifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{packages.EncodeTag(version)},
-	}); err != nil {
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, packages.EncodeTag(version), ArtifactType, &metaDesc, []oci.Descriptor{zipLayer}, map[string]string{
+		AnnotationPackage:                      pkgName,
+		AnnotationVersion:                      version,
+		"org.opencontainers.image.title":       pkgName,
+		"org.opencontainers.image.version":     version,
+		"org.opencontainers.image.description": descStr,
+	}, ""); err != nil {
 		writeComposerError(w, http.StatusInternalServerError, "failed to commit version manifest")
 		return
 	}
@@ -592,19 +556,7 @@ func (h *handler) handleMetadata(w http.ResponseWriter, r *http.Request, tail st
 			pkgName: list,
 		},
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		writeComposerError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteJSON(w, r, payload, "no-cache")
 }
 
 func (h *handler) handleDistDownload(w http.ResponseWriter, r *http.Request, tail string) {
@@ -661,50 +613,22 @@ func (h *handler) handleDistDownload(w http.ResponseWriter, r *http.Request, tai
 }
 
 func (h *handler) tryServeZip(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo, pkgName, version string) (bool, error) {
-	mr, err := reg.GetTag(r.Context(), repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(r.Context(), reg, repo, packages.EncodeTag(version))
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return false, nil
 		}
 		return false, err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return false, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(raw, &m); err != nil || len(m.Layers) == 0 {
+	if len(m.Layers) == 0 {
 		return false, nil
 	}
-	zipDesc := m.Layers[0]
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		if redirected, target, err := rd.Redirect(r, zipDesc, repo); err == nil && redirected && target != "" {
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-			return true, nil
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, zipDesc.Digest)
-	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipFilename(pkgName, version)))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	if zipDesc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(zipDesc.Size, 10))
-	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return true, nil
-	}
-	_, _ = io.Copy(w, br)
-	return true, nil
+	return packages.ServeBlob(w, r, reg, repo, m.Layers[0], packages.ServeBlobOptions{
+		ContentType:  "application/zip",
+		CacheControl: "public, max-age=31536000, immutable",
+		Filename:     zipFilename(pkgName, version),
+		Attachment:   true,
+	})
 }
 
 func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rawPkg, rawVer string) {

@@ -2,12 +2,9 @@ package nuget
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,7 +12,6 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 type upstreamService struct {
@@ -30,12 +26,7 @@ func matchUpstreamNuGet(upstreams []*packages.Upstream, lowerID string) *package
 }
 
 func versionCacheTag(lowerVer string) string {
-	encoded := packages.EncodeTag(lowerVer)
-	if ociref.IsValidTag(encoded) && len(encoded) <= 128 {
-		return encoded
-	}
-	sum := sha256.Sum256([]byte(lowerVer))
-	return "nupkg-" + hex.EncodeToString(sum[:16])
+	return packages.EncodeCacheTag("nupkg", lowerVer)
 }
 
 func (h *handler) fetchUpstreamService(ctx context.Context, u *packages.Upstream) (*upstreamService, error) {
@@ -155,21 +146,12 @@ func (h *handler) serveCachedArtifact(w http.ResponseWriter, r *http.Request, ca
 }
 
 func loadCachedPackageDescs(ctx context.Context, reg oci.Registry, repo, tag string) (oci.Descriptor, oci.Descriptor, string, bool, error) {
-	mr, err := reg.GetTag(ctx, repo, tag)
+	m, _, err := packages.ReadManifest(ctx, reg, repo, tag)
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return oci.Descriptor{}, oci.Descriptor{}, "", false, nil
 		}
 		return oci.Descriptor{}, oci.Descriptor{}, "", false, err
-	}
-	data, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, oci.Descriptor{}, "", false, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return oci.Descriptor{}, oci.Descriptor{}, "", false, nil
 	}
 	var nupkgDesc, nuspecDesc oci.Descriptor
 	for _, layer := range m.Layers {
@@ -203,7 +185,11 @@ func (h *handler) fillPackageFromUpstream(ctx context.Context, u *packages.Upstr
 		url.PathEscape(lowerID),
 		url.PathEscape(lowerVer),
 	)
-	streamed, err := streamUpstreamNupkg(ctx, u, targetURL, repo, maxNupkgBytes)
+	streamed, err := packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
+		MaxBytes:    maxNupkgBytes,
+		MediaType:   MediaTypeNupkg,
+		RejectEmpty: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -231,27 +217,13 @@ func (h *handler) fillPackageFromUpstream(ctx context.Context, u *packages.Upstr
 		"org.opencontainers.image.title": lowerID + ".nuspec",
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{nupkgDesc, nuspecDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   meta.ID,
-			"org.opencontainers.image.version": meta.Version,
-			"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
-			AnnotationID:                       meta.ID,
-			AnnotationVersion:                  meta.Version,
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	_, err = u.Cache.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	})
+	_, err = packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{nupkgDesc, nuspecDesc}, map[string]string{
+		"org.opencontainers.image.title":   meta.ID,
+		"org.opencontainers.image.version": meta.Version,
+		"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
+		AnnotationID:                       meta.ID,
+		AnnotationVersion:                  meta.Version,
+	}, "")
 	return err
 }
 
@@ -276,14 +248,7 @@ func (h *handler) handleUpstreamRegistration(w http.ResponseWriter, r *http.Requ
 	// downloads hit Cairn's flat-container cache.
 	base := packages.ExternalBaseURL(r, h.deps.ExternalURL) + h.deps.MountPrefix
 	rewritten := rewriteRegistrationJSON(raw, svc.PackageBaseAddress, svc.RegistrationsBaseURL, base)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(rewritten)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(rewritten)
+	packages.WriteBytes(w, r, "application/json", "no-cache", rewritten)
 }
 
 func rewriteRegistrationJSON(raw []byte, upstreamFlat, upstreamReg, cairnBase string) []byte {
@@ -320,14 +285,6 @@ func rewriteNode(node any, upstreamFlat, upstreamReg, cairnFlat, cairnReg string
 			rewriteNode(elem, upstreamFlat, upstreamReg, cairnFlat, cairnReg)
 		}
 	}
-}
-
-func streamUpstreamNupkg(ctx context.Context, u *packages.Upstream, targetURL, repo string, maxBytes int64) (packages.StreamedBlob, error) {
-	return packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
-		MaxBytes:    maxBytes,
-		MediaType:   MediaTypeNupkg,
-		RejectEmpty: true,
-	})
 }
 
 func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {

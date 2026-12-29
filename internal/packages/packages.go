@@ -5,6 +5,8 @@ package packages
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ocidigest"
+	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 // MountRoot is the URL path prefix under which composable package modules are
@@ -126,6 +129,18 @@ func DecodeTag(tag string) string {
 	}
 	s := strings.ReplaceAll(tag, "_2b_", "+")
 	return strings.ReplaceAll(s, "_5f_", "_")
+}
+
+// EncodeCacheTag encodes raw into a valid OCI tag, falling back to a stable
+// SHA-256 hash prefixed with prefix+"-" when the encoded value is invalid or
+// exceeds OCI's 128-character tag limit.
+func EncodeCacheTag(prefix, raw string) string {
+	encoded := EncodeTag(raw)
+	if ociref.IsValidTag(encoded) && len(encoded) <= 128 {
+		return encoded
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return prefix + "-" + hex.EncodeToString(sum[:16])
 }
 
 // SanitizeOCISegment converts an arbitrary lowercase package identifier segment

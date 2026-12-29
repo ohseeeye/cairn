@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -91,18 +90,9 @@ type pkgFilesPageData struct {
 }
 
 func (h *handler) loadPackageArchive(ctx context.Context, eco, repo, version, requestedFile string) (*packageArchive, error) {
-	mr, err := h.scopedReg.GetTag(ctx, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.EncodeTag(version))
 	if err != nil {
 		return nil, err
-	}
-	manifestBytes, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &m); err != nil {
-		return nil, oci.ErrManifestInvalid
 	}
 
 	layer, ok := selectArchiveLayer(eco, m.Layers, requestedFile)

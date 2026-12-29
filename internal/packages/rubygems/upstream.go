@@ -2,10 +2,7 @@ package rubygems
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/packages"
@@ -68,14 +65,7 @@ func (h *handler) handleUpstreamPassthrough(w http.ResponseWriter, r *http.Reque
 		h.writeUpstreamError(w, r, u.Name, "passthrough", relPath, err)
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(raw)
+	packages.WriteBytes(w, r, contentType, "no-cache", raw)
 }
 
 func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *packages.Upstream, gemName, repo, fullVer, filename string) {
@@ -96,24 +86,7 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 		if existing, ok := findCachedGemLayer(ctx, u.Cache, repo, fullVer); ok {
 			return existing, nil
 		}
-		targetURL := u.URL + "/gems/" + filename
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		resp, err := u.Client.Do(req)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return oci.Descriptor{}, packages.ErrUpstreamNotFound
-		}
-		if resp.StatusCode != http.StatusOK {
-			return oci.Descriptor{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-		}
-
-		streamed, err := packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		streamed, err := packages.StreamUpstreamBlob(ctx, u, u.URL+"/gems/"+filename, repo, packages.StreamOptions{
 			MaxBytes:    maxGemBytes,
 			MediaType:   MediaTypeGem,
 			RejectEmpty: true,
@@ -155,17 +128,8 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 }
 
 func findCachedGemLayer(ctx context.Context, reg oci.Registry, repo, fullVer string) (oci.Descriptor, bool) {
-	mr, err := reg.GetTag(ctx, repo, packages.EncodeTag(fullVer))
-	if err != nil {
-		return oci.Descriptor{}, false
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, false
-	}
-	var m oci.IndexOrManifest
-	if json.Unmarshal(raw, &m) != nil || len(m.Layers) == 0 {
+	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeTag(fullVer))
+	if err != nil || len(m.Layers) == 0 {
 		return oci.Descriptor{}, false
 	}
 	return m.Layers[0], true

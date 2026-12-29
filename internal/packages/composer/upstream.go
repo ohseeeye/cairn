@@ -1,14 +1,10 @@
 package composer
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/packages"
@@ -38,14 +34,7 @@ func (h *handler) handleUpstreamMetadata(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(rewritten)
+	packages.WriteBytes(w, r, "application/json", "no-cache", rewritten)
 }
 
 func (h *handler) rewriteUpstreamMetadata(upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
@@ -145,23 +134,7 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 		if desc, err := u.Cache.ResolveTag(ctx, repo, tag); err == nil {
 			return desc, nil
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, distInfo.URL, nil)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		resp, err := u.Client.Do(req)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return oci.Descriptor{}, packages.ErrUpstreamNotFound
-		}
-		if resp.StatusCode != http.StatusOK {
-			return oci.Descriptor{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: distInfo.URL}
-		}
-
-		streamed, err := packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		streamed, err := packages.StreamUpstreamBlob(ctx, u, distInfo.URL, repo, packages.StreamOptions{
 			MaxBytes:    maxZipBytes,
 			MediaType:   MediaTypeZip,
 			RejectEmpty: true,
@@ -184,13 +157,8 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 				"shasum": gotSHA1,
 			},
 		})
-		metaSum := sha256.Sum256(metaBytes)
-		metaDesc := oci.Descriptor{
-			MediaType: MediaTypeMeta,
-			Digest:    oci.Digest("sha256:" + hex.EncodeToString(metaSum[:])),
-			Size:      int64(len(metaBytes)),
-		}
-		if _, err := u.Cache.PushBlob(ctx, repo, metaDesc, bytes.NewReader(metaBytes)); err != nil {
+		metaDesc, err := packages.PushBytesBlob(ctx, u.Cache, repo, MediaTypeMeta, metaBytes)
+		if err != nil {
 			return oci.Descriptor{}, err
 		}
 		zipLayer := streamed.Descriptor
@@ -198,26 +166,12 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 		zipLayer.Annotations = map[string]string{
 			"org.opencontainers.image.title": zipFilename(pkgName, version),
 		}
-		m := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &metaDesc,
-			Layers:        []oci.Descriptor{zipLayer},
-			Annotations: map[string]string{
-				AnnotationPackage:                  pkgName,
-				AnnotationVersion:                  version,
-				"org.opencontainers.image.title":   pkgName,
-				"org.opencontainers.image.version": version,
-			},
-		}
-		mBytes, err := json.Marshal(m)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		td, err := u.Cache.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-			Tags: []string{tag},
-		})
+		td, err := packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &metaDesc, []oci.Descriptor{zipLayer}, map[string]string{
+			AnnotationPackage:                  pkgName,
+			AnnotationVersion:                  version,
+			"org.opencontainers.image.title":   pkgName,
+			"org.opencontainers.image.version": version,
+		}, "")
 		return td.Descriptor, err
 	})
 	if err != nil {

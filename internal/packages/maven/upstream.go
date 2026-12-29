@@ -3,8 +3,6 @@ package maven
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 
@@ -81,24 +79,7 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 		if existing, ok := findCachedLayer(ctx, u.Cache, repo, pp.version, pp.filename); ok {
 			return existing, nil
 		}
-		targetURL := u.URL + "/" + pp.rawRel
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		resp, err := u.Client.Do(req)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return oci.Descriptor{}, packages.ErrUpstreamNotFound
-		}
-		if resp.StatusCode != http.StatusOK {
-			return oci.Descriptor{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-		}
-
-		streamed, err := packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		streamed, err := packages.StreamUpstreamBlob(ctx, u, u.URL+"/"+pp.rawRel, repo, packages.StreamOptions{
 			MaxBytes:      maxArtifactBytes,
 			MediaType:     layerMediaType(pp.filename),
 			ComputeMD5:    true,
@@ -132,17 +113,8 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 }
 
 func findCachedLayer(ctx context.Context, reg oci.Registry, repo, version, filename string) (oci.Descriptor, bool) {
-	mr, err := reg.GetTag(ctx, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeTag(version))
 	if err != nil {
-		return oci.Descriptor{}, false
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, false
-	}
-	var m oci.IndexOrManifest
-	if json.Unmarshal(raw, &m) != nil {
 		return oci.Descriptor{}, false
 	}
 	for _, l := range m.Layers {

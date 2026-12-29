@@ -16,20 +16,33 @@ import (
 
 // ServeBlobOptions controls response headers for [ServeBlob].
 type ServeBlobOptions struct {
-	ContentType  string
-	CacheControl string
-	Filename     string // optional; sets Content-Disposition attachment when Attachment is true
-	Attachment   bool
+	ContentType          string
+	CacheControl         string
+	ETag                 string
+	Filename             string // optional; sets Content-Disposition attachment when Attachment is true
+	Attachment           bool
+	SkipRedirect         bool
+	RedirectCacheControl string
 }
 
 // ServeBlob serves a single OCI blob to an HTTP client, honoring presigned S3
 // redirects when reg implements [ociserver.Redirecter]. Returns (false, nil)
 // when the blob or repository does not exist.
 func ServeBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, opts ServeBlobOptions) (bool, error) {
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		if redirected, target, err := rd.Redirect(r, desc, repo); err == nil && redirected && target != "" {
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-			return true, nil
+	if opts.ETag != "" {
+		w.Header().Set("ETag", strconv.Quote(opts.ETag))
+	}
+	if !opts.SkipRedirect {
+		if rd, ok := reg.(ociserver.Redirecter); ok {
+			if redirected, target, err := rd.Redirect(r, desc, repo); err == nil && redirected && target != "" {
+				if opts.RedirectCacheControl != "" {
+					w.Header().Set("Cache-Control", opts.RedirectCacheControl)
+				} else if opts.CacheControl != "" {
+					w.Header().Set("Cache-Control", opts.CacheControl)
+				}
+				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+				return true, nil
+			}
 		}
 	}
 	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
@@ -52,7 +65,9 @@ func ServeBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo st
 	if opts.CacheControl != "" {
 		w.Header().Set("Cache-Control", opts.CacheControl)
 	}
-	if desc.Size > 0 {
+	if size := br.Descriptor().Size; size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	} else if desc.Size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
 	}
 	if r.Method == http.MethodHead {
@@ -148,9 +163,12 @@ func WriteUpstreamError(
 	}
 }
 
-// WriteText writes a UTF-8 plain-text response with Content-Length and HEAD handling.
-func WriteText(w http.ResponseWriter, r *http.Request, body, cacheControl string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+// WriteBytes writes raw bytes with Content-Type, optional Cache-Control,
+// Content-Length, and HEAD handling.
+func WriteBytes(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, body []byte) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
 	if cacheControl != "" {
 		w.Header().Set("Cache-Control", cacheControl)
 	}
@@ -159,7 +177,12 @@ func WriteText(w http.ResponseWriter, r *http.Request, body, cacheControl string
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	_, _ = io.WriteString(w, body)
+	_, _ = w.Write(body)
+}
+
+// WriteText writes a UTF-8 plain-text response with Content-Length and HEAD handling.
+func WriteText(w http.ResponseWriter, r *http.Request, body, cacheControl string) {
+	WriteBytes(w, r, "text/plain; charset=utf-8", cacheControl, []byte(body))
 }
 
 // WriteJSON marshals v as JSON and writes it with Content-Length and HEAD handling.
@@ -169,14 +192,5 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, v any, cacheControl strin
 		http.Error(w, "marshal error", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if cacheControl != "" {
-		w.Header().Set("Cache-Control", cacheControl)
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(b)
+	WriteBytes(w, r, "application/json; charset=utf-8", cacheControl, b)
 }
