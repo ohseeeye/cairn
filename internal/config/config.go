@@ -109,16 +109,24 @@ type SQLiteStorageConfig struct {
 
 type MemoryStorageConfig struct{}
 
-// ServerConfig configures the HTTP listener and shutdown behavior. Omitting
-// server defaults to HTTP on 127.0.0.1:5000.
+// ServerConfig configures the HTTP/SSH listeners and shutdown behavior.
+// Omitting server defaults to HTTP on 127.0.0.1:5000 (SSH disabled).
 type ServerConfig struct {
 	ShutdownTimeout string            `yaml:"shutdown_timeout"`
 	ExternalURL     string            `yaml:"external_url"`
 	HTTP            *HTTPServerConfig `yaml:"http"`
+	SSH             *SSHServerConfig  `yaml:"ssh"`
 }
 
 type HTTPServerConfig struct {
 	Listen string `yaml:"listen"`
+}
+
+// SSHServerConfig configures Cairn's optional embedded Git SSH server.
+type SSHServerConfig struct {
+	Listen      string `yaml:"listen"`
+	HostKeyFile string `yaml:"host_key_file"`
+	ExternalURL string `yaml:"external_url"`
 }
 
 type Upstream struct {
@@ -167,8 +175,9 @@ func Load(filename string) (Config, error) {
 			u.PasswordFile = filepath.Join(baseDir, u.PasswordFile)
 		}
 	}
-	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
-		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
+	cfg.Auth.resolvePaths(baseDir)
+	if cfg.Server != nil && cfg.Server.SSH != nil && cfg.Server.SSH.HostKeyFile != "" && !filepath.IsAbs(cfg.Server.SSH.HostKeyFile) {
+		cfg.Server.SSH.HostKeyFile = filepath.Join(baseDir, cfg.Server.SSH.HostKeyFile)
 	}
 	if cfg.Storage != nil && cfg.Storage.S3 != nil && cfg.Storage.S3.Auth != nil && cfg.Storage.S3.Auth.Static != nil {
 		st := cfg.Storage.S3.Auth.Static
@@ -301,6 +310,16 @@ func (s ServerConfig) Validate() error {
 	if s.HTTP != nil && s.HTTP.Listen != "" {
 		if err := ValidateListenAddress(s.HTTP.Listen); err != nil {
 			return fmt.Errorf("http: %w", err)
+		}
+	}
+	if s.SSH != nil {
+		if s.SSH.Listen != "" {
+			if err := ValidateListenAddress(s.SSH.Listen); err != nil {
+				return fmt.Errorf("ssh: %w", err)
+			}
+		}
+		if s.SSH.ExternalURL != "" && strings.TrimSpace(s.SSH.ExternalURL) != s.SSH.ExternalURL {
+			return fmt.Errorf("ssh.external_url must not have leading or trailing whitespace")
 		}
 	}
 	return nil

@@ -23,7 +23,9 @@ const MountPrefix = "/git"
 type HTTPOptions struct {
 	Registry            oci.Registry
 	Auth                *auth.BasicAuthenticator
+	KeyStore            auth.KeyStore
 	ExternalURL         string
+	RequireSignedPushes bool
 	Logger              *slog.Logger
 	CompactionThreshold int
 }
@@ -47,8 +49,15 @@ func NewHTTPHandler(opts HTTPOptions) *HTTPHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	svc := NewService(store)
+	if opts.KeyStore != nil {
+		svc.KeyStore = opts.KeyStore
+	} else if opts.Auth != nil {
+		svc.KeyStore = opts.Auth
+	}
+	svc.RequireSignedPushes = opts.RequireSignedPushes
 	return &HTTPHandler{
-		service:     NewService(store),
+		service:     svc,
 		auth:        opts.Auth,
 		externalURL: opts.ExternalURL,
 		logger:      logger,

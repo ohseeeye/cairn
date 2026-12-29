@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"path/filepath"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -53,6 +54,8 @@ type UserConfig struct {
 	Username     string             `yaml:"username"`
 	PasswordHash string             `yaml:"password_hash"`
 	Permissions  []PermissionConfig `yaml:"permissions"`
+	SSHKeys      []string           `yaml:"ssh_keys"`
+	GPGKeys      []string           `yaml:"gpg_keys"`
 }
 
 type TokenConfig struct {
@@ -71,6 +74,8 @@ type ProxyAuthConfig struct {
 type ProxyUserConfig struct {
 	Username    string             `yaml:"username"`
 	Permissions []PermissionConfig `yaml:"permissions"`
+	SSHKeys     []string           `yaml:"ssh_keys"`
+	GPGKeys     []string           `yaml:"gpg_keys"`
 }
 
 type AnonymousAuthConfig struct {
@@ -171,8 +176,63 @@ func validateBasicAuth(cfg *BasicAuthConfig) error {
 		if err := auth.ValidatePermissions(toAuthPermissions(u.Permissions)); err != nil {
 			return fmt.Errorf("%s: user %q: %w", label, u.Username, err)
 		}
+		if err := validateInlineUserKeys(label, u.Username, u.SSHKeys, u.GPGKeys); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func validateInlineUserKeys(label, username string, sshKeys, gpgKeys []string) error {
+	for _, raw := range sshKeys {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("%s: user %q: ssh_keys entry must not be empty", label, username)
+		}
+		if auth.IsInlineKeyEntry(raw, false) {
+			if _, err := auth.ParseAuthorizedKeys(raw); err != nil {
+				return fmt.Errorf("%s: user %q: %w", label, username, err)
+			}
+		}
+	}
+	for _, raw := range gpgKeys {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("%s: user %q: gpg_keys entry must not be empty", label, username)
+		}
+		if auth.IsInlineKeyEntry(raw, true) {
+			if _, err := auth.ParsePGPKeys(raw); err != nil {
+				return fmt.Errorf("%s: user %q: %w", label, username, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (cfg *AuthConfig) resolvePaths(baseDir string) {
+	if cfg == nil {
+		return
+	}
+	resolveKeys := func(keys []string, isPGP bool) {
+		for i, k := range keys {
+			if strings.TrimSpace(k) != "" && !auth.IsInlineKeyEntry(k, isPGP) && !filepath.IsAbs(k) {
+				keys[i] = filepath.Join(baseDir, k)
+			}
+		}
+	}
+	if cfg.Basic != nil {
+		if cfg.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Basic.HtpasswdFile) {
+			cfg.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Basic.HtpasswdFile)
+		}
+		for i := range cfg.Basic.Users {
+			resolveKeys(cfg.Basic.Users[i].SSHKeys, false)
+			resolveKeys(cfg.Basic.Users[i].GPGKeys, true)
+		}
+	}
+	if cfg.Proxy != nil {
+		for i := range cfg.Proxy.Users {
+			resolveKeys(cfg.Proxy.Users[i].SSHKeys, false)
+			resolveKeys(cfg.Proxy.Users[i].GPGKeys, true)
+		}
+	}
 }
 
 func validateProxyAuth(cfg *ProxyAuthConfig) error {
@@ -202,6 +262,9 @@ func validateProxyAuth(cfg *ProxyAuthConfig) error {
 		seen[u.Username] = true
 		if err := auth.ValidatePermissions(toAuthPermissions(u.Permissions)); err != nil {
 			return fmt.Errorf("%s: user %q: %w", label, u.Username, err)
+		}
+		if err := validateInlineUserKeys(label, u.Username, u.SSHKeys, u.GPGKeys); err != nil {
+			return err
 		}
 	}
 	if err := auth.ValidatePermissions(toAuthPermissions(cfg.DefaultPermissions)); err != nil {
@@ -237,6 +300,8 @@ func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 				Username:     u.Username,
 				PasswordHash: u.PasswordHash,
 				Permissions:  toAuthPermissions(u.Permissions),
+				SSHKeys:      append([]string(nil), u.SSHKeys...),
+				GPGKeys:      append([]string(nil), u.GPGKeys...),
 			})
 		}
 	}
@@ -263,6 +328,8 @@ func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 			proxyUsers = append(proxyUsers, auth.ProxyUser{
 				Username:    u.Username,
 				Permissions: toAuthPermissions(u.Permissions),
+				SSHKeys:     append([]string(nil), u.SSHKeys...),
+				GPGKeys:     append([]string(nil), u.GPGKeys...),
 			})
 		}
 		proxyOpts = &auth.ProxyAuthOptions{

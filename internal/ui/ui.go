@@ -50,29 +50,35 @@ type UpstreamStatus struct {
 
 // StatusInfo supplies read-only runtime metadata displayed on /status.
 type StatusInfo struct {
-	Storage       string
-	AuthMode      string
-	AnonymousPull bool
-	AllowManage   bool
-	ExternalURL   string
-	Ecosystems    []EcosystemStatus
-	OCIUpstreams  []UpstreamStatus
+	Storage             string
+	AuthMode            string
+	AnonymousPull       bool
+	AllowManage         bool
+	ExternalURL         string
+	SSHListen           string
+	SSHExternalURL      string
+	RequireSignedPushes bool
+	Ecosystems          []EcosystemStatus
+	OCIUpstreams        []UpstreamStatus
 }
 
 // Options configures Cairn's forge web interface.
 type Options struct {
-	Registry     oci.Registry
-	Catalog      storage.CatalogSearch
-	Manifests    storage.ManifestSearch
-	Labels       *storage.CachedLabelStore
-	Auth         *auth.BasicAuthenticator
-	GCRunner     *storage.GCRunner
-	MirrorRunner *mirror.OCIRunner
-	AllowManage  bool
-	SessionTTL   time.Duration
-	ExternalURL  string
-	LogoSVG      []byte
-	Status       StatusInfo
+	Registry       oci.Registry
+	Catalog        storage.CatalogSearch
+	Manifests      storage.ManifestSearch
+	Labels         *storage.CachedLabelStore
+	Auth           *auth.BasicAuthenticator
+	KeyStore       auth.KeyStore
+	GCRunner       *storage.GCRunner
+	MirrorRunner   *mirror.OCIRunner
+	AllowManage    bool
+	SessionTTL     time.Duration
+	ExternalURL    string
+	SSHListen      string
+	SSHExternalURL string
+	LogoSVG        []byte
+	Status         StatusInfo
 }
 
 type handler struct {
@@ -94,6 +100,9 @@ func New(opts Options) (http.Handler, error) {
 	scoped := opts.Registry
 	if opts.Auth != nil {
 		scoped = opts.Auth.ScopeRegistry(opts.Registry)
+	}
+	if opts.KeyStore == nil && opts.Auth != nil {
+		opts.KeyStore = opts.Auth
 	}
 	return &handler{
 		opts:      opts,

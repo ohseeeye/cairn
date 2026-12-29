@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/ohseeeye/cairn/internal/auth"
 )
 
 const (
@@ -24,8 +26,10 @@ const (
 // (Smart Protocol v1 and v2 upload-pack + v1 receive-pack) backed by an OCI
 // [Store]. Both Smart HTTP and future SSH transports delegate directly to it.
 type Service struct {
-	Store *Store
-	Agent string
+	Store               *Store
+	Agent               string
+	KeyStore            auth.KeyStore
+	RequireSignedPushes bool
 }
 
 // NewService creates a Git protocol service backed by store.
@@ -781,6 +785,34 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		return writeReport(err.Error(), failAll(cmds, "missing objects"))
 	}
 
+	// Optional signed-push enforcement: require every pushed branch/tag tip to
+	// carry a verified SSHSIG or OpenPGP signature from a registered Cairn user.
+	sigErrors := make(map[int]string)
+	if s.RequireSignedPushes {
+		for i, c := range cmds {
+			if c.NewOID == zeroOIDHex {
+				continue
+			}
+			h := plumbing.NewHash(c.NewOID)
+			var info SignatureInfo
+			if tag, err := object.GetTag(combinedStore, h); err == nil {
+				info = VerifyTagSignature(ctx, tag, s.KeyStore)
+			} else if commit, err := object.GetCommit(combinedStore, h); err == nil {
+				info = VerifyCommitSignature(ctx, commit, s.KeyStore)
+			} else {
+				sigErrors[i] = "pushed object must be a signed commit or annotated tag"
+				continue
+			}
+			if info.Status != SigStatusVerified {
+				reason := "commit must have a verified signature"
+				if info.Reason != "" {
+					reason += ": " + info.Reason
+				}
+				sigErrors[i] = reason
+			}
+		}
+	}
+
 	// Apply ref updates via OCI CAS on _refs.
 	var results []refResult
 	errAtomicAbort := errors.New("atomic abort")
@@ -795,6 +827,11 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 			results[i].RefName = c.RefName
 			if err := validateRefName(c.RefName); err != nil {
 				results[i].Err = err.Error()
+				anyFailed = true
+				continue
+			}
+			if msg := sigErrors[i]; msg != "" {
+				results[i].Err = msg
 				anyFailed = true
 				continue
 			}

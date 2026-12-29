@@ -1,15 +1,19 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestAuthorizerDisabledWhenOmitted(t *testing.T) {
@@ -367,5 +371,66 @@ auth:
 	}
 	if _, status := a.AuthorizeAction(req, "private-demo/app", auth.ActionPull); status != http.StatusUnauthorized {
 		t.Fatalf("anon private pull = %d; want 401", status)
+	}
+}
+
+func TestSSHServerAndUserKeysConfigYAML(t *testing.T) {
+	pubRaw, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(pubRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " alice@laptop"
+
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "alice.pub"), pubLine+"\n")
+	cfgPath := filepath.Join(dir, "cairn.yaml")
+	writeFile(t, cfgPath, `version: 1
+server:
+  ssh:
+    listen: ":2222"
+    host_key_file: "host.pem"
+    external_url: "ssh://git@cairn.tail4581.ts.net:2222"
+packages:
+  git:
+    require_signed_pushes: true
+auth:
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs: ["127.0.0.1/32"]
+    users:
+      - username: alice@example.com
+        ssh_keys:
+          - "alice.pub"
+`)
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server == nil || cfg.Server.SSH == nil || cfg.Server.SSH.Listen != ":2222" {
+		t.Fatalf("unexpected server.ssh config: %+v", cfg.Server)
+	}
+	if cfg.Server.SSH.HostKeyFile != filepath.Join(dir, "host.pem") {
+		t.Fatalf("HostKeyFile = %q; want relative path resolved", cfg.Server.SSH.HostKeyFile)
+	}
+	if cfg.Packages == nil || cfg.Packages.Git == nil || !cfg.Packages.Git.RequireSignedPushes {
+		t.Fatalf("expected packages.git.require_signed_pushes=true")
+	}
+
+	a, err := cfg.BasicAuthenticator()
+	if err != nil {
+		t.Fatalf("BasicAuthenticator: %v", err)
+	}
+	p, ok := a.AuthenticateSSHKey(t.Context(), pub)
+	if !ok || p.Username != "alice@example.com" || !p.FullAccess {
+		t.Fatalf("AuthenticateSSHKey = (%+v, %v); want alice@example.com full access", p, ok)
+	}
+	owner, ok := a.LookupSSHSigner(t.Context(), pub)
+	if !ok || owner != "alice@example.com" {
+		t.Fatalf("LookupSSHSigner = (%q, %v); want alice@example.com", owner, ok)
 	}
 }
