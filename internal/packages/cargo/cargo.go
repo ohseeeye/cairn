@@ -960,93 +960,32 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*crateIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[crateIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt cargo _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx crateIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, crateName string, mutate func(*crateIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &crateIndex{Name: crateName}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationCrate:                  idx.Name,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if idx.MaxVersion != "" {
-			ann["org.opencontainers.image.version"] = idx.MaxVersion
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to cargo crate index")
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[crateIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *crateIndex { return &crateIndex{Name: crateName} },
+		Annotate: func(idx *crateIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationCrate:                  idx.Name,
+			}
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if idx.MaxVersion != "" {
+				ann["org.opencontainers.image.version"] = idx.MaxVersion
+			}
+			return ann
+		},
+	}, mutate)
 }

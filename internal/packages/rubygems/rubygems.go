@@ -37,7 +37,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -63,7 +62,6 @@ const (
 	indexTag      = "_index"
 	maxGemBytes   = 256 << 20 // 256 MiB
 	maxIndexBytes = 32 << 20  // 32 MiB (rubygems.org /versions is ~18 MiB)
-	maxCASRetries = 10
 )
 
 var validGemNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -872,92 +870,27 @@ func pushVersionManifest(ctx context.Context, reg oci.Registry, repo string, met
 }
 
 func (h *handler) readIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		return nil, "", err
-	}
-	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(raw, &m); err != nil || m.Config == nil {
-		return nil, "", oci.ErrManifestInvalid
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, repo, m.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, 16<<20))
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx PackageIndex
-	if err := json.Unmarshal(cfgRaw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, desc.Digest, nil
+	return packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, gemName string, mutate func(*PackageIndex)) error {
-	var lastErr error
-	for range maxCASRetries {
-		idx, prevDigest, err := h.readIndex(ctx, repo)
-		if err != nil {
-			if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-				idx = &PackageIndex{Name: gemName}
-				prevDigest = ""
-			} else {
-				return err
-			}
-		}
-		mutate(idx)
-		cfgBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgSum := sha256.Sum256(cfgBytes)
-		cfgDesc := oci.Descriptor{
-			MediaType: MediaTypeIndex,
-			Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
-			Size:      int64(len(cfgBytes)),
-		}
-		if _, err := h.deps.Registry.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
-			return err
-		}
-		m := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Annotations: map[string]string{
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[PackageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		Init:            func() *PackageIndex { return &PackageIndex{Name: gemName} },
+		Annotate: func(idx *PackageIndex) map[string]string {
+			return map[string]string{
 				AnnotationGem:                          idx.Name,
 				"org.opencontainers.image.title":       idx.Name,
 				"org.opencontainers.image.version":     idx.Latest,
 				"org.opencontainers.image.description": firstNonEmpty(idx.Summary, idx.Description),
-			},
-		}
-		mBytes, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := h.deps.Registry.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
-				lastErr = err
-				continue
 			}
-			return err
-		}
+		},
+	}, func(idx *PackageIndex) error {
+		mutate(idx)
 		return nil
-	}
-	return fmt.Errorf("index CAS conflict after %d retries: %w", maxCASRetries, lastErr)
+	})
 }
 
 func (h *handler) listHostedIndexes(ctx context.Context, p auth.Principal) ([]*PackageIndex, error) {
@@ -1032,60 +965,20 @@ func recomputeLatest(idx *PackageIndex) {
 }
 
 func serveGemBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, filename string) (bool, error) {
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		if redirected, target, err := rd.Redirect(r, desc, repo); err == nil && redirected && target != "" {
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-			return true, nil
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
-	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	if desc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
-	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return true, nil
-	}
-	_, _ = io.Copy(w, br)
-	return true, nil
+	return packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  "application/octet-stream",
+		CacheControl: "public, max-age=31536000, immutable",
+		Filename:     filename,
+		Attachment:   true,
+	})
 }
 
 func writeText(w http.ResponseWriter, r *http.Request, body, cacheControl string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.WriteString(w, body)
+	packages.WriteText(w, r, body, cacheControl)
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, "marshal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(b)
+	packages.WriteJSON(w, r, v, "no-cache")
 }
 
 func firstNonEmpty(vals ...string) string {

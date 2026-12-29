@@ -539,100 +539,41 @@ func cloneMap(in map[string]any) map[string]any {
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*packageIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[packageIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt npm _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx packageIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, pkgName string, mutate func(*packageIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &packageIndex{
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[packageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init: func() *packageIndex {
+			return &packageIndex{
 				Name:     pkgName,
 				DistTags: make(map[string]string),
 				Time:     make(map[string]string),
 				Versions: make(map[string]indexedVersionEntry),
 			}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": pkgName,
-			AnnotationPackage:                pkgName,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if latest := idx.DistTags["latest"]; latest != "" {
-			ann["org.opencontainers.image.version"] = latest
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to npm package index")
+		},
+		Annotate: func(idx *packageIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": pkgName,
+				AnnotationPackage:                pkgName,
+			}
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if latest := idx.DistTags["latest"]; latest != "" {
+				ann["org.opencontainers.image.version"] = latest
+			}
+			return ann
+		},
+	}, mutate)
 }
 
 func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, pkgName string) {

@@ -1264,95 +1264,34 @@ func (h *handler) handleSourceDelete(w http.ResponseWriter, r *http.Request, dis
 }
 
 func (h *handler) loadPackageIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", errors.New("corrupt apt package _index manifest")
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	raw, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx PackageIndex
-	if err := json.Unmarshal(raw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updatePackageIndex(ctx context.Context, repo, pkgName string, mutate func(*PackageIndex) error) error {
-	for range maxCASRetries {
-		idx, curDigest, err := h.loadPackageIndex(ctx, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &PackageIndex{Name: pkgName}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		raw, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, raw)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationPackage:                idx.Name,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if idx.Latest != "" {
-			ann["org.opencontainers.image.version"] = idx.Latest
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if curDigest != "" {
-			params.IfMatch = strconv.Quote(curDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if curDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to apt package index")
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[PackageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *PackageIndex { return &PackageIndex{Name: pkgName} },
+		Annotate: func(idx *PackageIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationPackage:                idx.Name,
+			}
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if idx.Latest != "" {
+				ann["org.opencontainers.image.version"] = idx.Latest
+			}
+			return ann
+		},
+	}, mutate)
 }
 
 func (h *handler) loadDistIndex(ctx context.Context, distRepo string) (*DistIndex, oci.Digest, error) {

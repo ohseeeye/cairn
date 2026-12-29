@@ -787,98 +787,34 @@ func (h *handler) updateReleaseManifest(ctx context.Context, repo, tag string, m
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*projectIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[projectIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt pypi _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx projectIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, displayName, norm string, mutate func(*projectIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &projectIndex{
-				Name:       displayName,
-				Normalized: norm,
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[projectIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *projectIndex { return &projectIndex{Name: displayName, Normalized: norm} },
+		Annotate: func(idx *projectIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationProject:                norm,
 			}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationProject:                norm,
-		}
-		if idx.Summary != "" {
-			ann["org.opencontainers.image.description"] = idx.Summary
-		}
-		if idx.LatestVersion != "" {
-			ann["org.opencontainers.image.version"] = idx.LatestVersion
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to pypi project index")
+			if idx.Summary != "" {
+				ann["org.opencontainers.image.description"] = idx.Summary
+			}
+			if idx.LatestVersion != "" {
+				ann["org.opencontainers.image.version"] = idx.LatestVersion
+			}
+			return ann
+		},
+	}, mutate)
 }
 
 func (h *handler) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {

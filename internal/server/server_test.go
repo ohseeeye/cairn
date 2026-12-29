@@ -7,14 +7,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	cairnui "github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/oci/ociui"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -376,9 +377,13 @@ func TestHandlerUIRoutingAndAuth(t *testing.T) {
 	}
 
 	backend := ocimem.New()
-	ui := ociui.NewWithOptions(backend, &ociui.Options{
-		Authenticate: authenticator.VerifyCredentials,
+	ui, err := cairnui.New(cairnui.Options{
+		Registry: backend,
+		Auth:     authenticator,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler, err := newHandler(backend, &Options{
 		Authorizer: authenticator,
 		UIHandler:  ui,
@@ -390,7 +395,7 @@ func TestHandlerUIRoutingAndAuth(t *testing.T) {
 	// Unauthenticated UI root redirects to /_login instead of exposing catalog.
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_login" {
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/_login") {
 		t.Fatalf("GET / without session: code=%d location=%q; want 303 /_login", rec.Code, rec.Header().Get("Location"))
 	}
 

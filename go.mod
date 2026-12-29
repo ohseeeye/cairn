@@ -10,7 +10,6 @@ require (
 	github.com/klauspost/compress v1.20.3
 	github.com/ohseeeye/oci v0.2.8
 	github.com/ohseeeye/oci/ocis3 v0.0.4
-	github.com/ohseeeye/oci/ociui v0.0.1
 	github.com/ohseeeye/pail-go v0.2.0
 	github.com/ulikunitz/xz v0.5.12
 	github.com/yuin/goldmark v1.8.7
@@ -24,8 +23,6 @@ require (
 require (
 	github.com/cloudflare/circl v1.6.1 // indirect
 	github.com/cyphar/filepath-securejoin v0.4.1 // indirect
-	github.com/digitorus/pkcs7 v0.0.0-20230818184609-3a137a874352 // indirect
-	github.com/digitorus/timestamp v0.0.0-20231217203849-220c5c2851b7 // indirect
 	github.com/dlclark/regexp2/v2 v2.2.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect

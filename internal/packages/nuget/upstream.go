@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ohseeeye/cairn/internal/config"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
@@ -27,30 +26,7 @@ type upstreamService struct {
 // matchUpstreamNuGet matches lowerID against upstreams case-insensitively so
 // PascalCase patterns like "MyCorp.*" work naturally alongside "mycorp.*".
 func matchUpstreamNuGet(upstreams []*packages.Upstream, lowerID string) *packages.Upstream {
-	for _, u := range upstreams {
-		if u == nil {
-			continue
-		}
-		excluded := false
-		for _, pat := range u.Exclude {
-			if config.MatchRepository(strings.ToLower(pat), lowerID) {
-				excluded = true
-				break
-			}
-		}
-		if excluded {
-			continue
-		}
-		if len(u.Match) == 0 {
-			return u
-		}
-		for _, pat := range u.Match {
-			if config.MatchRepository(strings.ToLower(pat), lowerID) {
-				return u
-			}
-		}
-	}
-	return nil
+	return packages.MatchUpstreamFold(upstreams, lowerID)
 }
 
 func versionCacheTag(lowerVer string) string {
@@ -347,22 +323,7 @@ func rewriteNode(node any, upstreamFlat, upstreamReg, cairnFlat, cairnReg string
 }
 
 func streamUpstreamNupkg(ctx context.Context, u *packages.Upstream, targetURL, repo string, maxBytes int64) (packages.StreamedBlob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+	return packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
 		MaxBytes:    maxBytes,
 		MediaType:   MediaTypeNupkg,
 		RejectEmpty: true,
@@ -370,39 +331,9 @@ func streamUpstreamNupkg(ctx context.Context, u *packages.Upstream, targetURL, r
 }
 
 func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return nil, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("upstream response from %s exceeds %d bytes", targetURL, maxBytes)
-	}
-	return data, nil
+	return packages.FetchUpstreamBytes(ctx, u, targetURL, maxBytes, "")
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {
-	if errors.Is(err, packages.ErrUpstreamNotFound) {
-		http.NotFound(w, r)
-		return
-	}
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	h.deps.Logger.WarnContext(r.Context(), "nuget: upstream request failed", "upstream", upstreamName, "op", op, "target", target, "error", err)
-	http.Error(w, "bad gateway", http.StatusBadGateway)
+	packages.WriteUpstreamError(w, r, h.deps.Logger, "nuget", upstreamName, op, target, err, nil)
 }

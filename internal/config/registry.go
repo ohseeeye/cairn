@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 
 	"github.com/ohseeeye/oci"
@@ -29,6 +28,30 @@ func (c hostCredentials) EntryForRegistry(host string) (ociauth.ConfigEntry, err
 	return ociauth.ConfigEntry{}, nil
 }
 
+func openOCIClient(label, host, username, passwordFile string, insecure bool) (oci.Registry, error) {
+	var credentials ociauth.Config
+	if passwordFile != "" {
+		password, err := ReadSecretFile(passwordFile)
+		if err != nil {
+			if strings.Contains(err.Error(), "secret file is empty") {
+				return nil, fmt.Errorf("%s: password file is empty", label)
+			}
+			return nil, fmt.Errorf("%s: read password file: %w", label, err)
+		}
+		credentials = hostCredentials{host: host, entry: ociauth.ConfigEntry{Username: username, Password: password}}
+	}
+	client, err := ociclient.New(host, &ociclient.Options{
+		Insecure: insecure,
+		Transport: ociauth.NewStdTransport(ociauth.StdTransportParams{
+			Config: credentials,
+		}),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	return client, nil
+}
+
 // Wrap routes repositories to the first matching upstream's read-only cache,
 // falling back to the writable local registry. With no upstreams it returns
 // local unchanged, preserving its optional capabilities.
@@ -45,30 +68,9 @@ func (cfg Config) Wrap(local oci.Registry, newCache CacheFactory) (oci.Registry,
 	}
 	routes := make([]route, 0, len(cfg.Upstreams))
 	for _, u := range cfg.Upstreams {
-		var credentials ociauth.Config
-		if u.PasswordFile != "" {
-			data, err := os.ReadFile(u.PasswordFile)
-			if err != nil {
-				return nil, fmt.Errorf("upstream %s: read password file: %w", u.Name, err)
-			}
-			// Allow a final newline from a mounted text secret, preserving spaces.
-			password := string(data)
-			if strings.HasSuffix(password, "\n") {
-				password = strings.TrimSuffix(strings.TrimSuffix(password, "\n"), "\r")
-			}
-			if password == "" {
-				return nil, fmt.Errorf("upstream %s: password file is empty", u.Name)
-			}
-			credentials = hostCredentials{host: u.Host, entry: ociauth.ConfigEntry{Username: u.Username, Password: password}}
-		}
-		client, err := ociclient.New(u.Host, &ociclient.Options{
-			Insecure: u.Insecure,
-			Transport: ociauth.NewStdTransport(ociauth.StdTransportParams{
-				Config: credentials,
-			}),
-		})
+		client, err := openOCIClient("upstream "+u.Name, u.Host, u.Username, u.PasswordFile, u.Insecure)
 		if err != nil {
-			return nil, fmt.Errorf("upstream %s: %w", u.Name, err)
+			return nil, err
 		}
 		// Host/account changes must not reuse another authorization domain's
 		// cached content. Password rotations keep the existing cache.

@@ -11,8 +11,6 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/mirror"
 	"github.com/ohseeeye/cairn/internal/storage"
-	"github.com/ohseeeye/oci/ociclient"
-	"github.com/ohseeeye/oci/pkg/ociauth"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -146,25 +144,9 @@ func (cfg Config) BuildOCIMirrors() ([]mirror.OCITarget, error) {
 	}
 	targets := make([]mirror.OCITarget, 0, len(cfg.Mirrors.OCI))
 	for _, m := range cfg.Mirrors.OCI {
-		var credentials ociauth.Config
-		if m.PasswordFile != "" {
-			password, err := ReadSecretFile(m.PasswordFile)
-			if err != nil {
-				return nil, fmt.Errorf("mirror %s: read password file: %w", m.Name, err)
-			}
-			credentials = hostCredentials{
-				host:  m.Host,
-				entry: ociauth.ConfigEntry{Username: m.Username, Password: password},
-			}
-		}
-		client, err := ociclient.New(m.Host, &ociclient.Options{
-			Insecure: m.Insecure,
-			Transport: ociauth.NewStdTransport(ociauth.StdTransportParams{
-				Config: credentials,
-			}),
-		})
+		client, err := openOCIClient("mirror "+m.Name, m.Host, m.Username, m.PasswordFile, m.Insecure)
 		if err != nil {
-			return nil, fmt.Errorf("mirror %s: %w", m.Name, err)
+			return nil, err
 		}
 		interval, err := m.ParsedInterval()
 		if err != nil {

@@ -399,22 +399,7 @@ func resolveUpstreamFileURL(baseURL *url.URL, rawHref string) (string, map[strin
 }
 
 func streamUpstreamFile(ctx context.Context, u *packages.Upstream, targetURL, repo, mediaType, expectedSHA256 string, maxBytes int64) (packages.StreamedBlob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+	return packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
 		MaxBytes:       maxBytes,
 		MediaType:      mediaType,
 		ExpectedSHA256: expectedSHA256,
@@ -422,13 +407,5 @@ func streamUpstreamFile(ctx context.Context, u *packages.Upstream, targetURL, re
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {
-	if errors.Is(err, packages.ErrUpstreamNotFound) {
-		http.NotFound(w, r)
-		return
-	}
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	h.deps.Logger.WarnContext(r.Context(), "pypi: upstream request failed", "upstream", upstreamName, "op", op, "target", target, "error", err)
-	http.Error(w, "bad gateway", http.StatusBadGateway)
+	packages.WriteUpstreamError(w, r, h.deps.Logger, "pypi", upstreamName, op, target, err, nil)
 }

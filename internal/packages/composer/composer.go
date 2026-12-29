@@ -61,7 +61,6 @@ const (
 	maxZipBytes     = 256 << 20 // 256 MiB
 	maxComposerJSON = 4 << 20   // 4 MiB
 	maxUpstreamJSON = 16 << 20  // 16 MiB
-	maxCASRetries   = 8
 )
 
 var composerNameRE = regexp.MustCompile(`^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$`)
@@ -761,92 +760,27 @@ func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rawPkg, r
 }
 
 func (h *handler) readIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		return nil, "", err
-	}
-	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(raw, &m); err != nil || m.Config == nil {
-		return nil, "", oci.ErrManifestInvalid
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, repo, m.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, 16<<20))
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx PackageIndex
-	if err := json.Unmarshal(cfgRaw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, desc.Digest, nil
+	return packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, pkgName string, mutate func(*PackageIndex)) error {
-	var lastErr error
-	for range maxCASRetries {
-		idx, prevDigest, err := h.readIndex(ctx, repo)
-		if err != nil {
-			if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-				idx = &PackageIndex{Name: pkgName}
-				prevDigest = ""
-			} else {
-				return err
-			}
-		}
-		mutate(idx)
-		cfgBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgSum := sha256.Sum256(cfgBytes)
-		cfgDesc := oci.Descriptor{
-			MediaType: MediaTypeIndex,
-			Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
-			Size:      int64(len(cfgBytes)),
-		}
-		if _, err := h.deps.Registry.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
-			return err
-		}
-		m := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Annotations: map[string]string{
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[PackageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		Init:            func() *PackageIndex { return &PackageIndex{Name: pkgName} },
+		Annotate: func(idx *PackageIndex) map[string]string {
+			return map[string]string{
 				AnnotationPackage:                      idx.Name,
 				"org.opencontainers.image.title":       idx.Name,
 				"org.opencontainers.image.version":     idx.Latest,
 				"org.opencontainers.image.description": idx.Description,
-			},
-		}
-		mBytes, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := h.deps.Registry.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
-				lastErr = err
-				continue
 			}
-			return err
-		}
+		},
+	}, func(idx *PackageIndex) error {
+		mutate(idx)
 		return nil
-	}
-	return fmt.Errorf("index CAS conflict after %d retries: %w", maxCASRetries, lastErr)
+	})
 }
 
 func extractComposerJSON(zr *zip.Reader) ([]byte, error) {
