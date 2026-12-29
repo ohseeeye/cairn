@@ -24,6 +24,8 @@ func (r *Registry) PushBlob(ctx context.Context, repo string, desc oci.Descripto
 	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
 		return oci.Descriptor{}, oci.ErrNameInvalid
 	}
+	r.gcMu.RLock()
+	defer r.gcMu.RUnlock()
 	desc, err := writeBlob(ctx, r.dir, desc, content)
 	if err != nil {
 		return oci.Descriptor{}, err
@@ -101,6 +103,8 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 		return oci.TaggedDescriptor{}, fmt.Errorf("%w: %v", oci.ErrManifestInvalid, err)
 	}
 	desc := oci.Descriptor{Digest: digest, Size: int64(len(data)), MediaType: mediaType}
+	r.gcMu.RLock()
+	defer r.gcMu.RUnlock()
 	if ifMatch == "" {
 		if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
 			return oci.TaggedDescriptor{}, err

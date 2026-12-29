@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/ohseeeye/cairn/internal/storage"
 )
 
 type basePageData struct {
@@ -46,7 +48,9 @@ type catalogPageData struct {
 
 type statusPageData struct {
 	basePageData
-	Status StatusInfo
+	Status       StatusInfo
+	GC           storage.GCStatus
+	GCBytesFreed string
 }
 
 var (
@@ -848,6 +852,21 @@ const statusContentHTML = `
   <div class="kv">
     <div class="kv-k">UI Management</div>
     <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Background GC</div>
+    <div class="kv-v">
+      {{if .GC.Enabled}}
+        Every {{.GC.Interval}} <span style="font-size:0.8rem;font-weight:400;color:var(--muted);">(grace {{.GC.GracePeriod}})</span>
+        {{if .GC.HasLast}}
+          <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">
+            {{if .GC.Last.Err}}Last error: {{.GC.Last.Err}}{{else}}Last sweep: {{.GC.Last.ManifestsDeleted}}m / {{.GC.Last.BlobsDeleted}}b ({{.GCBytesFreed}} freed){{end}}
+          </div>
+        {{end}}
+      {{else}}
+        <span style="color:var(--muted);">Disabled</span>
+      {{end}}
+    </div>
   </div>
 </div>
 

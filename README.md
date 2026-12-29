@@ -121,6 +121,10 @@ defaults to `sqlite` at `./data`):
 storage:
   sqlite:
     dir: /data
+  gc:                    # optional; enabled by default on SQLite
+    enabled: true
+    interval: 1h         # cadence between background sweeps
+    grace_period: 1h     # protects in-flight uploads and recently pushed manifests
   # or:
   # memory: {}
   # or:

@@ -186,6 +186,8 @@ func (w *blobWriter) Commit(digest oci.Digest) (oci.Descriptor, error) {
 		return oci.Descriptor{}, oci.ErrBlobUploadUnknown
 	}
 	w.closed = true
+	w.registry.gcMu.RLock()
+	defer w.registry.gcMu.RUnlock()
 	var desc oci.Descriptor
 	err := w.registry.withConn(w.ctx, true, func(conn *sqlite.Conn) error {
 		repo, err := repository(conn, w.repo, false)

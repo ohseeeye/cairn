@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -80,14 +81,16 @@ type Registry struct {
 	*oci.Funcs
 	dir                  string
 	pool                 *sqlitex.Pool
+	gcMu                 *sync.RWMutex
 	allowSparseManifests bool
 }
 
 var (
-	_ oci.OhSeeEye           = (*Registry)(nil)
-	_ storage.CatalogSearch  = (*Registry)(nil)
-	_ storage.ManifestSearch = (*Registry)(nil)
-	_ storage.LabelStore     = (*Registry)(nil)
+	_ oci.OhSeeEye             = (*Registry)(nil)
+	_ storage.CatalogSearch    = (*Registry)(nil)
+	_ storage.ManifestSearch   = (*Registry)(nil)
+	_ storage.LabelStore       = (*Registry)(nil)
+	_ storage.GarbageCollector = (*Registry)(nil)
 )
 
 // SparseView returns a lightweight handle sharing this Registry's SQLite pool
@@ -146,7 +149,7 @@ func New(dir string, opts *Options) (*Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Registry{dir: abs, pool: pool}
+	r := &Registry{dir: abs, pool: pool, gcMu: &sync.RWMutex{}}
 	if opts != nil {
 		r.allowSparseManifests = opts.AllowSparseManifests
 	}

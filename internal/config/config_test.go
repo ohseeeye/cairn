@@ -146,3 +146,59 @@ server:
 		t.Fatalf("unexpected server.http config: %+v", cfg.Server)
 	}
 }
+
+func TestLoadStorageGCConfig(t *testing.T) {
+	dir := t.TempDir()
+
+	// Defaults when gc is omitted
+	var nilGC *GCConfig
+	if !nilGC.IsEnabled() {
+		t.Fatal("expected GC enabled by default")
+	}
+	if d, err := nilGC.ParsedInterval(); err != nil || d != time.Hour {
+		t.Fatalf("default interval = %v, %v; want 1h", d, err)
+	}
+	if d, err := nilGC.ParsedGracePeriod(); err != nil || d != time.Hour {
+		t.Fatalf("default grace_period = %v, %v; want 1h", d, err)
+	}
+
+	// Explicit valid config
+	validFile := filepath.Join(dir, "gc.yaml")
+	writeFile(t, validFile, `
+version: 1
+storage:
+  sqlite:
+    dir: /data
+  gc:
+    enabled: false
+    interval: 30m
+    grace_period: 15m
+`)
+	cfg, err := Load(validFile)
+	if err != nil {
+		t.Fatalf("Load valid gc: %v", err)
+	}
+	if cfg.Storage.GC.IsEnabled() {
+		t.Fatal("expected gc.enabled=false")
+	}
+	if d, err := cfg.Storage.GC.ParsedInterval(); err != nil || d != 30*time.Minute {
+		t.Fatalf("interval = %v, %v; want 30m", d, err)
+	}
+	if d, err := cfg.Storage.GC.ParsedGracePeriod(); err != nil || d != 15*time.Minute {
+		t.Fatalf("grace_period = %v, %v; want 15m", d, err)
+	}
+
+	// Invalid interval / grace_period rejected
+	for _, body := range []string{
+		"version: 1\nstorage:\n  gc:\n    interval: 0s\n",
+		"version: 1\nstorage:\n  gc:\n    interval: -5m\n",
+		"version: 1\nstorage:\n  gc:\n    grace_period: -1s\n",
+		"version: 1\nstorage:\n  gc:\n    interval: bogus\n",
+	} {
+		badFile := filepath.Join(dir, "bad.yaml")
+		writeFile(t, badFile, body)
+		if _, err := Load(badFile); err == nil {
+			t.Errorf("expected error for %q", body)
+		}
+	}
+}

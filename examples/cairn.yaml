@@ -7,6 +7,12 @@ version: 1
 storage:
   sqlite:
     dir: /data
+  # Optional background garbage collection (enabled by default on SQLite).
+  # Reclaims unreachable/superseded manifests, unreferenced blobs, and stale uploads.
+  gc:
+    enabled: true
+    interval: 1h
+    grace_period: 1h
   # memory: {}
   # s3:
   #   bucket: my-cairn-registry

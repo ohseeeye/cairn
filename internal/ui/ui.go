@@ -65,6 +65,7 @@ type Options struct {
 	Manifests   storage.ManifestSearch
 	Labels      *storage.CachedLabelStore
 	Auth        *auth.BasicAuthenticator
+	GCRunner    *storage.GCRunner
 	AllowManage bool
 	SessionTTL  time.Duration
 	ExternalURL string
@@ -250,9 +251,15 @@ func (h *handler) baseData(r *http.Request, p auth.Principal, title, activeNav s
 }
 
 func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var gcStatus storage.GCStatus
+	if h.opts.GCRunner != nil {
+		gcStatus = h.opts.GCRunner.Status()
+	}
 	data := statusPageData{
 		basePageData: h.baseData(r, p, "Registry Status", "status"),
 		Status:       h.opts.Status,
+		GC:           gcStatus,
+		GCBytesFreed: formatBytes(gcStatus.Last.BytesFreed),
 	}
 	renderTemplate(w, r, statusTmpl, data)
 }
