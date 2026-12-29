@@ -21,9 +21,21 @@ type Options struct {
 	// for built-in /v2 OCI routes via ociserver.WithAuthorizer.
 	Authorizer ociserver.Authorizer
 
-	// UIHandler, when non-nil, serves non-/v2 HTTP requests (for example ociui).
-	// Requests to /v2 and /v2/... always route exclusively to ociserver.
+	// PackagesHandler, when non-nil, serves /pkg and /pkg/... routes for
+	// composable non-OCI package ecosystems (for example Go, PyPI, npm).
+	PackagesHandler http.Handler
+
+	// GitHandler, when non-nil, serves Git Smart HTTP protocol routes under
+	// /git/<repo>[.git]/{info/refs,git-upload-pack,git-receive-pack}.
+	GitHandler http.Handler
+
+	// UIHandler, when non-nil, serves remaining non-/v2, non-/pkg HTTP requests
+	// (for example Cairn's web UI and ociui).
 	UIHandler http.Handler
+
+	// ReadyCheck, when non-nil, is invoked by GET/HEAD /readyz to verify storage
+	// readiness (for example a SQLite ping). Returning a non-nil error yields 503.
+	ReadyCheck func(context.Context) error
 }
 
 func ValidateTimeout(timeout time.Duration) error {
@@ -41,17 +53,74 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts == nil || opts.UIHandler == nil {
-		return ociHandler, nil
+	var pkgHandler, gitHandler, uiHandler http.Handler
+	var readyCheck func(context.Context) error
+	if opts != nil {
+		pkgHandler = opts.PackagesHandler
+		gitHandler = opts.GitHandler
+		uiHandler = opts.UIHandler
+		readyCheck = opts.ReadyCheck
 	}
-	uiHandler := opts.UIHandler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			serveHealth(w, r, nil)
+			return
+		case "/readyz":
+			serveHealth(w, r, readyCheck)
+			return
+		}
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
 			ociHandler.ServeHTTP(w, r)
 			return
 		}
-		uiHandler.ServeHTTP(w, r)
+		if pkgHandler != nil && (r.URL.Path == "/pkg" || strings.HasPrefix(r.URL.Path, "/pkg/")) {
+			pkgHandler.ServeHTTP(w, r)
+			return
+		}
+		if gitHandler != nil && isGitSmartHTTPPath(r.URL.Path) {
+			gitHandler.ServeHTTP(w, r)
+			return
+		}
+		if uiHandler != nil {
+			uiHandler.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	}), nil
+}
+
+func isGitSmartHTTPPath(path string) bool {
+	if !strings.HasPrefix(path, "/git/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/info/refs") ||
+		strings.HasSuffix(path, "/git-upload-pack") ||
+		strings.HasSuffix(path, "/git-receive-pack") ||
+		strings.Contains(path, "/bundle/")
+}
+
+func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if check != nil {
+		if err := check(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`{"status":"unready"}` + "\n"))
+			}
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
+	}
 }
 
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil

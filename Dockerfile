@@ -3,6 +3,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
+COPY assets ./assets
 COPY internal ./internal
 ARG TARGETOS
 ARG TARGETARCH

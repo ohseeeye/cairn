@@ -428,3 +428,80 @@ func TestHandlerUIRoutingAndAuth(t *testing.T) {
 		t.Fatalf("GET / with UI disabled: code=%d; want 404", rec.Code)
 	}
 }
+
+func TestHandlerPackagesRoutingCoexistsWithV2AndUI(t *testing.T) {
+	backend := ocimem.New()
+	pkgHit := false
+	pkgHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pkgHit = true
+		_, _ = io.WriteString(w, "pkg:"+r.URL.Path)
+	})
+	uiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ui:"+r.URL.Path)
+	})
+
+	handler, err := newHandler(backend, &Options{
+		PackagesHandler: pkgHandler,
+		UIHandler:       uiHandler,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /v2/ hits ociserver.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "{}" {
+		t.Fatalf("GET /v2/ = %d %q", rec.Code, rec.Body.String())
+	}
+
+	// /pkg/go/... hits PackagesHandler.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/go/example.com/acme/lib/@v/list", nil))
+	if !pkgHit || rec.Code != http.StatusOK || rec.Body.String() != "pkg:/pkg/go/example.com/acme/lib/@v/list" {
+		t.Fatalf("GET /pkg/go/... = %d %q (pkgHit=%t)", rec.Code, rec.Body.String(), pkgHit)
+	}
+
+	// OCI repo view for the same package (<module>/go/tags/list) hits UIHandler with zero collision.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/example.com/acme/lib/go/tags/list", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ui:/example.com/acme/lib/go/tags/list" {
+		t.Fatalf("GET /example.com/acme/lib/go/tags/list = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHealthzAndReadyzEndpoints(t *testing.T) {
+	var readyErr error
+	handler, err := newHandler(ocimem.New(), &Options{
+		ReadyCheck: func(context.Context) error { return readyErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "{\"status\":\"ok\"}\n" {
+			t.Fatalf("GET %s = %d %q", path, rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d len=%d", path, rec.Code, rec.Body.Len())
+		}
+	}
+
+	readyErr = errors.New("db unavailable")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unready GET /readyz = %d; want 503", rec.Code)
+	}
+	// /healthz remains 200 (liveness) even when /readyz is 503.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz during unready = %d; want 200", rec.Code)
+	}
+}

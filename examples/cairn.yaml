@@ -16,11 +16,14 @@ storage:
 # Put a reverse proxy (for example Caddy) in front for TLS or private tailnet exposure.
 server:
   shutdown_timeout: 30s
+  # Optional explicit public base URL when behind a reverse proxy (used for
+  # generated npm tarball URLs and PyPI simple-index file links).
+  # external_url: https://cairn.example.com
   http:
     listen: 0.0.0.0:5000
 
-# Optional HTTP Basic authentication.
-# Omit auth entirely to leave the registry open to anyone who can reach it.
+# Optional authentication and repository-scoped authorization for /v2, /pkg/*,
+# and the web UI. Omit auth entirely to leave the registry open.
 # auth:
 #   basic:
 #     realm: cairn # optional; defaults to "cairn"
@@ -31,8 +34,47 @@ server:
 #     users:
 #       - username: alice
 #         password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
-#       - username: bob
+#         # Omitting permissions grants full access across all repositories.
+#       - username: ci-reader
 #         password_hash: "$2y$10$..."
+#         permissions:
+#           - match: ["**"]
+#             actions: ["pull"]
+#   # Optional API tokens (accepted via Authorization: Bearer, Cargo raw
+#   # Authorization, NuGet X-NuGet-ApiKey, and PyPI Basic __token__:<token>).
+#   # Generate tokens + $sha256$ hashes with `cairn generate-token`.
+#   tokens:
+#     - name: release-bot
+#       token_hash: "$sha256$..."
+#       permissions:
+#         - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi"]
+#           actions: ["pull", "push", "delete"]
+#   # Optional trusted reverse-proxy identity header auth (for example Caddy +
+#   # Tailscale, Authelia, or Cloudflare Access). Headers are honored ONLY when
+#   # the immediate peer IP matches trusted_cidrs. Explicit Authorization or
+#   # X-NuGet-ApiKey headers always take precedence over proxy auth.
+#   proxy:
+#     user_header: Tailscale-User-Login
+#     trusted_cidrs: ["127.0.0.1/32", "::1/128"]
+#     users:
+#       - username: alice@example.com
+#         # Omitting permissions grants full access across all repositories.
+#       - username: bob@example.com
+#         permissions:
+#           - match: ["acme/**"]
+#             actions: ["pull", "push"]
+#           - match: ["**"]
+#             actions: ["pull"]
+#     # Optional fallback permissions for authenticated proxy users not listed
+#     # above. Omit to deny unlisted users by default.
+#     # default_permissions:
+#     #   - match: ["**"]
+#     #     actions: ["pull"]
+#   # Optional unauthenticated permissions (for example public pull with authenticated push).
+#   anonymous:
+#     permissions:
+#       - match: ["public/**"]
+#         actions: ["pull"]
 
 # Optional web UI (ociui) served alongside /v2. Enabled with management actions by default.
 ui:
@@ -57,3 +99,82 @@ upstreams:
 
   # Unmatched repositories stay in local storage. Use match: ["**"] as a
   # final entry to cache all remaining repository names from one upstream.
+
+# Optional composable non-OCI package registries mounted under /pkg/<ecosystem>.
+# Hosted uploads always go to local storage; reads check local storage first
+# and then fall through to the first matching upstream (excluding `exclude`).
+# packages:
+#   go:
+#     enabled: true # default: true (mounted at /pkg/go)
+#     upstreams:
+#       - name: golang
+#         url: https://proxy.golang.org
+#         match: ["**"]
+#         exclude: ["example.com/private/**"] # prevent private prefixes from leaking upstream
+#         index_ttl: 5m                       # cache @v/list and @latest for 5m
+#         fallback_on_error: true             # serve stale list/latest on upstream network errors
+#   npm:
+#     enabled: true # default: true (mounted at /pkg/npm)
+#     upstreams:
+#       - name: npmjs
+#         url: https://registry.npmjs.org
+#         match: ["**"]
+#         exclude: ["@mycorp/**"]
+#         index_ttl: 5m                       # cache packuments for 5m
+#         fallback_on_error: true             # serve stale packuments on upstream network errors
+#   pypi:
+#     enabled: true # default: true (mounted at /pkg/pypi)
+#     upstreams:
+#       - name: pypi
+#         url: https://pypi.org/simple
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache simple project indexes for 5m
+#         fallback_on_error: true             # serve stale indexes on upstream network errors
+#   cargo:
+#     enabled: true # default: true (mounted at /pkg/cargo)
+#     upstreams:
+#       - name: cratesio
+#         url: https://index.crates.io
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache sparse index entries for 5m
+#         fallback_on_error: true             # serve stale index entries on upstream network errors
+#   nuget:
+#     enabled: true # default: true (mounted at /pkg/nuget)
+#     upstreams:
+#       - name: nugetorg
+#         url: https://api.nuget.org/v3/index.json
+#         match: ["**"]
+#         exclude: ["MyCorp.*"]
+#         index_ttl: 5m                       # cache version lists for 5m
+#         fallback_on_error: true             # serve stale version lists on upstream network errors
+#   composer:
+#     enabled: true # default: true (mounted at /pkg/composer)
+#     upstreams:
+#       - name: packagist
+#         url: https://repo.packagist.org
+#         match: ["**"]
+#         exclude: ["mycorp/**"]
+#         index_ttl: 5m                       # cache p2 metadata for 5m
+#         fallback_on_error: true             # serve stale metadata on upstream network errors
+#   maven:
+#     enabled: true # default: true (mounted at /pkg/maven)
+#     upstreams:
+#       - name: central
+#         url: https://repo1.maven.org/maven2
+#         match: ["**"]
+#         exclude: ["com.mycorp/**"]
+#         index_ttl: 5m                       # cache maven-metadata.xml for 5m
+#         fallback_on_error: true             # serve stale metadata on upstream network errors
+#   rubygems:
+#     enabled: true # default: true (mounted at /pkg/rubygems)
+#     upstreams:
+#       - name: rubygems
+#         url: https://rubygems.org
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache Compact Index /info and /versions for 5m
+#         fallback_on_error: true             # serve stale indexes on upstream network errors
+#   generic:
+#     enabled: true # default: true (mounted at /pkg/generic)

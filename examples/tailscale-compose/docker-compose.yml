@@ -1,0 +1,56 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    hostname: cairn
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SOCKET=/var/run/tailscale/tailscaled.sock
+      - TS_USERSPACE=false
+      # Optional Multi-Node HA: advertise a shared loopback VIP (see README.md).
+      # - TS_EXTRA_ARGS=--advertise-routes=10.255.0.1/32
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-run:/var/run/tailscale
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    restart: unless-stopped
+
+  caddy:
+    build:
+      context: ./caddy
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    environment:
+      - DOMAIN=${DOMAIN}
+      - CF_API_TOKEN=${CF_API_TOKEN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tailscale-run:/var/run/tailscale
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+  cairn:
+    # Build locally from the repo root, or replace `build:` with your published
+    # image (for example `image: ghcr.io/ohseeeye/cairn:latest`).
+    build:
+      context: ../..
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    command: ["serve", "-config", "/etc/cairn/cairn.yaml"]
+    volumes:
+      - ./cairn.yaml:/etc/cairn/cairn.yaml:ro
+      - cairn-data:/data
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:
+  tailscale-run:
+  caddy-data:
+  caddy-config:
+  cairn-data:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,12 +18,28 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/apt"
+	"github.com/ohseeeye/cairn/internal/packages/cargo"
+	"github.com/ohseeeye/cairn/internal/packages/composer"
+	"github.com/ohseeeye/cairn/internal/packages/generic"
+	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/maven"
+	"github.com/ohseeeye/cairn/internal/packages/npm"
+	"github.com/ohseeeye/cairn/internal/packages/nuget"
+	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/cairn/internal/server"
+	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
+	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
-	"github.com/ohseeeye/oci/ocisqlite"
-	"github.com/ohseeeye/oci/ociui"
 )
+
+//go:embed assets/logo.svg
+var cairnLogoSVG []byte
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -36,6 +53,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		switch args[0] {
 		case "hash-password":
 			return auth.RunHashPassword(args[1:], stdin, stdout, stderr)
+		case "generate-token":
+			return auth.RunGenerateToken(args[1:], stdout, stderr)
+		case "generate-apt-key":
+			return apt.RunGenerateKey(args[1:], stdout, stderr)
 		case "validate":
 			return runValidate(args[1:], stdout, stderr)
 		case "serve":
@@ -72,10 +93,7 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	listener := "http"
-	authMode := "none"
-	if cfg.Auth != nil && cfg.Auth.Basic != nil {
-		authMode = "basic"
-	}
+	authMode := cfg.Auth.Mode()
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))
 	return err
@@ -96,6 +114,7 @@ type runtimeSettings struct {
 	DataDir         string
 	S3              *config.ResolvedS3Config
 	ShutdownTimeout time.Duration
+	ExternalURL     string
 	UIEnabled       bool
 	UIAllowManage   bool
 	UISessionTTL    time.Duration
@@ -174,6 +193,7 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		} else if d > 0 {
 			rt.ShutdownTimeout = d
 		}
+		rt.ExternalURL = cfg.Server.ExternalURL
 	}
 	if visited["shutdown-timeout"] {
 		rt.ShutdownTimeout = flags.shutdownTimeout
@@ -221,20 +241,47 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	registry, closeBackends, err := openRegistry(rt, cfg)
+	registry, catalog, manifests, labels, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		return err
+	}
+	if basicAuth != nil && labels != nil {
+		basicAuth.SetLabelLookup(labels.LookupLabels)
+	}
+
+	pkgRouter, err := buildPackageRouter(cfg, rt, registry, catalog, manifests, labels, newCache, basicAuth)
+	if err != nil {
+		return errors.Join(err, closeBackends())
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srvOpts := &server.Options{}
+	srvOpts := &server.Options{
+		PackagesHandler: pkgRouter,
+		ReadyCheck:      readyCheck,
+	}
+	var gitCfg *config.GitConfig
+	if cfg.Packages != nil {
+		gitCfg = cfg.Packages.Git
+	}
+	if gitCfg.IsEnabled() {
+		srvOpts.GitHandler = gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+			Registry:    registry,
+			Auth:        basicAuth,
+			ExternalURL: rt.ExternalURL,
+			Logger:      slog.Default(),
+		})
+	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		srvOpts.UIHandler = buildBasicUIHandler(registry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
+		uiHandler, err := buildUIHandler(cfg, rt, registry, catalog, manifests, labels, basicAuth)
+		if err != nil {
+			return errors.Join(err, closeBackends())
+		}
+		srvOpts.UIHandler = uiHandler
 	}
 
 	if err := server.RunWithOptions(ctx, rt.HTTPListen, registry, rt.ShutdownTimeout, srvOpts); err != nil {
@@ -245,72 +292,322 @@ func runServe(args []string, stderr io.Writer) error {
 	return closeBackends()
 }
 
-func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, func() error, error) {
+func buildPackageRouter(
+	cfg config.Config,
+	rt runtimeSettings,
+	registry oci.Registry,
+	catalog storage.CatalogSearch,
+	manifests storage.ManifestSearch,
+	labels *storage.CachedLabelStore,
+	newCache config.CacheFactory,
+	basicAuth *auth.BasicAuthenticator,
+) (*packages.Router, error) {
+	var modules []packages.Module
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
+	var genericCfg *config.GenericConfig
+	var aptCfg *config.APTConfig
+	if cfg.Packages != nil {
+		goCfg = cfg.Packages.Go
+		npmCfg = cfg.Packages.NPM
+		pypiCfg = cfg.Packages.PyPI
+		cargoCfg = cfg.Packages.Cargo
+		nugetCfg = cfg.Packages.NuGet
+		composerCfg = cfg.Packages.Composer
+		mavenCfg = cfg.Packages.Maven
+		rubygemsCfg = cfg.Packages.RubyGems
+		genericCfg = cfg.Packages.Generic
+		aptCfg = cfg.Packages.APT
+	}
+	if goCfg.IsEnabled() {
+		var goUpstreams []*packages.Upstream
+		if goCfg != nil && len(goCfg.Upstreams) > 0 {
+			var err error
+			goUpstreams, err = packages.OpenUpstreams(gomod.ModuleName, goCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, gomod.NewWithOptions(&gomod.Options{Upstreams: goUpstreams}))
+	}
+	if npmCfg.IsEnabled() {
+		var npmUpstreams []*packages.Upstream
+		if npmCfg != nil && len(npmCfg.Upstreams) > 0 {
+			var err error
+			npmUpstreams, err = packages.OpenUpstreams(npm.ModuleName, npmCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, npm.NewWithOptions(&npm.Options{Upstreams: npmUpstreams}))
+	}
+	if pypiCfg.IsEnabled() {
+		var pypiUpstreams []*packages.Upstream
+		if pypiCfg != nil && len(pypiCfg.Upstreams) > 0 {
+			var err error
+			pypiUpstreams, err = packages.OpenUpstreams(pypi.ModuleName, pypiCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, pypi.NewWithOptions(&pypi.Options{Upstreams: pypiUpstreams}))
+	}
+	if cargoCfg.IsEnabled() {
+		var cargoUpstreams []*packages.Upstream
+		if cargoCfg != nil && len(cargoCfg.Upstreams) > 0 {
+			var err error
+			cargoUpstreams, err = packages.OpenUpstreams(cargo.ModuleName, cargoCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, cargo.NewWithOptions(&cargo.Options{Upstreams: cargoUpstreams}))
+	}
+	if nugetCfg.IsEnabled() {
+		var nugetUpstreams []*packages.Upstream
+		if nugetCfg != nil && len(nugetCfg.Upstreams) > 0 {
+			var err error
+			nugetUpstreams, err = packages.OpenUpstreams(nuget.ModuleName, nugetCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, nuget.NewWithOptions(&nuget.Options{Upstreams: nugetUpstreams}))
+	}
+	if composerCfg.IsEnabled() {
+		var composerUpstreams []*packages.Upstream
+		if composerCfg != nil && len(composerCfg.Upstreams) > 0 {
+			var err error
+			composerUpstreams, err = packages.OpenUpstreams(composer.ModuleName, composerCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, composer.NewWithOptions(&composer.Options{Upstreams: composerUpstreams}))
+	}
+	if mavenCfg.IsEnabled() {
+		var mavenUpstreams []*packages.Upstream
+		if mavenCfg != nil && len(mavenCfg.Upstreams) > 0 {
+			var err error
+			mavenUpstreams, err = packages.OpenUpstreams(maven.ModuleName, mavenCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, maven.NewWithOptions(&maven.Options{Upstreams: mavenUpstreams}))
+	}
+	if rubygemsCfg.IsEnabled() {
+		var rubygemsUpstreams []*packages.Upstream
+		if rubygemsCfg != nil && len(rubygemsCfg.Upstreams) > 0 {
+			var err error
+			rubygemsUpstreams, err = packages.OpenUpstreams(rubygems.ModuleName, rubygemsCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, rubygems.NewWithOptions(&rubygems.Options{Upstreams: rubygemsUpstreams}))
+	}
+	if genericCfg.IsEnabled() {
+		modules = append(modules, generic.New())
+	}
+	if aptCfg.IsEnabled() {
+		aptSigner, err := resolveAPTSigner(aptCfg, rt)
+		if err != nil {
+			return nil, fmt.Errorf("packages.apt: %w", err)
+		}
+		aptOpts := &apt.Options{Signer: aptSigner}
+		if aptCfg != nil {
+			aptOpts.Origin = aptCfg.Origin
+			aptOpts.Label = aptCfg.Label
+		}
+		modules = append(modules, apt.NewWithOptions(aptOpts))
+	}
+	return packages.NewRouter(packages.Deps{
+		Registry:    registry,
+		Catalog:     catalog,
+		Manifests:   manifests,
+		Labels:      labels,
+		Auth:        basicAuth,
+		ExternalURL: rt.ExternalURL,
+		Logger:      slog.Default(),
+	}, modules...)
+}
+
+func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer, error) {
+	if aptCfg != nil && aptCfg.SigningKeyFile != "" {
+		return apt.LoadSignerFromFile(aptCfg.SigningKeyFile)
+	}
+	if rt.Storage == "sqlite" && rt.DataDir != "" {
+		return apt.LoadOrCreateSigner(filepath.Join(rt.DataDir, "apt-signing-key.asc"))
+	}
+	if rt.Storage == "s3" {
+		slog.Warn("packages.apt.signing_key_file is unset with S3 storage; generating ephemeral per-instance APT signing key")
+	}
+	signer, _, err := apt.GenerateSigner("", "")
+	return signer, err
+}
+
+func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, *storage.CachedLabelStore, config.CacheFactory, func(context.Context) error, func() error, error) {
 	switch rt.Storage {
 	case "memory":
-		registry, err := cfg.Wrap(ocimem.New(), func(string) (oci.Registry, error) {
-			return ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}), nil
-		})
+		raw := ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true})
+		labels, err := storage.NewCachedLabelStore(storage.NewOCILabelStore(raw), 0)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
-		return registry, func() error { return nil }, nil
+		hosted := storage.NewHostedRegistry(raw, labels)
+		newCache := func(namespace string) (oci.Registry, error) {
+			name, id := storage.ParseUpstreamCacheNamespace(namespace)
+			return storage.NewCacheRegistry(raw, labels, name, id), nil
+		}
+		registry, err := cfg.Wrap(hosted, newCache)
+		if err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, err
+		}
+		return registry, nil, nil, labels, newCache, nil, func() error { return nil }, nil
 
 	case "s3":
 		bucket, err := rt.S3.OpenBucket()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
-		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
+		rawHosted, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
 		if err != nil {
-			return nil, nil, fmt.Errorf("storage.s3: %w", err)
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
 		}
-		registry, err := cfg.Wrap(backend, func(namespace string) (oci.Registry, error) {
-			return rt.S3.OpenRegistry(bucket, rt.S3.CachePrefix(namespace), true)
-		})
+		rawSparse, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, true)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
 		}
-		return registry, func() error { return nil }, nil
+		labels := storage.NewLazyCachedLabelStore(storage.NewOCILabelStore(rawHosted), 5*time.Second)
+		hosted := storage.NewHostedRegistry(rawHosted, labels)
+		newCache := func(namespace string) (oci.Registry, error) {
+			name, id := storage.ParseUpstreamCacheNamespace(namespace)
+			return storage.NewCacheRegistry(rawSparse, labels, name, id), nil
+		}
+		registry, err := cfg.Wrap(hosted, newCache)
+		if err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, err
+		}
+		return registry, nil, nil, labels, newCache, nil, func() error { return nil }, nil
 	}
 
-	backend, err := ocisqlite.New(rt.DataDir, nil)
+	backend, err := sqlite.New(rt.DataDir, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, nil, nil, nil, err
 	}
-	backends := []*ocisqlite.Registry{backend}
-	closeBackends := func() error {
-		var err error
-		for _, b := range backends {
-			err = errors.Join(err, b.Close())
-		}
-		return err
-	}
-
-	registry, err := cfg.Wrap(backend, func(namespace string) (oci.Registry, error) {
-		cache, err := ocisqlite.New(filepath.Join(rt.DataDir, "caches", namespace), &ocisqlite.Options{AllowSparseManifests: true})
-		if err != nil {
-			return nil, err
-		}
-		backends = append(backends, cache)
-		return cache, nil
-	})
+	labels, err := storage.NewCachedLabelStore(backend, 0)
 	if err != nil {
-		return nil, nil, errors.Join(err, closeBackends())
+		return nil, nil, nil, nil, nil, nil, nil, errors.Join(err, backend.Close())
 	}
-	return registry, closeBackends, nil
+	hosted := storage.NewHostedRegistry(backend, labels)
+	sparse := backend.SparseView()
+	newCache := func(namespace string) (oci.Registry, error) {
+		name, id := storage.ParseUpstreamCacheNamespace(namespace)
+		return storage.NewCacheRegistry(sparse, labels, name, id), nil
+	}
+	registry, err := cfg.Wrap(hosted, newCache)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, errors.Join(err, backend.Close())
+	}
+	return registry, backend, backend, labels, newCache, backend.Ping, backend.Close, nil
 }
 
-func buildBasicUIHandler(registry oci.Registry, allowManage bool, sessionTTL time.Duration, authenticator *auth.BasicAuthenticator) http.Handler {
-	uiOpts := &ociui.Options{
-		AllowManage: allowManage,
-		SessionTTL:  sessionTTL,
+func buildUIHandler(
+	cfg config.Config,
+	rt runtimeSettings,
+	registry oci.Registry,
+	catalog storage.CatalogSearch,
+	manifests storage.ManifestSearch,
+	labels *storage.CachedLabelStore,
+	authenticator *auth.BasicAuthenticator,
+) (http.Handler, error) {
+	return ui.New(ui.Options{
+		Registry:    registry,
+		Catalog:     catalog,
+		Manifests:   manifests,
+		Labels:      labels,
+		Auth:        authenticator,
+		AllowManage: rt.UIAllowManage,
+		SessionTTL:  rt.UISessionTTL,
+		ExternalURL: rt.ExternalURL,
+		LogoSVG:     cairnLogoSVG,
+		Status:      buildUIStatusInfo(cfg, rt, authenticator),
+	})
+}
+
+func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *auth.BasicAuthenticator) ui.StatusInfo {
+	authMode := cfg.Auth.Mode()
+	anonPull := authenticator != nil && authenticator.AllowsAnonymousPull()
+
+	var ociUpstreams []ui.UpstreamStatus
+	for _, u := range cfg.Upstreams {
+		ociUpstreams = append(ociUpstreams, ui.UpstreamStatus{
+			Name:            u.Name,
+			Target:          u.Host,
+			Match:           append([]string(nil), u.Match...),
+			FallbackOnError: u.FallbackTagsOnError,
+		})
 	}
-	if authenticator != nil {
-		uiOpts.Authenticate = authenticator.VerifyCredentials
-		uiOpts.ContextWithUser = func(ctx context.Context, username string) context.Context {
-			return auth.WithPrincipal(ctx, auth.Principal{Username: username})
+
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
+	var genericCfg *config.GenericConfig
+	var aptCfg *config.APTConfig
+	var gitCfg *config.GitConfig
+	if cfg.Packages != nil {
+		goCfg = cfg.Packages.Go
+		npmCfg = cfg.Packages.NPM
+		pypiCfg = cfg.Packages.PyPI
+		cargoCfg = cfg.Packages.Cargo
+		nugetCfg = cfg.Packages.NuGet
+		composerCfg = cfg.Packages.Composer
+		mavenCfg = cfg.Packages.Maven
+		rubygemsCfg = cfg.Packages.RubyGems
+		genericCfg = cfg.Packages.Generic
+		aptCfg = cfg.Packages.APT
+		gitCfg = cfg.Packages.Git
+	}
+
+	toEco := func(name, display, mount string, ecoCfg *config.PackageEcosystemConfig) ui.EcosystemStatus {
+		st := ui.EcosystemStatus{
+			Name:        name,
+			DisplayName: display,
+			MountPath:   mount,
+			Enabled:     ecoCfg.IsEnabled(),
 		}
+		if ecoCfg != nil {
+			for _, u := range ecoCfg.Upstreams {
+				st.Upstreams = append(st.Upstreams, ui.UpstreamStatus{
+					Name:            u.Name,
+					Target:          u.URL,
+					Match:           u.EffectiveMatch(),
+					Exclude:         append([]string(nil), u.Exclude...),
+					IndexTTL:        u.IndexTTL,
+					FallbackOnError: u.FallbackOnError,
+				})
+			}
+		}
+		return st
 	}
-	return ociui.NewWithOptions(registry, uiOpts)
+
+	return ui.StatusInfo{
+		Storage:       rt.Storage,
+		AuthMode:      authMode,
+		AnonymousPull: anonPull,
+		AllowManage:   rt.UIAllowManage,
+		ExternalURL:   rt.ExternalURL,
+		OCIUpstreams:  ociUpstreams,
+		Ecosystems: []ui.EcosystemStatus{
+			{Name: "git", DisplayName: "Git", MountPath: "/git", Enabled: gitCfg.IsEnabled()},
+			toEco("go", "Go", "/pkg/go", goCfg),
+			toEco("npm", "npm", "/pkg/npm", npmCfg),
+			toEco("pypi", "PyPI", "/pkg/pypi", pypiCfg),
+			toEco("cargo", "Cargo", "/pkg/cargo", cargoCfg),
+			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
+			toEco("composer", "Composer", "/pkg/composer", composerCfg),
+			toEco("maven", "Maven", "/pkg/maven", mavenCfg),
+			toEco("rubygems", "RubyGems", "/pkg/rubygems", rubygemsCfg),
+			{Name: "generic", DisplayName: "Generic", MountPath: "/pkg/generic", Enabled: genericCfg.IsEnabled()},
+			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
+		},
+	}
 }

@@ -24,12 +24,13 @@ const (
 
 // Config holds the full configuration for the unified registry binary.
 type Config struct {
-	Version   int            `yaml:"version"`
-	Storage   *StorageConfig `yaml:"storage"`
-	Server    *ServerConfig  `yaml:"server"`
-	Auth      *AuthConfig    `yaml:"auth"`
-	UI        *UIConfig      `yaml:"ui"`
-	Upstreams []Upstream     `yaml:"upstreams"`
+	Version   int             `yaml:"version"`
+	Storage   *StorageConfig  `yaml:"storage"`
+	Server    *ServerConfig   `yaml:"server"`
+	Auth      *AuthConfig     `yaml:"auth"`
+	UI        *UIConfig       `yaml:"ui"`
+	Upstreams []Upstream      `yaml:"upstreams"`
+	Packages  *PackagesConfig `yaml:"packages"`
 }
 
 // StorageConfig selects the registry storage backend. At most one of SQLite,
@@ -50,6 +51,7 @@ type MemoryStorageConfig struct{}
 // server defaults to HTTP on 127.0.0.1:5000.
 type ServerConfig struct {
 	ShutdownTimeout string            `yaml:"shutdown_timeout"`
+	ExternalURL     string            `yaml:"external_url"`
 	HTTP            *HTTPServerConfig `yaml:"http"`
 }
 
@@ -115,6 +117,7 @@ func Load(filename string) (Config, error) {
 			st.SessionTokenFile = filepath.Join(baseDir, st.SessionTokenFile)
 		}
 	}
+	cfg.Packages.resolvePaths(baseDir)
 	return cfg, nil
 }
 
@@ -155,6 +158,11 @@ func (cfg Config) Validate() error {
 	if cfg.UI != nil {
 		if err := cfg.UI.Validate(); err != nil {
 			return fmt.Errorf("ui: %w", err)
+		}
+	}
+	if cfg.Packages != nil {
+		if err := cfg.Packages.Validate(); err != nil {
+			return fmt.Errorf("packages: %w", err)
 		}
 	}
 	names := make(map[string]bool)
@@ -211,6 +219,11 @@ func (s StorageConfig) Validate() error {
 func (s ServerConfig) Validate() error {
 	if _, err := s.ParsedShutdownTimeout(); err != nil {
 		return err
+	}
+	if s.ExternalURL != "" {
+		if err := validateUpstreamURL(s.ExternalURL); err != nil {
+			return fmt.Errorf("external_url: %w", err)
+		}
 	}
 	if s.HTTP != nil && s.HTTP.Listen != "" {
 		if err := ValidateListenAddress(s.HTTP.Listen); err != nil {

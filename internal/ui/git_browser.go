@@ -1,0 +1,1141 @@
+package ui
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/diff"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/generic"
+)
+
+const (
+	maxBlobViewBytes = 2 << 20 // 2 MiB max inline text view
+	maxDiffFiles     = 64
+	maxDiffLines     = 2000
+	commitsPerPage   = 30
+)
+
+type gitRefOption struct {
+	Name   string
+	Kind   string // "branch" or "tag"
+	URL    string
+	Active bool
+}
+
+type gitBreadcrumb struct {
+	Name string
+	URL  string
+}
+
+type gitTreeEntry struct {
+	Name   string
+	Path   string
+	IsDir  bool
+	IsLink bool
+	IsSub  bool
+	Mode   string
+	Size   string
+	URL    string
+}
+
+type gitCommitSummary struct {
+	Hash       string
+	ShortHash  string
+	Subject    string
+	Body       string
+	AuthorName string
+	AuthorMail string
+	When       string
+	URL        string
+	TreeURL    string
+	Parents    []string
+}
+
+type gitDiffLine struct {
+	Class string
+	Text  string
+}
+
+type gitDiffFile struct {
+	Name     string
+	Status   string // added, deleted, modified, renamed, binary
+	Added    int
+	Deleted  int
+	IsBinary bool
+	Lines    []gitDiffLine
+}
+
+type gitRepoHeader struct {
+	DisplayName   string
+	OCIRepo       string
+	BasePath      string // "/git/<displayName>"
+	CloneURL      string
+	OCIURL        string
+	ReleasesURL   string
+	ActiveTab     string // "code", "commits", "refs"
+	CurrentRef    string
+	DefaultBranch string
+	RefCount      int
+	PackCount     int
+	HasBundle     bool
+	RefOptions    []gitRefOption
+	TarGzURL      string
+	ZipURL        string
+}
+
+type gitTreePageData struct {
+	basePageData
+	Repo        gitRepoHeader
+	CurrentPath string
+	Breadcrumbs []gitBreadcrumb
+	ParentURL   string
+	HeadCommit  *gitCommitSummary
+	Entries     []gitTreeEntry
+	ReadmeName  string
+	ReadmeHTML  template.HTML
+	HasMermaid  bool
+	IsEmptyRepo bool
+}
+
+type gitBlobPageData struct {
+	basePageData
+	Repo         gitRepoHeader
+	CurrentPath  string
+	Filename     string
+	Breadcrumbs  []gitBreadcrumb
+	RawURL       string
+	ToggleURL    string
+	IsMarkdown   bool
+	RenderAsMD   bool
+	MarkdownHTML template.HTML
+	HasMermaid   bool
+	IsImage      bool
+	IsBinary     bool
+	IsTooLarge   bool
+	SizeLabel    string
+	LineCount    int
+	LangName     string
+	CodeHTML     template.HTML
+	RawCode      string
+}
+
+type gitCommitsPageData struct {
+	basePageData
+	Repo    gitRepoHeader
+	Commits []gitCommitSummary
+	NextURL string
+}
+
+type gitCommitDetailPageData struct {
+	basePageData
+	Repo        gitRepoHeader
+	Commit      gitCommitSummary
+	Files       []gitDiffFile
+	TotalAdd    int
+	TotalDel    int
+	DiffTrimmed bool
+}
+
+type gitRefRow struct {
+	Name     string
+	Kind     string
+	IsHead   bool
+	ShortOID string
+	Subject  string
+	Author   string
+	When     string
+	TreeURL  string
+	TarGzURL string
+	ZipURL   string
+}
+
+type gitRefsPageData struct {
+	basePageData
+	Repo     gitRepoHeader
+	Branches []gitRefRow
+	Tags     []gitRefRow
+}
+
+func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rest := strings.TrimPrefix(r.URL.Path, "/git/")
+	if rest == "" {
+		http.Redirect(w, r, "/?type=git", http.StatusSeeOther)
+		return
+	}
+
+	rawRepo, actionPath, hasAction := strings.Cut(rest, "/-/")
+	displayName, ociRepo, err := gitpkg.RepoForGit(rawRepo)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !p.Can(ociRepo, auth.ActionPull) {
+		if p.Anonymous {
+			http.Redirect(w, r, "/_login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			return
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	store := gitpkg.NewStore(h.scopedReg)
+	st, _, err := store.LoadState(r.Context(), ociRepo)
+	if err != nil {
+		http.Error(w, "failed to load git repository", http.StatusInternalServerError)
+		return
+	}
+	if st == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if st.Name != "" {
+		displayName = st.Name
+	}
+
+	objStore := store.OpenObjectStore(r.Context(), ociRepo, st.Packs)
+	defer objStore.Close()
+
+	baseURL := packages.ExternalBaseURL(r, h.opts.ExternalURL)
+
+	if !hasAction {
+		defaultRef := defaultRefName(st)
+		h.renderGitTree(w, r, p, st, objStore, ociRepo, displayName, baseURL, defaultRef, "")
+		return
+	}
+
+	action, sub, _ := strings.Cut(actionPath, "/")
+	switch action {
+	case "tree":
+		ref, subPath, ok := resolveRefAndPath(st, objStore, sub)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		h.renderGitTree(w, r, p, st, objStore, ociRepo, displayName, baseURL, ref, subPath)
+	case "blob":
+		ref, subPath, ok := resolveRefAndPath(st, objStore, sub)
+		if !ok || subPath == "" {
+			http.NotFound(w, r)
+			return
+		}
+		h.renderGitBlob(w, r, p, st, objStore, ociRepo, displayName, baseURL, ref, subPath)
+	case "raw":
+		ref, subPath, ok := resolveRefAndPath(st, objStore, sub)
+		if !ok || subPath == "" {
+			http.NotFound(w, r)
+			return
+		}
+		h.serveGitRaw(w, r, st, objStore, ref, subPath)
+	case "commits":
+		ref := sub
+		if ref == "" {
+			ref = defaultRefName(st)
+		}
+		h.renderGitCommits(w, r, p, st, objStore, ociRepo, displayName, baseURL, ref)
+	case "commit":
+		h.renderGitCommitDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
+	case "refs":
+		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
+	case "archive":
+		h.serveGitArchive(w, r, st, objStore, displayName, sub)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func defaultRefName(st *gitpkg.RepoState) string {
+	if st.Head != "" && st.Refs[st.Head] != "" {
+		return strings.TrimPrefix(st.Head, "refs/heads/")
+	}
+	if st.Refs["refs/heads/main"] != "" {
+		return "main"
+	}
+	if st.Refs["refs/heads/master"] != "" {
+		return "master"
+	}
+	for _, ref := range gitpkg.SortedRefNames(st.Refs) {
+		if strings.HasPrefix(ref, "refs/heads/") {
+			return strings.TrimPrefix(ref, "refs/heads/")
+		}
+	}
+	for _, ref := range gitpkg.SortedRefNames(st.Refs) {
+		return strings.TrimPrefix(ref, "refs/tags/")
+	}
+	return "main"
+}
+
+// resolveRefAndPath splits "<ref>[/<path>]" using the repository's actual
+// branch/tag names (supporting slash-containing branch names like "feature/ui")
+// and falling back to commit hashes.
+func resolveRefAndPath(st *gitpkg.RepoState, objStore *gitpkg.ObjectStore, raw string) (refName, subPath string, ok bool) {
+	raw = strings.Trim(raw, "/")
+	if raw == "" {
+		return defaultRefName(st), "", true
+	}
+
+	bestRef := ""
+	for fullRef := range st.Refs {
+		short := fullRef
+		switch {
+		case strings.HasPrefix(fullRef, "refs/heads/"):
+			short = strings.TrimPrefix(fullRef, "refs/heads/")
+		case strings.HasPrefix(fullRef, "refs/tags/"):
+			short = strings.TrimPrefix(fullRef, "refs/tags/")
+		}
+		if raw == short || strings.HasPrefix(raw, short+"/") {
+			if len(short) > len(bestRef) {
+				bestRef = short
+			}
+		}
+	}
+	if bestRef != "" {
+		rest := strings.TrimPrefix(raw, bestRef)
+		rest = strings.TrimPrefix(rest, "/")
+		return bestRef, cleanSubPath(rest), true
+	}
+
+	first, rest, _ := strings.Cut(raw, "/")
+	if len(first) == 40 && isHexString(first) {
+		h := plumbing.NewHash(first)
+		if objStore.HasEncodedObject(h) == nil {
+			return first, cleanSubPath(rest), true
+		}
+	}
+	return "", "", false
+}
+
+func cleanSubPath(p string) string {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + p)
+	return strings.TrimPrefix(cleaned, "/")
+}
+
+func isHexString(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func resolveCommitForRef(st *gitpkg.RepoState, objStore *gitpkg.ObjectStore, ref string) (*object.Commit, error) {
+	var oidHex string
+	if v := st.Refs["refs/heads/"+ref]; v != "" {
+		oidHex = v
+	} else if v := st.Refs["refs/tags/"+ref]; v != "" {
+		oidHex = v
+	} else if v := st.Refs[ref]; v != "" {
+		oidHex = v
+	} else if len(ref) == 40 && isHexString(ref) {
+		oidHex = ref
+	} else {
+		return nil, plumbing.ErrObjectNotFound
+	}
+
+	h := plumbing.NewHash(oidHex)
+	if c, err := object.GetCommit(objStore, h); err == nil {
+		return c, nil
+	}
+	// Peel annotated tag if ref points to a tag object.
+	if tag, err := object.GetTag(objStore, h); err == nil {
+		return tag.Commit()
+	}
+	return nil, plumbing.ErrObjectNotFound
+}
+
+func (h *handler) buildRepoHeader(ctx context.Context, st *gitpkg.RepoState, ociRepo, displayName, baseURL, currentRef, activeTab string) gitRepoHeader {
+	basePath := "/git/" + displayName
+	opts := make([]gitRefOption, 0, len(st.Refs))
+	for _, full := range gitpkg.SortedRefNames(st.Refs) {
+		switch {
+		case strings.HasPrefix(full, "refs/heads/"):
+			name := strings.TrimPrefix(full, "refs/heads/")
+			opts = append(opts, gitRefOption{
+				Name:   name,
+				Kind:   "branch",
+				URL:    basePath + "/-/tree/" + escapePathSegments(name),
+				Active: name == currentRef,
+			})
+		case strings.HasPrefix(full, "refs/tags/"):
+			name := strings.TrimPrefix(full, "refs/tags/")
+			opts = append(opts, gitRefOption{
+				Name:   name,
+				Kind:   "tag",
+				URL:    basePath + "/-/tree/" + escapePathSegments(name),
+				Active: name == currentRef,
+			})
+		}
+	}
+	escRef := escapePathSegments(currentRef)
+	releasesURL := ""
+	if genRepo, err := generic.RepoForPackage(displayName); err == nil {
+		if _, err := h.scopedReg.ResolveTag(ctx, genRepo, "_index"); err == nil {
+			releasesURL = "/packages/generic/" + genRepo
+		}
+	}
+	return gitRepoHeader{
+		DisplayName:   displayName,
+		OCIRepo:       ociRepo,
+		BasePath:      basePath,
+		CloneURL:      fmt.Sprintf("%s/git/%s.git", baseURL, displayName),
+		OCIURL:        "/" + ociRepo + "/tags/list",
+		ReleasesURL:   releasesURL,
+		ActiveTab:     activeTab,
+		CurrentRef:    currentRef,
+		DefaultBranch: defaultRefName(st),
+		RefCount:      len(st.Refs),
+		PackCount:     len(st.Packs),
+		HasBundle:     st.Bundle != nil,
+		RefOptions:    opts,
+		TarGzURL:      basePath + "/-/archive/" + escRef + ".tar.gz",
+		ZipURL:        basePath + "/-/archive/" + escRef + ".zip",
+	}
+}
+
+func buildBreadcrumbs(basePath, ref, currentPath string, lastIsFile bool) []gitBreadcrumb {
+	if currentPath == "" {
+		return nil
+	}
+	parts := strings.Split(currentPath, "/")
+	out := make([]gitBreadcrumb, 0, len(parts))
+	escRef := escapePathSegments(ref)
+	for i, seg := range parts {
+		sub := strings.Join(parts[:i+1], "/")
+		kind := "tree"
+		if lastIsFile && i == len(parts)-1 {
+			kind = "blob"
+		}
+		out = append(out, gitBreadcrumb{
+			Name: seg,
+			URL:  basePath + "/-/" + kind + "/" + escRef + "/" + escapePathSegments(sub),
+		})
+	}
+	return out
+}
+
+func commitSummaryFrom(c *object.Commit, basePath string) gitCommitSummary {
+	msg := strings.TrimSpace(c.Message)
+	subject, body, _ := strings.Cut(msg, "\n")
+	body = strings.TrimSpace(body)
+	parents := make([]string, 0, len(c.ParentHashes))
+	for _, ph := range c.ParentHashes {
+		parents = append(parents, ph.String())
+	}
+	hashStr := c.Hash.String()
+	return gitCommitSummary{
+		Hash:       hashStr,
+		ShortHash:  hashStr[:min(8, len(hashStr))],
+		Subject:    subject,
+		Body:       body,
+		AuthorName: c.Author.Name,
+		AuthorMail: c.Author.Email,
+		When:       c.Author.When.UTC().Format("2006-01-02 15:04 UTC"),
+		URL:        basePath + "/-/commit/" + hashStr,
+		TreeURL:    basePath + "/-/tree/" + hashStr,
+		Parents:    parents,
+	}
+}
+
+func (h *handler) renderGitTree(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL, ref, subPath string,
+) {
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
+
+	if len(st.Refs) == 0 {
+		data := gitTreePageData{
+			basePageData: h.baseData(r, p, displayName+" (Git)", "catalog"),
+			Repo:         header,
+			IsEmptyRepo:  true,
+		}
+		renderTemplate(w, r, gitTreeTmpl, data)
+		return
+	}
+
+	commit, err := resolveCommitForRef(st, objStore, ref)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	rootTree, err := commit.Tree()
+	if err != nil {
+		http.Error(w, "failed to read git tree", http.StatusInternalServerError)
+		return
+	}
+
+	targetTree := rootTree
+	if subPath != "" {
+		targetTree, err = rootTree.Tree(subPath)
+		if err != nil {
+			// If user navigated to /-/tree/<ref>/<file>, redirect cleanly to /-/blob/.
+			if _, fileErr := rootTree.File(subPath); fileErr == nil {
+				http.Redirect(w, r, header.BasePath+"/-/blob/"+escapePathSegments(ref)+"/"+escapePathSegments(subPath), http.StatusSeeOther)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+	}
+
+	escRef := escapePathSegments(ref)
+	entries := make([]gitTreeEntry, 0, len(targetTree.Entries))
+	var readmeEntry *object.TreeEntry
+	for i := range targetTree.Entries {
+		e := targetTree.Entries[i]
+		entryPath := e.Name
+		if subPath != "" {
+			entryPath = subPath + "/" + e.Name
+		}
+		item := gitTreeEntry{
+			Name: e.Name,
+			Path: entryPath,
+			Mode: fmt.Sprintf("%06o", uint32(e.Mode)),
+		}
+		switch e.Mode {
+		case filemode.Dir:
+			item.IsDir = true
+			item.URL = header.BasePath + "/-/tree/" + escRef + "/" + escapePathSegments(entryPath)
+		case filemode.Submodule:
+			item.IsSub = true
+			item.Size = e.Hash.String()[:8]
+		case filemode.Symlink:
+			item.IsLink = true
+			item.URL = header.BasePath + "/-/blob/" + escRef + "/" + escapePathSegments(entryPath)
+		default:
+			item.URL = header.BasePath + "/-/blob/" + escRef + "/" + escapePathSegments(entryPath)
+			if sz, err := objStore.EncodedObjectSize(e.Hash); err == nil {
+				item.Size = formatBytes(sz)
+			}
+			if readmeEntry == nil && strings.EqualFold(e.Name, "README.md") {
+				cp := e
+				readmeEntry = &cp
+			}
+		}
+		entries = append(entries, item)
+	}
+
+	// Sort directories first, then files, alphabetically.
+	slices.SortFunc(entries, func(a, b gitTreeEntry) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+
+	parentURL := ""
+	if subPath != "" {
+		parent := path.Dir(subPath)
+		if parent == "." || parent == "" {
+			parentURL = header.BasePath + "/-/tree/" + escRef
+		} else {
+			parentURL = header.BasePath + "/-/tree/" + escRef + "/" + escapePathSegments(parent)
+		}
+	}
+
+	var readmeName string
+	var readmeHTML template.HTML
+	var hasMermaid bool
+	if readmeEntry != nil {
+		if blob, err := object.GetBlob(objStore, readmeEntry.Hash); err == nil && blob.Size <= maxBlobViewBytes {
+			if br, err := blob.Reader(); err == nil {
+				raw, readErr := io.ReadAll(io.LimitReader(br, maxBlobViewBytes))
+				_ = br.Close()
+				if readErr == nil {
+					readmePath := readmeEntry.Name
+					if subPath != "" {
+						readmePath = subPath + "/" + readmeEntry.Name
+					}
+					viewBase := header.BasePath + "/-/blob/" + escRef
+					rawBase := header.BasePath + "/-/raw/" + escRef
+					if res, err := renderMarkdown(raw, readmePath, viewBase, rawBase); err == nil {
+						readmeName = readmeEntry.Name
+						readmeHTML = res.HTML
+						hasMermaid = res.HasMermaid
+					}
+				}
+			}
+		}
+	}
+
+	headSum := commitSummaryFrom(commit, header.BasePath)
+	base := h.baseData(r, p, displayName, "catalog")
+	base.ChromaCSS = chromaThemeCSS()
+	base.HasMermaid = hasMermaid
+	data := gitTreePageData{
+		basePageData: base,
+		Repo:         header,
+		CurrentPath:  subPath,
+		Breadcrumbs:  buildBreadcrumbs(header.BasePath, ref, subPath, false),
+		ParentURL:    parentURL,
+		HeadCommit:   &headSum,
+		Entries:      entries,
+		ReadmeName:   readmeName,
+		ReadmeHTML:   readmeHTML,
+		HasMermaid:   hasMermaid,
+	}
+	renderTemplate(w, r, gitTreeTmpl, data)
+}
+
+func (h *handler) renderGitBlob(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL, ref, subPath string,
+) {
+	commit, err := resolveCommitForRef(st, objStore, ref)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	rootTree, err := commit.Tree()
+	if err != nil {
+		http.Error(w, "failed to read git tree", http.StatusInternalServerError)
+		return
+	}
+	file, err := rootTree.File(subPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
+	escRef := escapePathSegments(ref)
+	escPath := escapePathSegments(subPath)
+	rawURL := header.BasePath + "/-/raw/" + escRef + "/" + escPath
+	filename := path.Base(subPath)
+
+	base := h.baseData(r, p, filename+" · "+displayName, "catalog")
+	base.ChromaCSS = chromaThemeCSS()
+
+	data := gitBlobPageData{
+		basePageData: base,
+		Repo:         header,
+		CurrentPath:  subPath,
+		Filename:     filename,
+		Breadcrumbs:  buildBreadcrumbs(header.BasePath, ref, subPath, true),
+		RawURL:       rawURL,
+		SizeLabel:    formatBytes(file.Size),
+	}
+
+	if isImageFilename(filename) {
+		data.IsImage = true
+		renderTemplate(w, r, gitBlobTmpl, data)
+		return
+	}
+
+	if file.Size > maxBlobViewBytes {
+		data.IsTooLarge = true
+		renderTemplate(w, r, gitBlobTmpl, data)
+		return
+	}
+
+	br, err := file.Reader()
+	if err != nil {
+		http.Error(w, "failed to read file", http.StatusInternalServerError)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(br, maxBlobViewBytes+1))
+	_ = br.Close()
+	if err != nil {
+		http.Error(w, "failed to read file", http.StatusInternalServerError)
+		return
+	}
+	if int64(len(raw)) > maxBlobViewBytes {
+		data.IsTooLarge = true
+		renderTemplate(w, r, gitBlobTmpl, data)
+		return
+	}
+
+	if isBinaryContent(raw) {
+		data.IsBinary = true
+		renderTemplate(w, r, gitBlobTmpl, data)
+		return
+	}
+
+	if isMarkdownFilename(filename) {
+		data.IsMarkdown = true
+		plain := r.URL.Query().Get("plain") == "1"
+		if !plain {
+			viewBase := header.BasePath + "/-/blob/" + escRef
+			rawBase := header.BasePath + "/-/raw/" + escRef
+			if res, err := renderMarkdown(raw, subPath, viewBase, rawBase); err == nil {
+				data.RenderAsMD = true
+				data.MarkdownHTML = res.HTML
+				data.HasMermaid = res.HasMermaid
+				data.basePageData.HasMermaid = res.HasMermaid
+				data.ToggleURL = header.BasePath + "/-/blob/" + escRef + "/" + escPath + "?plain=1"
+				data.RawCode = string(raw)
+				renderTemplate(w, r, gitBlobTmpl, data)
+				return
+			}
+		}
+		data.ToggleURL = header.BasePath + "/-/blob/" + escRef + "/" + escPath
+	}
+
+	rendered, lineCount, langName := highlightFile(filename, raw)
+	data.CodeHTML = rendered
+	data.LineCount = lineCount
+	data.LangName = langName
+	data.RawCode = string(raw)
+	renderTemplate(w, r, gitBlobTmpl, data)
+}
+
+func (h *handler) serveGitRaw(
+	w http.ResponseWriter,
+	r *http.Request,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ref, subPath string,
+) {
+	commit, err := resolveCommitForRef(st, objStore, ref)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	rootTree, err := commit.Tree()
+	if err != nil {
+		http.Error(w, "failed to read git tree", http.StatusInternalServerError)
+		return
+	}
+	file, err := rootTree.File(subPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	br, err := file.Reader()
+	if err != nil {
+		http.Error(w, "failed to read file", http.StatusInternalServerError)
+		return
+	}
+	defer br.Close()
+
+	// Strict CSP + nosniff so untrusted repository files (HTML, JS, SVG)
+	// cannot execute scripts on Cairn's origin.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
+
+	ext := strings.ToLower(path.Ext(subPath))
+	ct := ""
+	switch ext {
+	case ".svg":
+		ct = "image/svg+xml"
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif":
+		ct = mime.TypeByExtension(ext)
+	case ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs":
+		ct = "text/plain; charset=utf-8"
+	default:
+		ct = "text/plain; charset=utf-8"
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, br)
+}
+
+func (h *handler) renderGitCommits(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL, ref string,
+) {
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "commits")
+
+	startRef := ref
+	if after := strings.TrimSpace(r.URL.Query().Get("after")); len(after) == 40 && isHexString(after) {
+		startRef = after
+	}
+
+	startCommit, err := resolveCommitForRef(st, objStore, startRef)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	// Walk first-parent/BFS history in reverse chronological order (capped to
+	// commitsPerPage + 1 to detect whether a next page exists).
+	commits := make([]gitCommitSummary, 0, commitsPerPage)
+	seen := make(map[plumbing.Hash]bool)
+	cur := startCommit
+	var nextHash string
+	for cur != nil {
+		if seen[cur.Hash] {
+			break
+		}
+		seen[cur.Hash] = true
+		if len(commits) == commitsPerPage {
+			nextHash = cur.Hash.String()
+			break
+		}
+		commits = append(commits, commitSummaryFrom(cur, header.BasePath))
+		if len(cur.ParentHashes) == 0 {
+			break
+		}
+		next, err := object.GetCommit(objStore, cur.ParentHashes[0])
+		if err != nil {
+			break
+		}
+		cur = next
+	}
+
+	nextURL := ""
+	if nextHash != "" {
+		nextURL = header.BasePath + "/-/commits/" + escapePathSegments(ref) + "?after=" + nextHash
+	}
+
+	data := gitCommitsPageData{
+		basePageData: h.baseData(r, p, "Commits · "+displayName, "catalog"),
+		Repo:         header,
+		Commits:      commits,
+		NextURL:      nextURL,
+	}
+	renderTemplate(w, r, gitCommitsTmpl, data)
+}
+
+func (h *handler) renderGitCommitDetail(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL, sha string,
+) {
+	if len(sha) != 40 || !isHexString(sha) {
+		http.NotFound(w, r)
+		return
+	}
+	commit, err := object.GetCommit(objStore, plumbing.NewHash(sha))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	commitTree, err := commit.Tree()
+	if err != nil {
+		http.Error(w, "failed to load commit tree", http.StatusInternalServerError)
+		return
+	}
+
+	var parentTree *object.Tree
+	if len(commit.ParentHashes) > 0 {
+		if parent, err := object.GetCommit(objStore, commit.ParentHashes[0]); err == nil {
+			parentTree, _ = parent.Tree()
+		}
+	}
+	if parentTree == nil {
+		parentTree = &object.Tree{}
+	}
+
+	patch, err := parentTree.Patch(commitTree)
+	if err != nil {
+		http.Error(w, "failed to generate commit diff", http.StatusInternalServerError)
+		return
+	}
+
+	var files []gitDiffFile
+	totalAdd, totalDel := 0, 0
+	totalLines := 0
+	trimmed := false
+
+	for _, fp := range patch.FilePatches() {
+		if len(files) >= maxDiffFiles || totalLines >= maxDiffLines {
+			trimmed = true
+			break
+		}
+		from, to := fp.Files()
+		df := gitDiffFile{IsBinary: fp.IsBinary()}
+		switch {
+		case from == nil && to != nil:
+			df.Name = to.Path()
+			df.Status = "added"
+		case from != nil && to == nil:
+			df.Name = from.Path()
+			df.Status = "deleted"
+		case from != nil && to != nil && from.Path() != to.Path():
+			df.Name = from.Path() + " → " + to.Path()
+			df.Status = "renamed"
+		case to != nil:
+			df.Name = to.Path()
+			df.Status = "modified"
+		}
+
+		if !fp.IsBinary() {
+			for _, chunk := range fp.Chunks() {
+				content := chunk.Content()
+				if content == "" {
+					continue
+				}
+				lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+				var prefix, cls string
+				switch chunk.Type() {
+				case diff.Add:
+					prefix, cls = "+", "diff-add"
+				case diff.Delete:
+					prefix, cls = "-", "diff-del"
+				default:
+					prefix, cls = " ", ""
+				}
+				for _, ln := range lines {
+					if totalLines >= maxDiffLines {
+						trimmed = true
+						break
+					}
+					if chunk.Type() == diff.Add {
+						df.Added++
+						totalAdd++
+					} else if chunk.Type() == diff.Delete {
+						df.Deleted++
+						totalDel++
+					}
+					df.Lines = append(df.Lines, gitDiffLine{Class: cls, Text: prefix + ln})
+					totalLines++
+				}
+			}
+		}
+		files = append(files, df)
+	}
+
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
+	sum := commitSummaryFrom(commit, header.BasePath)
+	data := gitCommitDetailPageData{
+		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
+		Repo:         header,
+		Commit:       sum,
+		Files:        files,
+		TotalAdd:     totalAdd,
+		TotalDel:     totalDel,
+		DiffTrimmed:  trimmed,
+	}
+	renderTemplate(w, r, gitCommitDetailTmpl, data)
+}
+
+func (h *handler) renderGitRefs(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL string,
+) {
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "refs")
+	var branches, tags []gitRefRow
+
+	for _, full := range gitpkg.SortedRefNames(st.Refs) {
+		oidHex := st.Refs[full]
+		shortOID := oidHex[:min(8, len(oidHex))]
+		row := gitRefRow{ShortOID: shortOID}
+
+		if c, err := resolveCommitForRef(st, objStore, full); err == nil {
+			subject, _, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
+			row.Subject = subject
+			row.Author = c.Author.Name
+			row.When = c.Author.When.UTC().Format("2006-01-02")
+		}
+
+		switch {
+		case strings.HasPrefix(full, "refs/heads/"):
+			name := strings.TrimPrefix(full, "refs/heads/")
+			esc := escapePathSegments(name)
+			row.Name = name
+			row.Kind = "branch"
+			row.IsHead = full == st.Head
+			row.TreeURL = header.BasePath + "/-/tree/" + esc
+			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
+			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
+			branches = append(branches, row)
+		case strings.HasPrefix(full, "refs/tags/"):
+			name := strings.TrimPrefix(full, "refs/tags/")
+			esc := escapePathSegments(name)
+			row.Name = name
+			row.Kind = "tag"
+			row.TreeURL = header.BasePath + "/-/tree/" + esc
+			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
+			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
+			tags = append(tags, row)
+		}
+	}
+
+	data := gitRefsPageData{
+		basePageData: h.baseData(r, p, "Refs · "+displayName, "catalog"),
+		Repo:         header,
+		Branches:     branches,
+		Tags:         tags,
+	}
+	renderTemplate(w, r, gitRefsTmpl, data)
+}
+
+func (h *handler) serveGitArchive(
+	w http.ResponseWriter,
+	r *http.Request,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	displayName, spec string,
+) {
+	var format, ref string
+	switch {
+	case strings.HasSuffix(spec, ".tar.gz"):
+		format = "tar.gz"
+		ref = strings.TrimSuffix(spec, ".tar.gz")
+	case strings.HasSuffix(spec, ".zip"):
+		format = "zip"
+		ref = strings.TrimSuffix(spec, ".zip")
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	commit, err := resolveCommitForRef(st, objStore, ref)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		http.Error(w, "failed to load git tree", http.StatusInternalServerError)
+		return
+	}
+
+	repoBase := path.Base(displayName)
+	safeRef := strings.NewReplacer("/", "-", "\\", "-", " ", "_").Replace(ref)
+	prefix := repoBase + "-" + safeRef
+	filename := prefix + "." + format
+	modTime := commit.Author.When.UTC()
+	if modTime.IsZero() {
+		modTime = time.Unix(0, 0).UTC()
+	}
+
+	if format == "tar.gz" {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		gw := gzip.NewWriter(w)
+		tw := tar.NewWriter(gw)
+		_ = tree.Files().ForEach(func(f *object.File) error {
+			if f.Mode == filemode.Submodule {
+				return nil
+			}
+			hdr := &tar.Header{
+				Name:    prefix + "/" + f.Name,
+				Size:    f.Size,
+				Mode:    0o644,
+				ModTime: modTime,
+			}
+			if f.Mode == filemode.Executable {
+				hdr.Mode = 0o755
+			}
+			if f.Mode == filemode.Symlink {
+				if target, err := f.Contents(); err == nil {
+					hdr.Typeflag = tar.TypeSymlink
+					hdr.Linkname = target
+					hdr.Size = 0
+					return tw.WriteHeader(hdr)
+				}
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			fr, err := f.Reader()
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(tw, fr)
+			_ = fr.Close()
+			return copyErr
+		})
+		_ = tw.Close()
+		_ = gw.Close()
+		return
+	}
+
+	// Stream ZIP archive.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	_ = tree.Files().ForEach(func(f *object.File) error {
+		if f.Mode == filemode.Submodule {
+			return nil
+		}
+		fh := &zip.FileHeader{
+			Name:     prefix + "/" + f.Name,
+			Method:   zip.Deflate,
+			Modified: modTime,
+		}
+		if f.Mode == filemode.Executable {
+			fh.SetMode(0o755)
+		} else {
+			fh.SetMode(0o644)
+		}
+		fw, err := zw.CreateHeader(fh)
+		if err != nil {
+			return err
+		}
+		fr, err := f.Reader()
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(fw, fr)
+		_ = fr.Close()
+		return copyErr
+	})
+	if err := zw.Close(); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "failed to create zip archive", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(buf.Bytes())
+}

@@ -1,0 +1,934 @@
+package ui
+
+import (
+	"bytes"
+	"html/template"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+type basePageData struct {
+	Title       string
+	ActiveNav   string
+	AuthEnabled bool
+	SignedIn    bool
+	CanSignOut  bool
+	Principal   string
+	BaseURL     string
+	ChromaCSS   template.CSS
+	HasMermaid  bool
+}
+
+type loginPageData struct {
+	basePageData
+	Next      string
+	Username  string
+	Error     string
+	HasUsers  bool
+	HasTokens bool
+	HasProxy  bool
+}
+
+type catalogPageData struct {
+	basePageData
+	Query          string
+	SelectedType   string
+	SelectedOrigin string
+	LabelFilter    string
+	ClearLabelURL  string
+	OriginTabs     []filterTab
+	HasCached      bool
+	Tabs           []filterTab
+	Items          []catalogItem
+	TotalCount     int
+}
+
+type statusPageData struct {
+	basePageData
+	Status StatusInfo
+}
+
+var (
+	tmplFuncs = template.FuncMap{
+		"join": strings.Join,
+	}
+	catalogTmpl       = mustParsePage("catalog", catalogContentHTML)
+	packageDetailTmpl = mustParsePage("package_detail", packageDetailContentHTML)
+	pkgFilesTmpl      = mustParsePage("pkg_files", pkgFilesContentHTML)
+	statusTmpl        = mustParsePage("status", statusContentHTML)
+	loginTmpl         = mustParsePage("login", loginContentHTML)
+)
+
+func mustParsePage(name, content string) *template.Template {
+	t := template.Must(template.New("layout").Funcs(tmplFuncs).Parse(layoutHTML))
+	return template.Must(t.New("content").Parse(content))
+}
+
+func renderTemplate(w http.ResponseWriter, r *http.Request, tmpl *template.Template, data any) {
+	renderTemplateStatus(w, r, http.StatusOK, tmpl, data)
+}
+
+func renderTemplateStatus(w http.ResponseWriter, r *http.Request, status int, tmpl *template.Template, data any) {
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "layout", data); err != nil {
+		http.Error(w, "template error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(buf.Bytes())
+}
+
+const layoutHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · Cairn</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-soft: rgba(14, 165, 233, 0.12);
+      --gold: #d97706;
+      --danger: #dc2626;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --radius: 10px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-2: #1e293b;
+        --border: #1f2937;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.15);
+        --gold: #fbbf24;
+        --danger: #f87171;
+        --code-bg: #020617;
+        --code-text: #e2e8f0;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      position: sticky; top: 0; z-index: 10;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px; margin: 0 auto; padding: 0 20px;
+      height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 700; font-size: 1.08rem; color: var(--text); letter-spacing: -0.01em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand img { width: 28px; height: 28px; }
+    .nav { display: flex; align-items: center; gap: 6px; }
+    .nav a {
+      color: var(--muted); padding: 6px 12px; border-radius: 7px; font-size: 0.9rem; font-weight: 500;
+    }
+    .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
+    .nav a.active { color: var(--accent); background: var(--accent-soft); }
+    .auth-box { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+    .user-pill {
+      padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
+      border: 1px solid var(--border); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.8rem;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.86rem; font-weight: 500;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn:hover { background: var(--surface-2); text-decoration: none; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+    .btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
+    main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 56px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px;
+    }
+    .search-bar { display: flex; gap: 10px; margin-bottom: 18px; }
+    .search-bar input {
+      flex: 1; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.95rem;
+    }
+    .search-bar input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+    .tab-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted); font-size: 0.84rem; font-weight: 500;
+    }
+    .tab-pill:hover { color: var(--text); border-color: var(--accent); text-decoration: none; }
+    .tab-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .tab-count {
+      font-size: 0.75rem; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.74rem;
+      font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase;
+    }
+    .badge-oci   { background: rgba(100,116,139,0.16); color: var(--text); }
+    .badge-git   { background: rgba(234,88,12,0.16);   color: #ea580c; }
+    .badge-go    { background: rgba(0,173,216,0.16);   color: #0284c7; }
+    .badge-npm   { background: rgba(203,56,55,0.16);   color: #dc2626; }
+    .badge-pypi  { background: rgba(55,118,171,0.18);  color: #2563eb; }
+    .badge-cargo { background: rgba(217,119,6,0.18);   color: #d97706; }
+    .badge-nuget    { background: rgba(99,102,241,0.18);  color: #4f46e5; }
+    .badge-composer { background: rgba(139,92,246,0.18);  color: #7c3aed; }
+    .badge-maven    { background: rgba(13,148,136,0.16);  color: #0f766e; }
+    .badge-rubygems { background: rgba(190,24,93,0.16);   color: #be185d; }
+    .badge-generic  { background: rgba(5,150,105,0.16);   color: #047857; }
+    .badge-apt      { background: rgba(190,18,60,0.16);   color: #be123c; }
+    .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
+    .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
+    .badge-pub   { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
+    .badge-cache { background: rgba(14,165,233,0.14); color: var(--accent); text-transform: none; font-family: ui-monospace, monospace; }
+    @media (prefers-color-scheme: dark) {
+      .badge-pub   { color: #4ade80; }
+      .badge-git   { color: #fb923c; }
+      .badge-go    { color: #38bdf8; }
+      .badge-npm   { color: #f87171; }
+      .badge-pypi  { color: #60a5fa; }
+      .badge-cargo { color: #fbbf24; }
+      .badge-nuget    { color: #818cf8; }
+      .badge-composer { color: #a78bfa; }
+      .badge-maven    { color: #2dd4bf; }
+      .badge-rubygems { color: #f472b6; }
+      .badge-generic  { color: #34d399; }
+      .badge-apt      { color: #fb7185; }
+    }
+    .repo-list { display: flex; flex-direction: column; gap: 10px; }
+    .repo-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 15px 18px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); transition: border-color 0.12s ease;
+    }
+    .repo-row:hover { border-color: var(--accent); }
+    .repo-main { min-width: 0; flex: 1; }
+    .repo-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .repo-name { font-weight: 600; font-size: 1rem; color: var(--text); word-break: break-word; }
+    .repo-desc { margin: 4px 0 0; color: var(--muted); font-size: 0.88rem; }
+    .repo-meta {
+      display: flex; align-items: center; gap: 12px; color: var(--muted);
+      font-size: 0.82rem; white-space: nowrap;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .detail-header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+      flex-wrap: wrap; margin-bottom: 22px;
+    }
+    .detail-header h1 { margin: 6px 0 4px; font-size: 1.55rem; letter-spacing: -0.02em; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 22px; }
+    .snippet-box { position: relative; }
+    .snippet-label { font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+    pre.code {
+      margin: 0; padding: 12px 64px 12px 14px; border-radius: 8px;
+      background: var(--code-bg); color: var(--code-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.83rem; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    }
+    .copy-btn {
+      position: absolute; top: 30px; right: 8px; padding: 4px 9px; font-size: 0.75rem;
+      border-radius: 6px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.08); color: #e2e8f0; cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255,255,255,0.18); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+    .empty {
+      text-align: center; padding: 42px 24px; color: var(--muted);
+    }
+    .empty h2 { color: var(--text); margin: 0 0 8px; font-size: 1.15rem; }
+    .login-card { max-width: 400px; margin: 48px auto; }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+    .field label { font-size: 0.85rem; font-weight: 500; }
+    .field input {
+      padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.92rem;
+    }
+    .alert {
+      padding: 10px 12px; border-radius: 8px; margin-bottom: 14px;
+      background: rgba(220,38,38,0.12); color: var(--danger); font-size: 0.88rem;
+    }
+    .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .kv { padding: 14px; border-radius: 8px; background: var(--surface-2); }
+    .kv-k { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .kv-v { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
+    .readme { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 0.9rem; color: var(--text); }
+
+    /* Git code browser & Markdown */
+    .git-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      flex-wrap: wrap; margin-bottom: 18px;
+    }
+    .git-subnav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .ref-select {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.82rem;
+    }
+    .clone-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 3px 4px 3px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface); font-size: 0.8rem;
+    }
+    .breadcrumbs {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      margin-bottom: 12px; font-size: 0.88rem; color: var(--muted);
+    }
+    .commit-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; margin-bottom: 12px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+      font-size: 0.86rem;
+    }
+    .tree-table td { padding: 8px 14px; }
+    .tree-icon { opacity: 0.8; margin-right: 4px; }
+    .blob-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    }
+    .code-wrap { overflow-x: auto; font-size: 13px; line-height: 1.5; }
+    .code-wrap .chroma { margin: 0; padding: 8px 0; background: var(--surface) !important; }
+    .code-wrap .chroma table { width: 100%; border-collapse: collapse; }
+    .code-wrap .chroma td { border: 0; padding: 0; vertical-align: top; }
+    .code-wrap .chroma .lntd:first-child {
+      width: 1%; min-width: 48px; text-align: right; user-select: none;
+      border-right: 1px solid var(--border); background: var(--surface-2);
+    }
+    .code-wrap .chroma pre { margin: 0; padding: 0 12px; background: transparent !important; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; }
+    .code-wrap .chroma .ln, .code-wrap .chroma .lnt { color: var(--muted); }
+    .code-wrap .chroma .lnt a, .code-wrap .chroma .ln a { color: var(--muted); text-decoration: none; }
+    .code-table, .diff-table {
+      width: 100%; border-collapse: collapse;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5;
+    }
+    .code-table td, .diff-table td { border: 0; padding: 0 12px; vertical-align: top; }
+    .code-table .ln {
+      width: 1%; min-width: 48px; text-align: right; color: var(--muted); user-select: none;
+      border-right: 1px solid var(--border); background: var(--surface-2);
+    }
+    .code-table .lc, .diff-table .lc { white-space: pre; }
+    .diff-table tr.diff-add td { background: rgba(34, 197, 94, 0.14); }
+    .diff-table tr.diff-del td { background: rgba(239, 68, 68, 0.14); }
+    .image-stage { padding: 24px; text-align: center; background: var(--surface-2); }
+    .image-stage img { max-width: 100%; max-height: 70vh; border-radius: 6px; }
+    .markdown-body { line-height: 1.65; font-size: 0.94rem; }
+    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { margin: 1.3em 0 0.5em; line-height: 1.25; }
+    .markdown-body h1:first-child, .markdown-body h2:first-child { margin-top: 0; }
+    .markdown-body h1 { font-size: 1.65rem; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
+    .markdown-body h2 { font-size: 1.3rem; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+    .markdown-body p { margin: 0 0 0.9em; }
+    .markdown-body img { max-width: 100%; height: auto; border-radius: 6px; }
+    .markdown-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.87em; background: var(--surface-2); padding: 0.15em 0.4em; border-radius: 4px;
+    }
+    .markdown-body pre {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px; overflow-x: auto; line-height: 1.45;
+    }
+    .markdown-body pre code { background: transparent; padding: 0; }
+    .markdown-body blockquote {
+      margin: 0 0 1em; padding: 0 1em; color: var(--muted); border-left: 3px solid var(--border);
+    }
+    .markdown-body table { border-collapse: collapse; width: auto; max-width: 100%; margin-bottom: 1em; display: block; overflow-x: auto; }
+    .markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 6px 12px; }
+    .markdown-body th { background: var(--surface-2); }
+    .mermaid-block {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 18px; margin: 14px 0; overflow-x: auto;
+    }
+  </style>
+  {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div style="display:flex;align-items:center;gap:20px;">
+        <a class="brand" href="/">
+          <img src="/favicon.svg" alt="Cairn logo">
+          <span>cairn</span>
+        </a>
+        <nav class="nav">
+          <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
+          <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
+          <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
+        </nav>
+      </div>
+      <div class="auth-box">
+        {{if .SignedIn}}
+          <span class="user-pill">{{.Principal}}</span>
+          {{if .CanSignOut}}
+            <form method="POST" action="/_logout" style="margin:0;">
+              <button type="submit" class="btn">Sign out</button>
+            </form>
+          {{end}}
+        {{else if .AuthEnabled}}
+          <a class="btn" href="/_login">Sign in</a>
+        {{end}}
+      </div>
+    </div>
+  </header>
+  <main>
+    {{template "content" .}}
+  </main>
+  <script>
+    document.addEventListener("click", function (e) {
+      var btn = e.target.closest("[data-copy], [data-copy-target]");
+      if (!btn) return;
+      var text = btn.getAttribute("data-copy");
+      if (!text) {
+        var targetId = btn.getAttribute("data-copy-target");
+        var el = targetId && document.getElementById(targetId);
+        if (el) text = el.value || el.textContent;
+      }
+      if (navigator.clipboard && text) {
+        navigator.clipboard.writeText(text).then(function () {
+          var orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = orig; }, 1200);
+        });
+      }
+    });
+  </script>
+  {{if .HasMermaid}}
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    const isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({ startOnLoad: true, theme: isDark ? 'dark' : 'default', securityLevel: 'strict' });
+  </script>
+  {{end}}
+</body>
+</html>
+`
+
+const catalogContentHTML = `
+<form class="search-bar" method="GET" action="/">
+  {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
+  {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
+  {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, Generic, APT)..." autofocus>
+  <button type="submit" class="btn btn-primary">Search</button>
+  {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
+</form>
+
+{{if or .HasCached .LabelFilter}}
+  <div class="tabs" style="margin-bottom:10px;">
+    {{if .HasCached}}
+      {{range .OriginTabs}}
+        <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
+          <span>{{.Label}}</span>
+          <span class="tab-count">{{.Count}}</span>
+        </a>
+      {{end}}
+    {{end}}
+    {{if .LabelFilter}}
+      <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter">label: {{.LabelFilter}} &times;</a>
+    {{end}}
+  </div>
+{{end}}
+
+<div class="tabs">
+  {{range .Tabs}}
+    <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
+      <span>{{.Label}}</span>
+      <span class="tab-count">{{.Count}}</span>
+    </a>
+  {{end}}
+</div>
+
+{{if .Items}}
+  <div class="repo-list">
+    {{range .Items}}
+      <div class="repo-row">
+        <div class="repo-main">
+          <div class="repo-title">
+            <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+            <a class="repo-name" href="{{.DetailURL}}">{{.DisplayName}}</a>
+            {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+            {{if .IsPublic}}<a class="badge badge-pub" href="/?label=visibility%3Apublic">Public</a>{{end}}
+            {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
+          </div>
+          {{if .Description}}<p class="repo-desc">{{.Description}}</p>{{end}}
+        </div>
+        <div class="repo-meta">
+          {{if gt .TagCount 0}}<span>{{.TagCount}} {{if eq .Ecosystem "oci"}}tags{{else}}versions{{end}}</span>{{end}}
+          {{if .UpdatedLabel}}<span>{{.UpdatedLabel}}</span>{{end}}
+          <a href="{{.OCIURL}}" title="Inspect raw OCI repository">OCI &rarr;</a>
+        </div>
+      </div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card empty">
+    <h2>{{if .Query}}No matching repositories or packages{{else}}Registry is empty{{end}}</h2>
+    <p>{{if .Query}}Try clearing your search query or switching ecosystem tabs.{{else}}Push a container image to <code class="mono">/v2/</code> or publish a package to <code class="mono">/pkg/go</code>, <code class="mono">/pkg/npm</code>, <code class="mono">/pkg/pypi</code>, <code class="mono">/pkg/cargo</code>, or <code class="mono">/pkg/nuget</code>.{{end}}</p>
+    <p style="margin-top:16px;"><a class="btn" href="/status">View Registry Endpoints &amp; Status</a></p>
+  </div>
+{{end}}
+`
+
+const packageDetailContentHTML = `
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="detail-header">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}
+        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
+          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
+          {{if $.CanEditLabels}}
+            <form method="POST" action="/_manage/{{$.Repo}}/labels" style="display:inline;margin:0;">
+              <input type="hidden" name="op" value="delete">
+              <input type="hidden" name="key" value="{{.Key}}">
+              <input type="hidden" name="next" value="{{$.CurrentURL}}">
+              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
+            </form>
+          {{end}}
+        </span>
+      {{end}}
+    </div>
+    <h1>{{.DisplayName}}</h1>
+    {{if .Description}}<p style="margin:0;color:var(--muted);">{{.Description}}</p>{{end}}
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .CanEditLabels}}
+      <form method="POST" action="/_manage/{{.Repo}}/labels" style="margin:0;">
+        <input type="hidden" name="op" value="toggle-public">
+        <input type="hidden" name="next" value="{{.CurrentURL}}">
+        <button type="submit" class="btn">{{if .IsPublic}}Make Private{{else}}Make Public{{end}}</button>
+      </form>
+      <details style="position:relative;">
+        <summary class="btn" style="list-style:none;">+ Label</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo}}/labels">
+            <input type="hidden" name="op" value="set">
+            <input type="hidden" name="next" value="{{.CurrentURL}}">
+            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
+            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
+    {{if .GitURL}}<a class="btn" href="{{.GitURL}}">Git Repo &rarr;</a>{{end}}
+    {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}">Browse Files &rarr;</a>{{end}}
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI Artifact &rarr;</a>
+  </div>
+</div>
+
+{{if .Snippets}}
+  <div class="grid-2">
+    {{range .Snippets}}
+      <div class="card snippet-box">
+        <div class="snippet-label">{{.Label}}</div>
+        <pre class="code">{{.Code}}</pre>
+        <button type="button" class="copy-btn" data-copy="{{.Code}}">Copy</button>
+      </div>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .GoMod}}
+  <div class="card" style="margin-bottom:20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="snippet-label" style="margin:0;">Module Info (go.mod)</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .GoMod.GoVersion}}<span class="badge badge-go">go {{.GoMod.GoVersion}}</span>{{end}}
+        <span class="badge badge-tag">{{len .GoMod.Deps}} {{if eq (len .GoMod.Deps) 1}}dependency{{else}}dependencies{{end}}</span>
+      </div>
+    </div>
+    {{if .GoMod.Deps}}
+      <table>
+        <thead><tr><th>Dependency</th><th>Version</th><th>Type</th></tr></thead>
+        <tbody>
+          {{range .GoMod.Deps}}
+            <tr>
+              <td class="mono">{{.Path}}</td>
+              <td class="mono">{{.Version}}</td>
+              <td>{{if .Indirect}}<span class="badge badge-tag">indirect</span>{{else}}<span class="badge badge-go">direct</span>{{end}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p style="margin:0;color:var(--muted);font-size:0.88rem;">Zero external module dependencies.</p>
+    {{end}}
+  </div>
+{{end}}
+
+{{if or .POMDeps .POMLicense}}
+  <div class="card" style="margin-bottom:20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="snippet-label" style="margin:0;">Maven POM Info</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .POMLicense}}<span class="badge badge-maven">{{.POMLicense}}</span>{{end}}
+        <span class="badge badge-tag">{{len .POMDeps}} {{if eq (len .POMDeps) 1}}dependency{{else}}dependencies{{end}}</span>
+      </div>
+    </div>
+    {{if .POMDeps}}
+      <table>
+        <thead><tr><th>Coordinate</th><th>Version</th><th>Scope</th></tr></thead>
+        <tbody>
+          {{range .POMDeps}}
+            <tr>
+              <td class="mono">{{.GroupID}}:{{.ArtifactID}}</td>
+              <td class="mono">{{if .Version}}{{.Version}}{{else}}&mdash;{{end}}</td>
+              <td><span class="badge badge-tag">{{if .Scope}}{{.Scope}}{{else}}compile{{end}}</span></td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{end}}
+  </div>
+{{end}}
+
+{{if or .GemDeps .GemLicense}}
+  <div class="card" style="margin-bottom:20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="snippet-label" style="margin:0;">Gem Metadata</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .GemLicense}}<span class="badge badge-rubygems">{{.GemLicense}}</span>{{end}}
+        <span class="badge badge-tag">{{len .GemDeps}} runtime {{if eq (len .GemDeps) 1}}dependency{{else}}dependencies{{end}}</span>
+      </div>
+    </div>
+    {{if .GemDeps}}
+      <table>
+        <thead><tr><th>Gem</th><th>Requirement</th></tr></thead>
+        <tbody>
+          {{range .GemDeps}}
+            <tr>
+              <td class="mono">{{.Name}}</td>
+              <td class="mono">{{.Requirements}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .RootFiles}}
+  <div class="card" style="margin-bottom:20px;padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.85rem;font-weight:600;">Source Files ({{.LatestVersion}})</div>
+      {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}" style="padding:4px 10px;font-size:0.8rem;">Open File Browser &rarr;</a>{{end}}
+    </div>
+    <table class="tree-table">
+      <tbody>
+        {{range .RootFiles}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+{{if .DistTags}}
+  <div class="card" style="margin-bottom:20px;">
+    <div class="snippet-label">Dist-Tags</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      {{range $tag, $ver := .DistTags}}
+        <span class="badge badge-tag">{{$tag}}: {{$ver}}</span>
+      {{end}}
+    </div>
+  </div>
+{{end}}
+
+<div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+  <table>
+    <thead>
+      <tr>
+        <th>Version</th>
+        <th>Artifact</th>
+        <th>Details</th>
+        <th>Size</th>
+        <th>Links</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Versions}}
+        <tr>
+          <td class="mono" style="font-weight:600;">
+            {{.Version}}
+            {{range .Badges}}
+              <span class="badge {{if or (eq . "yanked") (eq . "unlisted")}}badge-warn{{else}}badge-tag{{end}}">{{.}}</span>
+            {{end}}
+          </td>
+          <td class="mono">{{if .Filename}}{{.Filename}}{{else}}&mdash;{{end}}</td>
+          <td class="mono" style="color:var(--muted);font-size:0.8rem;">{{if .Meta}}{{.Meta}}{{else}}&mdash;{{end}}</td>
+          <td class="mono">{{if .Size}}{{.Size}}{{else}}&mdash;{{end}}</td>
+          <td style="white-space:nowrap;">
+            {{if .FilesURL}}<a href="{{.FilesURL}}">Files</a> &middot; {{end}}
+            {{if .ModURL}}<a href="{{.ModURL}}">go.mod</a> &middot; {{end}}
+            {{if .DownloadURL}}<a href="{{.DownloadURL}}">Download</a> &middot; {{end}}
+            <a href="{{.OCIURL}}">OCI</a>
+          </td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+{{if .ReadmeHTML}}
+  <div class="card">
+    <div class="snippet-label" style="margin-bottom:14px;">{{if eq .Ecosystem "generic"}}Release Notes{{else}}README{{end}}</div>
+    <article class="markdown-body">{{.ReadmeHTML}}</article>
+  </div>
+{{else if .Readme}}
+  <div class="card">
+    <div class="snippet-label">{{if eq .Ecosystem "generic"}}Release Notes{{else}}README{{end}}</div>
+    <pre class="readme">{{.Readme}}</pre>
+  </div>
+{{end}}
+`
+
+const pkgFilesContentHTML = `
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+  &nbsp;/&nbsp;
+  <a href="{{.PackageURL}}">{{.DisplayName}}</a>
+</div>
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      <span class="badge badge-tag">{{.Version}}</span>
+      {{if .Filename}}<span class="mono" style="font-size:0.82rem;color:var(--muted);">{{.Filename}}</span>{{end}}
+    </div>
+    <h1>{{.DisplayName}}</h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <a class="btn" href="{{.PackageURL}}">&larr; Package Overview</a>
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
+  </div>
+</div>
+
+<div class="breadcrumbs mono">
+  {{range $i, $c := .Breadcrumbs}}
+    {{if $i}}<span>/</span>{{end}}
+    <a href="{{$c.URL}}">{{$c.Name}}</a>
+  {{end}}
+</div>
+
+{{if .ViewingFile}}
+  <div class="card" style="padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.86rem;">
+        <strong>{{.ViewFilename}}</strong>
+        <span style="color:var(--muted);margin-left:10px;">{{.SizeLabel}}{{if .LineCount}} &middot; {{.LineCount}} lines{{end}}{{if .LangName}} &middot; {{.LangName}}{{end}}</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .IsMarkdown}}
+          <a class="btn" href="{{.ToggleURL}}" style="padding:4px 10px;font-size:0.8rem;">{{if .RenderAsMD}}Source{{else}}Rendered{{end}}</a>
+        {{end}}
+        <a class="btn" href="{{.RawURL}}" style="padding:4px 10px;font-size:0.8rem;">Raw</a>
+      </div>
+    </div>
+    {{if .IsTooLarge}}
+      <div class="empty">
+        <p>File is too large ({{.SizeLabel}}) to render inline.</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .IsImage}}
+      <div class="image-stage"><img src="{{.RawURL}}" alt="{{.ViewFilename}}"></div>
+    {{else if .IsBinary}}
+      <div class="empty">
+        <p>Binary file ({{.SizeLabel}}).</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .RenderAsMD}}
+      <div style="padding:22px;"><article class="markdown-body">{{.MarkdownHTML}}</article></div>
+    {{else}}
+      <div class="code-wrap">{{.CodeHTML}}</div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+    <table class="tree-table">
+      <tbody>
+        {{if .ParentURL}}
+          <tr>
+            <td class="mono" colspan="2"><a href="{{.ParentURL}}">..</a></td>
+          </tr>
+        {{end}}
+        {{range .Entries}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  {{if .ReadmeHTML}}
+    <div class="card">
+      <div class="snippet-label" style="margin-bottom:14px;">{{.ReadmeName}}</div>
+      <article class="markdown-body">{{.ReadmeHTML}}</article>
+    </div>
+  {{end}}
+{{end}}
+`
+
+const statusContentHTML = `
+<h1 style="margin:0 0 18px;font-size:1.45rem;">Registry Status</h1>
+
+<div class="kv-grid">
+  <div class="kv">
+    <div class="kv-k">Storage Backend</div>
+    <div class="kv-v mono">{{.Status.Storage}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Authentication</div>
+    <div class="kv-v mono">{{.Status.AuthMode}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Anonymous Pull</div>
+    <div class="kv-v">{{if .Status.AnonymousPull}}Enabled{{else}}Disabled{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">UI Management</div>
+    <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+  <table>
+    <thead>
+      <tr>
+        <th>Ecosystem</th>
+        <th>Endpoint</th>
+        <th>Status</th>
+        <th>Pull-Through Upstreams</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="badge badge-oci">OCI</span> Containers &amp; Artifacts</td>
+        <td class="mono">{{.BaseURL}}/v2/</td>
+        <td>Enabled</td>
+        <td>
+          {{if .Status.OCIUpstreams}}
+            {{range .Status.OCIUpstreams}}
+              <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}} ({{join .Match ", "}})</div>
+            {{end}}
+          {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+        </td>
+      </tr>
+      {{range .Status.Ecosystems}}
+        <tr>
+          <td><span class="badge badge-{{.Name}}">{{.DisplayName}}</span></td>
+          <td class="mono">{{$.BaseURL}}{{.MountPath}}</td>
+          <td>{{if .Enabled}}Enabled{{else}}<span style="color:var(--muted);">Disabled</span>{{end}}</td>
+          <td>
+            {{if .Upstreams}}
+              {{range .Upstreams}}
+                <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}}{{if .IndexTTL}} (ttl {{.IndexTTL}}){{end}}{{if .Exclude}} [exclude: {{join .Exclude ", "}}]{{end}}</div>
+              {{end}}
+            {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+          </td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <div class="snippet-label">Operational Probes</div>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;" class="mono">
+    <a href="/healthz">/healthz</a>
+    <a href="/readyz">/readyz</a>
+    <a href="/v2/">/v2/</a>
+    <a href="/_oci">Raw OCI Explorer</a>
+  </div>
+</div>
+`
+
+const loginContentHTML = `
+<div class="card login-card">
+  <h1 style="margin:0 0 6px;font-size:1.3rem;">Sign in to Cairn</h1>
+  {{if or .HasUsers .HasTokens}}
+    <p style="margin:0 0 18px;color:var(--muted);font-size:0.88rem;">
+      {{if .HasUsers}}Enter your registry username and password, or leave username blank to sign in with an API token.{{else}}Enter your Cairn API token to sign in.{{end}}
+    </p>
+    {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+    <form method="POST" action="/_login">
+      <input type="hidden" name="next" value="{{.Next}}">
+      {{if .HasUsers}}
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" placeholder="alice (or blank for token)">
+        </div>
+      {{end}}
+      <div class="field">
+        <label for="password">{{if .HasUsers}}Password or API token{{else}}API token{{end}}</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Sign in</button>
+    </form>
+  {{else if .HasProxy}}
+    <p style="margin:0;color:var(--muted);font-size:0.9rem;">
+      This registry authenticates users via its reverse proxy. Access is granted automatically when connecting through your identity proxy; contact an administrator if your account is not authorized.
+    </p>
+  {{end}}
+</div>
+`

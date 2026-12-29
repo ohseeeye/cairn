@@ -3,6 +3,8 @@
 !go.sum
 !*.go
 *_test.go
+!assets/
+!assets/logo.svg
 !internal/
 !internal/**
 internal/**/*_test.go

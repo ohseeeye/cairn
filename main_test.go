@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +49,7 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 		},
 		Server: &config.ServerConfig{
 			ShutdownTimeout: "45s",
+			ExternalURL:     "https://cairn.example.com",
 			HTTP:            &config.HTTPServerConfig{Listen: "0.0.0.0:6000"},
 		},
 		UI: &config.UIConfig{
@@ -65,7 +68,7 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Storage != "sqlite" || got.DataDir != "/yaml/data" || got.HTTPListen != "0.0.0.0:6000" || got.ShutdownTimeout != 45*time.Second || got.UIEnabled || got.UIAllowManage || got.UISessionTTL != 12*time.Hour {
+	if got.Storage != "sqlite" || got.DataDir != "/yaml/data" || got.HTTPListen != "0.0.0.0:6000" || got.ShutdownTimeout != 45*time.Second || got.ExternalURL != "https://cairn.example.com" || got.UIEnabled || got.UIAllowManage || got.UISessionTTL != 12*time.Hour {
 		t.Fatalf("unexpected YAML settings: %+v", got)
 	}
 
@@ -159,7 +162,7 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
 	}
 
-	reg, closeBackends, err := openRegistry(got, cfg)
+	reg, _, _, _, _, _, closeBackends, err := openRegistry(got, cfg)
 	if err != nil {
 		t.Fatalf("openRegistry(s3): %v", err)
 	}
@@ -256,5 +259,74 @@ func TestHashPasswordSubcommandDispatches(t *testing.T) {
 	}
 	if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "$2") {
 		t.Fatalf("unexpected hash output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run([]string{"generate-token"}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("generate-token failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "token:      cairn_") || !strings.Contains(stdout.String(), "token_hash: $sha256$") {
+		t.Fatalf("unexpected generate-token output: %q", stdout.String())
+	}
+}
+
+func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
+	rt := runtimeSettings{
+		Storage:     "sqlite",
+		DataDir:     t.TempDir(),
+		ExternalURL: "https://cairn.example.com",
+	}
+	cfg := config.Config{Version: 1}
+	reg, cat, man, labels, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closeBackends() }()
+	if readyCheck == nil || readyCheck(t.Context()) != nil {
+		t.Fatalf("expected working SQLite readyCheck")
+	}
+
+	router, err := buildPackageRouter(cfg, rt, reg, cat, man, labels, newCache, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checks := []struct {
+		path   string
+		status int
+		substr string
+	}{
+		{"/pkg/go/example.com/missing/@v/list", http.StatusNotFound, ""},
+		{"/pkg/npm/-/v1/search", http.StatusOK, `"objects"`},
+		{"/pkg/pypi/simple/", http.StatusOK, "Simple Index"},
+		{"/pkg/cargo/index/config.json", http.StatusOK, "https://cairn.example.com/pkg/cargo/api/v1/crates/{crate}/{version}/download"},
+		{"/pkg/nuget/v3/index.json", http.StatusOK, "https://cairn.example.com/pkg/nuget/v3-flatcontainer/"},
+		{"/pkg/composer/packages.json", http.StatusOK, `"/pkg/composer/p2/%package%.json"`},
+		{"/pkg/maven/", http.StatusOK, "Cairn Maven 2 repository"},
+		{"/pkg/rubygems/", http.StatusOK, "Cairn RubyGems repository"},
+		{"/pkg/generic/", http.StatusOK, "Cairn Generic Package repository"},
+		{"/pkg/apt/key.gpg", http.StatusOK, "BEGIN PGP PUBLIC KEY BLOCK"},
+	}
+	for _, tc := range checks {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+tc.path, nil))
+		if rec.Code != tc.status {
+			t.Errorf("GET %s = %d; want %d (body=%q)", tc.path, rec.Code, tc.status, rec.Body.String())
+		}
+		if tc.substr != "" && !strings.Contains(rec.Body.String(), tc.substr) {
+			t.Errorf("GET %s body missing %q: %s", tc.path, tc.substr, rec.Body.String())
+		}
+	}
+
+	uiHandler, err := buildUIHandler(cfg, rt, reg, cat, man, labels, nil)
+	if err != nil {
+		t.Fatalf("buildUIHandler: %v", err)
+	}
+	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci"} {
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("UI GET %s = %d; want 200", p, rec.Code)
+		}
 	}
 }

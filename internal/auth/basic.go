@@ -2,9 +2,13 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/netip"
+	"strings"
 	"unicode"
 
 	"github.com/ohseeeye/oci"
@@ -15,9 +19,16 @@ import (
 
 const defaultRealm = "cairn"
 
-// Principal identifies an authenticated caller attached to a request context.
+// Principal identifies an authenticated (or anonymous) caller attached to a
+// request context along with its effective repository permissions.
 type Principal struct {
-	Username string
+	Username    string
+	TokenName   string
+	Anonymous   bool
+	ViaProxy    bool
+	FullAccess  bool
+	Permissions []Permission
+	labelLookup func(repo string) map[string]string
 }
 
 type principalContextKey struct{}
@@ -33,10 +44,103 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	return p, ok
 }
 
-// User pairs a username with a supported password hash string.
+// User pairs a username with a supported password hash string and optional
+// repository permissions. Omitting Permissions grants full access.
 type User struct {
 	Username     string
 	PasswordHash string
+	Permissions  []Permission
+}
+
+// Token pairs a logical token name with a token hash string and optional
+// repository permissions. Omitting Permissions grants full access.
+type Token struct {
+	Name        string
+	TokenHash   string
+	Permissions []Permission
+}
+
+// ProxyUser pairs an identity value delivered by a trusted reverse proxy
+// header (for example "alice@example.com") with optional repository
+// permissions. Omitting Permissions grants full access.
+type ProxyUser struct {
+	Username    string
+	Permissions []Permission
+}
+
+// ProxyAuthOptions configures trusted reverse-proxy header authentication.
+// Identity headers are honored only when the immediate peer IP in
+// r.RemoteAddr matches one of TrustedCIDRs.
+type ProxyAuthOptions struct {
+	UserHeader         string
+	TrustedCIDRs       []netip.Prefix
+	Users              []ProxyUser
+	DefaultPermissions []Permission
+}
+
+// AuthenticatorOptions configures [NewAuthenticator].
+type AuthenticatorOptions struct {
+	Realm                string
+	Users                []User
+	Tokens               []Token
+	Proxy                *ProxyAuthOptions
+	AnonymousPermissions []Permission
+	LabelLookup          func(repo string) map[string]string
+}
+
+// ValidateHeaderName checks that name is a non-empty RFC 9110 HTTP header
+// field name (token characters only).
+func ValidateHeaderName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("header name must not be empty")
+	}
+	for i := 0; i < len(name); i++ {
+		if !isHTTPTokenChar(name[i]) {
+			return fmt.Errorf("invalid header name %q", name)
+		}
+	}
+	return nil
+}
+
+func isHTTPTokenChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+// ParseTrustedCIDR parses either a CIDR prefix (for example "127.0.0.1/32" or
+// "10.0.0.0/8") or a single IP address (converted to a /32 or /128 prefix).
+func ParseTrustedCIDR(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return netip.Prefix{}, errors.New("trusted CIDR must not be empty")
+	}
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid trusted CIDR %q: %w", raw, err)
+		}
+		return normalizePrefix(p), nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid trusted IP or CIDR %q: %w", raw, err)
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+func normalizePrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	return p.Masked()
 }
 
 // ValidateUsername checks that username is non-empty and contains no ':',
@@ -63,19 +167,66 @@ func ValidateRealm(realm string) error {
 	return err
 }
 
-// BasicAuthenticator verifies HTTP Basic credentials against a static user set.
+type compiledUser struct {
+	username    string
+	verifier    Verifier
+	fullAccess  bool
+	permissions []Permission
+}
+
+type compiledToken struct {
+	name        string
+	verifier    Verifier
+	fullAccess  bool
+	permissions []Permission
+}
+
+type compiledProxyUser struct {
+	username    string
+	fullAccess  bool
+	permissions []Permission
+}
+
+type compiledProxy struct {
+	header       string
+	trustedCIDRs []netip.Prefix
+	users        map[string]compiledProxyUser
+	defaultPerms []Permission
+}
+
+// BasicAuthenticator verifies HTTP Basic users, API tokens, and optional
+// trusted reverse-proxy identity headers against a static configuration and
+// enforces repository-scoped permissions across /v2, /git, /pkg, and the UI.
 // It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
-	challenge string
-	users     map[string]Verifier
-	dummy     Verifier
+	challenge   string
+	users       map[string]compiledUser
+	tokens      []compiledToken
+	proxy       *compiledProxy
+	anonymous   *Principal
+	dummy       Verifier
+	labelLookup func(repo string) map[string]string
 }
 
 var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
 
-// NewBasicAuthenticator validates realm and users and precomputes a dummy hash
-// used when verifying unknown usernames.
+// NewBasicAuthenticator validates realm and users and builds an authenticator
+// where every user has full repository access.
 func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, error) {
+	if len(users) == 0 {
+		return nil, errors.New("at least one user is required")
+	}
+	return NewAuthenticator(AuthenticatorOptions{
+		Realm: realm,
+		Users: users,
+	})
+}
+
+// NewAuthenticator builds a unified authenticator supporting HTTP Basic users,
+// API tokens, optional anonymous permissions, and per-principal repository
+// scoping.
+func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
+	realm := opts.Realm
 	if realm == "" {
 		realm = defaultRealm
 	}
@@ -83,24 +234,117 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 	if err != nil {
 		return nil, err
 	}
-	if len(users) == 0 {
-		return nil, errors.New("at least one user is required")
+	if len(opts.Users) == 0 && len(opts.Tokens) == 0 && opts.Proxy == nil {
+		return nil, errors.New("at least one of users, tokens, or proxy auth is required")
 	}
-	verifiers := make(map[string]Verifier, len(users))
-	for _, u := range users {
+
+	users := make(map[string]compiledUser, len(opts.Users))
+	for _, u := range opts.Users {
 		if err := ValidateUsername(u.Username); err != nil {
 			return nil, err
 		}
-		if _, exists := verifiers[u.Username]; exists {
+		if _, exists := users[u.Username]; exists {
 			return nil, fmt.Errorf("duplicate username %q", u.Username)
 		}
 		v, err := ParseHash(u.PasswordHash)
 		if err != nil {
 			return nil, fmt.Errorf("user %q: %w", u.Username, err)
 		}
-		verifiers[u.Username] = v
+		if err := ValidatePermissions(u.Permissions); err != nil {
+			return nil, fmt.Errorf("user %q: %w", u.Username, err)
+		}
+		users[u.Username] = compiledUser{
+			username:    u.Username,
+			verifier:    v,
+			fullAccess:  len(u.Permissions) == 0,
+			permissions: clonePermissions(u.Permissions),
+		}
 	}
-	dummyHash, err := HashBcrypt("dummy-password", bcrypt.DefaultCost)
+
+	seenTokens := make(map[string]bool, len(opts.Tokens))
+	tokens := make([]compiledToken, 0, len(opts.Tokens))
+	for _, t := range opts.Tokens {
+		if err := ValidateUsername(t.Name); err != nil {
+			return nil, fmt.Errorf("token name %q: %w", t.Name, err)
+		}
+		if seenTokens[t.Name] {
+			return nil, fmt.Errorf("duplicate token name %q", t.Name)
+		}
+		seenTokens[t.Name] = true
+		v, err := ParseTokenHash(t.TokenHash)
+		if err != nil {
+			return nil, fmt.Errorf("token %q: %w", t.Name, err)
+		}
+		if err := ValidatePermissions(t.Permissions); err != nil {
+			return nil, fmt.Errorf("token %q: %w", t.Name, err)
+		}
+		tokens = append(tokens, compiledToken{
+			name:        t.Name,
+			verifier:    v,
+			fullAccess:  len(t.Permissions) == 0,
+			permissions: clonePermissions(t.Permissions),
+		})
+	}
+
+	var proxy *compiledProxy
+	if opts.Proxy != nil {
+		if err := ValidateHeaderName(opts.Proxy.UserHeader); err != nil {
+			return nil, fmt.Errorf("proxy user_header: %w", err)
+		}
+		if len(opts.Proxy.TrustedCIDRs) == 0 {
+			return nil, errors.New("proxy trusted_cidrs must not be empty")
+		}
+		cidrs := make([]netip.Prefix, 0, len(opts.Proxy.TrustedCIDRs))
+		for i, p := range opts.Proxy.TrustedCIDRs {
+			if !p.IsValid() {
+				return nil, fmt.Errorf("proxy trusted_cidrs[%d]: invalid CIDR prefix", i)
+			}
+			cidrs = append(cidrs, normalizePrefix(p))
+		}
+		if len(opts.Proxy.Users) == 0 && len(opts.Proxy.DefaultPermissions) == 0 {
+			return nil, errors.New("proxy: at least one of users or default_permissions is required")
+		}
+		proxyUsers := make(map[string]compiledProxyUser, len(opts.Proxy.Users))
+		for _, u := range opts.Proxy.Users {
+			if err := ValidateUsername(u.Username); err != nil {
+				return nil, fmt.Errorf("proxy user %q: %w", u.Username, err)
+			}
+			if _, exists := proxyUsers[u.Username]; exists {
+				return nil, fmt.Errorf("proxy: duplicate username %q", u.Username)
+			}
+			if err := ValidatePermissions(u.Permissions); err != nil {
+				return nil, fmt.Errorf("proxy user %q: %w", u.Username, err)
+			}
+			proxyUsers[u.Username] = compiledProxyUser{
+				username:    u.Username,
+				fullAccess:  len(u.Permissions) == 0,
+				permissions: clonePermissions(u.Permissions),
+			}
+		}
+		if err := ValidatePermissions(opts.Proxy.DefaultPermissions); err != nil {
+			return nil, fmt.Errorf("proxy default_permissions: %w", err)
+		}
+		proxy = &compiledProxy{
+			header:       http.CanonicalHeaderKey(strings.TrimSpace(opts.Proxy.UserHeader)),
+			trustedCIDRs: cidrs,
+			users:        proxyUsers,
+			defaultPerms: clonePermissions(opts.Proxy.DefaultPermissions),
+		}
+	}
+
+	var anon *Principal
+	if len(opts.AnonymousPermissions) > 0 {
+		if err := ValidatePermissions(opts.AnonymousPermissions); err != nil {
+			return nil, fmt.Errorf("anonymous: %w", err)
+		}
+		anon = &Principal{
+			Anonymous:   true,
+			FullAccess:  false,
+			Permissions: clonePermissions(opts.AnonymousPermissions),
+		}
+	}
+
+	dummyHash, err := HashBcrypt("dummy-password", bcrypt.MinCost)
 	if err != nil {
 		return nil, fmt.Errorf("initialize dummy verifier: %w", err)
 	}
@@ -108,45 +352,353 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 	if err != nil {
 		return nil, fmt.Errorf("parse dummy verifier: %w", err)
 	}
+
 	return &BasicAuthenticator{
-		challenge: challenge,
-		users:     verifiers,
-		dummy:     dummy,
+		challenge:   challenge,
+		users:       users,
+		tokens:      tokens,
+		proxy:       proxy,
+		anonymous:   anon,
+		dummy:       dummy,
+		labelLookup: opts.LabelLookup,
 	}, nil
 }
 
-// VerifyCredentials validates username and password against the configured user
-// set. It returns nil on success and oci.ErrUnauthorized on failure, and can be
-// passed directly to ociui.Options.Authenticate.
-func (a *BasicAuthenticator) VerifyCredentials(_ context.Context, username, password string) error {
-	verifier, exists := a.users[username]
-	if !exists {
-		_ = a.dummy.Verify(password)
-		return oci.ErrUnauthorized
+// SetLabelLookup wires a live repository label resolver (such as
+// storage.CachedLabelStore.LookupLabels) used to evaluate label-based
+// permission rules. Must be called before serving HTTP requests.
+func (a *BasicAuthenticator) SetLabelLookup(fn func(repo string) map[string]string) {
+	a.labelLookup = fn
+}
+
+func (a *BasicAuthenticator) attachLabels(p Principal) Principal {
+	p.labelLookup = a.labelLookup
+	return p
+}
+
+func clonePermissions(in []Permission) []Permission {
+	if len(in) == 0 {
+		return nil
 	}
-	if !verifier.Verify(password) {
+	out := make([]Permission, len(in))
+	for i, p := range in {
+		out[i] = Permission{
+			Match:   append([]string(nil), p.Match...),
+			Labels:  maps.Clone(p.Labels),
+			Actions: append([]Action(nil), p.Actions...),
+		}
+	}
+	return out
+}
+
+// Challenge returns the formatted WWW-Authenticate challenge header value.
+func (a *BasicAuthenticator) Challenge() string {
+	return a.challenge
+}
+
+// AllowsAnonymousPull reports whether anonymous callers are granted pull access
+// to at least one repository pattern.
+func (a *BasicAuthenticator) AllowsAnonymousPull() bool {
+	return a.anonymous != nil && a.anonymous.HasAnyAction(ActionPull)
+}
+
+// VerifyCredentials validates username and password against the configured user
+// set (or API tokens when username is "__token__"). It returns nil on success
+// and oci.ErrUnauthorized on failure.
+func (a *BasicAuthenticator) VerifyCredentials(_ context.Context, username, password string) error {
+	if _, ok := a.authenticateBasic(username, password); !ok {
 		return oci.ErrUnauthorized
 	}
 	return nil
 }
 
-// Authorize implements ociserver.Authorizer, verifying HTTP Basic credentials
-// and attaching the authenticated Principal to the request context on success.
-func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
-	creds, err := ociauth.ParseRequestAuthorization(r)
-	if err != nil || creds.Scheme != ociauth.SchemeBasic {
-		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
-		return
+// VerifyUserCredentials validates username and password strictly against
+// configured Basic users (excluding "__token__"), suitable for ociui login
+// where the session stores a username resolved via [PrincipalForUsername].
+func (a *BasicAuthenticator) VerifyUserCredentials(_ context.Context, username, password string) error {
+	u, exists := a.users[username]
+	if !exists {
+		_ = a.dummy.Verify(password)
+		return oci.ErrUnauthorized
 	}
-	if err := a.VerifyCredentials(r.Context(), creds.Username, creds.Password); err != nil {
-		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
-		return
+	if !u.verifier.Verify(password) {
+		return oci.ErrUnauthorized
 	}
-	ctx := WithPrincipal(r.Context(), Principal{Username: creds.Username})
-	next.ServeHTTP(w, r.WithContext(ctx))
+	return nil
 }
 
-// Middleware wraps an http.Handler with HTTP Basic authentication.
+// PrincipalForUsername returns the compiled [Principal] (with its configured
+// repository permissions) for a Basic user, or the anonymous principal when
+// username is empty and anonymous permissions are configured.
+func (a *BasicAuthenticator) PrincipalForUsername(username string) (Principal, bool) {
+	if username == "" {
+		if a.anonymous != nil {
+			return a.attachLabels(*a.anonymous), true
+		}
+		return Principal{}, false
+	}
+	u, exists := a.users[username]
+	if !exists {
+		return Principal{}, false
+	}
+	return a.attachLabels(Principal{
+		Username:    u.username,
+		FullAccess:  u.fullAccess,
+		Permissions: u.permissions,
+	}), true
+}
+
+// PrincipalForTokenName returns the compiled [Principal] (with its configured
+// repository permissions) for a named API token.
+func (a *BasicAuthenticator) PrincipalForTokenName(name string) (Principal, bool) {
+	if name == "" {
+		return Principal{}, false
+	}
+	for _, t := range a.tokens {
+		if t.name == name {
+			return a.attachLabels(Principal{
+				TokenName:   t.name,
+				FullAccess:  t.fullAccess,
+				Permissions: t.permissions,
+			}), true
+		}
+	}
+	return Principal{}, false
+}
+
+// HasUsers reports whether at least one Basic user is configured.
+func (a *BasicAuthenticator) HasUsers() bool {
+	return len(a.users) > 0
+}
+
+// HasTokens reports whether at least one API token is configured.
+func (a *BasicAuthenticator) HasTokens() bool {
+	return len(a.tokens) > 0
+}
+
+// HasProxy reports whether trusted reverse-proxy authentication is configured.
+func (a *BasicAuthenticator) HasProxy() bool {
+	return a.proxy != nil
+}
+
+func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {
+	if username == "__token__" && len(a.tokens) > 0 {
+		if p, ok := a.authenticateToken(password); ok {
+			return p, true
+		}
+	}
+	u, exists := a.users[username]
+	if !exists {
+		_ = a.dummy.Verify(password)
+		return Principal{}, false
+	}
+	if !u.verifier.Verify(password) {
+		return Principal{}, false
+	}
+	return a.attachLabels(Principal{
+		Username:    u.username,
+		FullAccess:  u.fullAccess,
+		Permissions: u.permissions,
+	}), true
+}
+
+func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) {
+	if secret == "" || len(a.tokens) == 0 {
+		return Principal{}, false
+	}
+	for _, t := range a.tokens {
+		if t.verifier.Verify(secret) {
+			return a.attachLabels(Principal{
+				TokenName:   t.name,
+				FullAccess:  t.fullAccess,
+				Permissions: t.permissions,
+			}), true
+		}
+	}
+	return Principal{}, false
+}
+
+func (a *BasicAuthenticator) authenticateProxy(r *http.Request) (Principal, bool) {
+	if a.proxy == nil {
+		return Principal{}, false
+	}
+	remoteIP, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok || !a.proxy.trusts(remoteIP) {
+		return Principal{}, false
+	}
+	vals := r.Header.Values(a.proxy.header)
+	if len(vals) != 1 {
+		return Principal{}, false
+	}
+	hdrUser := strings.TrimSpace(vals[0])
+	if hdrUser == "" || ValidateUsername(hdrUser) != nil {
+		return Principal{}, false
+	}
+	if u, exists := a.proxy.users[hdrUser]; exists {
+		return a.attachLabels(Principal{
+			Username:    u.username,
+			ViaProxy:    true,
+			FullAccess:  u.fullAccess,
+			Permissions: u.permissions,
+		}), true
+	}
+	if len(a.proxy.defaultPerms) > 0 {
+		return a.attachLabels(Principal{
+			Username:    hdrUser,
+			ViaProxy:    true,
+			FullAccess:  false,
+			Permissions: a.proxy.defaultPerms,
+		}), true
+	}
+	return Principal{}, false
+}
+
+func (p *compiledProxy) trusts(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, prefix := range p.trustedCIDRs {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(remoteAddr, "]"), "[")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// AuthenticateRequest resolves the caller's [Principal] in strict precedence:
+//  1. Explicit credentials (Authorization Basic/Bearer/Cargo token or X-NuGet-ApiKey)
+//  2. Trusted reverse-proxy identity header (only when RemoteAddr matches trusted_cidrs)
+//  3. Configured anonymous permissions
+//
+// Invalid explicit credentials are never downgraded to proxy or anonymous.
+func (a *BasicAuthenticator) AuthenticateRequest(r *http.Request) (Principal, bool) {
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	apiKey := strings.TrimSpace(r.Header.Get("X-NuGet-ApiKey"))
+
+	if authHdr != "" {
+		scheme, rest, hasSpace := strings.Cut(authHdr, " ")
+		if hasSpace {
+			rest = strings.TrimSpace(rest)
+			switch strings.ToLower(scheme) {
+			case "basic":
+				raw, err := base64.StdEncoding.DecodeString(rest)
+				if err != nil {
+					return Principal{}, false
+				}
+				user, pass, ok := strings.Cut(string(raw), ":")
+				if !ok {
+					return Principal{}, false
+				}
+				return a.authenticateBasic(user, pass)
+			case "bearer":
+				return a.authenticateToken(rest)
+			default:
+				return Principal{}, false
+			}
+		}
+		// Raw Authorization: <token> header (used by Cargo sparse registries).
+		return a.authenticateToken(scheme)
+	}
+
+	if apiKey != "" {
+		return a.authenticateToken(apiKey)
+	}
+
+	if p, ok := a.authenticateProxy(r); ok {
+		return p, true
+	}
+
+	if a.anonymous != nil {
+		return a.attachLabels(*a.anonymous), true
+	}
+	return Principal{}, false
+}
+
+// AuthorizeAction authenticates r and checks whether the resolved principal is
+// permitted to perform action on repo. It returns:
+//   - (principal, http.StatusOK) when allowed
+//   - (Principal{}, http.StatusUnauthorized) when unauthenticated or when an
+//     anonymous caller lacks permission (so clients prompt/send credentials)
+//   - (principal, http.StatusForbidden) when an authenticated caller lacks
+//     permission for (repo, action)
+func (a *BasicAuthenticator) AuthorizeAction(r *http.Request, repo string, action Action) (Principal, int) {
+	p, ok := a.AuthenticateRequest(r)
+	if !ok {
+		return Principal{}, http.StatusUnauthorized
+	}
+	if p.Can(repo, action) {
+		return p, http.StatusOK
+	}
+	if p.Anonymous {
+		return Principal{}, http.StatusUnauthorized
+	}
+	return p, http.StatusForbidden
+}
+
+// AuthorizeList authenticates r for a catalog or search endpoint where individual
+// repositories will be filtered by p.Can(repo, ActionPull).
+func (a *BasicAuthenticator) AuthorizeList(r *http.Request) (Principal, int) {
+	p, ok := a.AuthenticateRequest(r)
+	if !ok {
+		return Principal{}, http.StatusUnauthorized
+	}
+	if p.HasAnyAction(ActionPull) {
+		return p, http.StatusOK
+	}
+	if p.Anonymous {
+		return Principal{}, http.StatusUnauthorized
+	}
+	return p, http.StatusForbidden
+}
+
+func actionForOCIMethod(method string) Action {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return ActionPull
+	case http.MethodDelete:
+		return ActionDelete
+	default:
+		return ActionPush
+	}
+}
+
+// Authorize implements ociserver.Authorizer, verifying credentials (Basic or
+// Bearer/API token) and enforcing per-repository pull/push/delete permissions.
+func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, repo, _ string, next http.Handler) {
+	var (
+		p      Principal
+		status int
+	)
+	if repo == "" {
+		// Base /v2/ ping or /v2/_catalog.
+		p, status = a.AuthorizeList(r)
+	} else {
+		p, status = a.AuthorizeAction(r, repo, actionForOCIMethod(r.Method))
+	}
+	switch status {
+	case http.StatusOK:
+		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
+	case http.StatusForbidden:
+		ociserver.DeniedError("insufficient permissions").ServeHTTP(w, r)
+	default:
+		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
+	}
+}
+
+// Middleware wraps an http.Handler requiring authentication (or anonymous pull).
 func (a *BasicAuthenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.Authorize(w, r, "", "", next)
