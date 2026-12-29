@@ -14,8 +14,8 @@ Cairn targets the common self-hosted case — personal, homelab, CI, and
 small-team registries — with a small, strictly validated YAML configuration:
 
 - **Storage**: `sqlite` (persistent single directory, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
-- **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy in front for public TLS) or `tailscale` (tailnet-only via `tsnet`, automatic HTTPS on `:443`)
-- **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file), or `auth.tailscale` (Tailscale ACL capability grants via `WhoIs`)
+- **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
+- **Auth**: none (default) or `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd` file)
 - **Batteries included**: read-only pull-through caches (`upstreams`) and the embedded [`ociui`](https://github.com/ohseeeye/oci) web browser (enabled with management actions by default)
 
 ### Need something else?
@@ -105,9 +105,8 @@ YAML values override defaults. The configuration is read once at startup —
 restart the process to apply changes or rotated secrets. Unknown fields and
 multi-document YAML files fail startup.
 
-See [`examples/cairn.yaml`](examples/cairn.yaml),
-[`examples/s3.yaml`](examples/s3.yaml), and
-[`examples/tailscale.yaml`](examples/tailscale.yaml) for full annotated examples.
+See [`examples/cairn.yaml`](examples/cairn.yaml) and
+[`examples/s3.yaml`](examples/s3.yaml) for full annotated examples.
 
 ### Storage (`storage`)
 
@@ -168,9 +167,8 @@ disable the UI (`ui.enabled: false`). `/v2` OCI requests are stateless.
 
 ### Server (`server`)
 
-Configure at most one of `http` or `tailscale` (omitting `server` defaults to
-`http` on `127.0.0.1:5000`). Making them mutually exclusive ensures a
-Tailscale-configured server never binds a host TCP port.
+Configures the HTTP listener and graceful shutdown timeout (omitting `server`
+defaults to `127.0.0.1:5000` with a `30s` shutdown timeout):
 
 ```yaml
 server:
@@ -179,39 +177,19 @@ server:
     listen: 0.0.0.0:5000
 ```
 
-#### Tailscale mode (`server.tailscale`)
-
-Runs exclusively on your tailnet via `tsnet`, with automatic Tailscale HTTPS
-certificates on `:443` by default:
-
-```yaml
-server:
-  tailscale:
-    hostname: cairn
-    state_dir: /data/tsnet          # default: <sqlite.dir>/tsnet, or ./tsnet for memory
-    auth_key_file: /run/secrets/ts-authkey
-    # control_url: https://headscale.example.com
-    # ephemeral: false
-    tls: true                       # false defaults listen to :80
-    listen: ":443"
-```
-
-Auth key precedence: `server.tailscale.auth_key_file` (relative paths resolve
-beside the YAML file) → `TS_AUTHKEY` environment variable → interactive login
-(on first run, `tsnet` logs an authorization URL to approve the node in the
-Tailscale admin console). Persist `state_dir` across restarts to keep the
-node's tailnet identity and certificates.
+Cairn intentionally serves plain HTTP and leaves TLS termination, custom
+domains, and private network overlays (such as Caddy, nginx, or Tailscale Serve
+/ a Tailscale sidecar) to the reverse proxy or network layer in front of it.
 
 ### Authentication (`auth`)
 
-Omit `auth` to leave the registry open to anyone who can reach its listener.
-Otherwise configure **one** of `basic` or `tailscale`:
+Omit `auth` to leave the registry open to anyone who can reach its listener, or
+configure `auth.basic`:
 
 #### HTTP Basic (`auth.basic`)
 
-Works with both `server.http` and `server.tailscale`. Protects all `/v2` OCI
-routes with HTTP Basic Auth and gates the web UI behind its `/_login` session
-cookie:
+Protects all `/v2` OCI routes with HTTP Basic Auth and gates the web UI behind
+its `/_login` session cookie:
 
 ```yaml
 auth:
@@ -234,25 +212,6 @@ Supported hash formats: `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`,
 `$2b$`, `$2y$`, compatible with `htpasswd -nbB`). Relative `htpasswd_file` paths
 resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`,
 or duplicate usernames fail startup.
-
-#### Tailscale ACL capabilities (`auth.tailscale`)
-
-Requires `server.tailscale`. Enables fail-closed authorization using Tailscale
-`WhoIs` peer capabilities on both `/v2` (via `ocimiddleware.AccessCheckerContext`
-and `ociserver.WithAuthorizer`) and the web UI (filtering `/v2/_catalog` and UI
-views to repositories the peer can pull):
-
-```yaml
-auth:
-  tailscale:
-    capability: ohseeeye.dev/cap/cairn # optional default
-```
-
-When `server.tailscale` is configured **without** `auth`, any peer reachable on
-your tailnet is allowed (`WhoIs` still verifies peer identity). Adding
-`auth.tailscale: {}` switches to fail-closed capability enforcement using grants
-in your Tailscale ACL policy (see [`examples/tailscale.yaml`](examples/tailscale.yaml)
-for role/action/repository glob examples).
 
 ### Web UI (`ui`)
 

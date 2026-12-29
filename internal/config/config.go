@@ -17,13 +17,9 @@ import (
 )
 
 const (
-	DefaultDataDir              = "./data"
-	DefaultHTTPListen           = "127.0.0.1:5000"
-	DefaultShutdownTimeout      = 30 * time.Second
-	DefaultTailscaleHostname    = "cairn"
-	DefaultTailscaleListenTLS   = ":443"
-	DefaultTailscaleListenPlain = ":80"
-	DefaultTailscaleCapability  = "ohseeeye.dev/cap/cairn"
+	DefaultDataDir         = "./data"
+	DefaultHTTPListen      = "127.0.0.1:5000"
+	DefaultShutdownTimeout = 30 * time.Second
 )
 
 // Config holds the full configuration for the unified registry binary.
@@ -50,27 +46,15 @@ type SQLiteStorageConfig struct {
 
 type MemoryStorageConfig struct{}
 
-// ServerConfig selects the network listener and shutdown behavior. At most one
-// of HTTP or Tailscale may be configured; omitting server defaults to HTTP on
-// 127.0.0.1:5000.
+// ServerConfig configures the HTTP listener and shutdown behavior. Omitting
+// server defaults to HTTP on 127.0.0.1:5000.
 type ServerConfig struct {
-	ShutdownTimeout string                 `yaml:"shutdown_timeout"`
-	HTTP            *HTTPServerConfig      `yaml:"http"`
-	Tailscale       *TailscaleServerConfig `yaml:"tailscale"`
+	ShutdownTimeout string            `yaml:"shutdown_timeout"`
+	HTTP            *HTTPServerConfig `yaml:"http"`
 }
 
 type HTTPServerConfig struct {
 	Listen string `yaml:"listen"`
-}
-
-type TailscaleServerConfig struct {
-	Hostname    string `yaml:"hostname"`
-	StateDir    string `yaml:"state_dir"`
-	AuthKeyFile string `yaml:"auth_key_file"`
-	ControlURL  string `yaml:"control_url"`
-	Ephemeral   bool   `yaml:"ephemeral"`
-	TLS         *bool  `yaml:"tls"`
-	Listen      string `yaml:"listen"`
 }
 
 type Upstream struct {
@@ -87,7 +71,7 @@ type Upstream struct {
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // Load returns a default local-only configuration when filename is empty.
-// Relative secret file paths (password_file, htpasswd_file, auth_key_file,
+// Relative secret file paths (password_file, htpasswd_file,
 // secret_access_key_file, session_token_file) are resolved against the YAML
 // file's directory, not the working directory.
 func Load(filename string) (Config, error) {
@@ -121,9 +105,6 @@ func Load(filename string) (Config, error) {
 	}
 	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
 		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
-	}
-	if cfg.Server != nil && cfg.Server.Tailscale != nil && cfg.Server.Tailscale.AuthKeyFile != "" && !filepath.IsAbs(cfg.Server.Tailscale.AuthKeyFile) {
-		cfg.Server.Tailscale.AuthKeyFile = filepath.Join(baseDir, cfg.Server.Tailscale.AuthKeyFile)
 	}
 	if cfg.Storage != nil && cfg.Storage.S3 != nil && cfg.Storage.S3.Auth != nil && cfg.Storage.S3.Auth.Static != nil {
 		st := cfg.Storage.S3.Auth.Static
@@ -167,8 +148,7 @@ func (cfg Config) Validate() error {
 		}
 	}
 	if cfg.Auth != nil {
-		hasTailscaleServer := cfg.Server != nil && cfg.Server.Tailscale != nil
-		if err := validateAuth(cfg.Auth, hasTailscaleServer); err != nil {
+		if err := validateAuth(cfg.Auth); err != nil {
 			return err
 		}
 	}
@@ -232,58 +212,10 @@ func (s ServerConfig) Validate() error {
 	if _, err := s.ParsedShutdownTimeout(); err != nil {
 		return err
 	}
-	if s.HTTP != nil && s.Tailscale != nil {
-		return errors.New("configure at most one of http or tailscale")
-	}
 	if s.HTTP != nil && s.HTTP.Listen != "" {
 		if err := ValidateListenAddress(s.HTTP.Listen); err != nil {
 			return fmt.Errorf("http: %w", err)
 		}
-	}
-	if s.Tailscale != nil {
-		if err := s.Tailscale.Validate(); err != nil {
-			return fmt.Errorf("tailscale: %w", err)
-		}
-	}
-	return nil
-}
-
-// Validate checks optional Tailscale server configuration fields when present.
-func (ts TailscaleServerConfig) Validate() error {
-	if ts.Hostname != "" {
-		if err := ValidateTailscaleHostname(ts.Hostname); err != nil {
-			return err
-		}
-	}
-	if ts.ControlURL != "" {
-		if err := ValidateTailscaleControlURL(ts.ControlURL); err != nil {
-			return err
-		}
-	}
-	if ts.Listen != "" {
-		if err := ValidateListenAddress(ts.Listen); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ValidateTailscaleHostname validates a Tailscale node hostname.
-func ValidateTailscaleHostname(hostname string) error {
-	if hostname == "" || strings.TrimSpace(hostname) != hostname || strings.ContainsAny(hostname, " \t\r\n/") {
-		return fmt.Errorf("invalid hostname %q", hostname)
-	}
-	return nil
-}
-
-// ValidateTailscaleControlURL validates an optional Tailscale coordination server URL.
-func ValidateTailscaleControlURL(raw string) error {
-	if strings.TrimSpace(raw) != raw {
-		return fmt.Errorf("invalid control_url %q: leading or trailing whitespace", raw)
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
-		return fmt.Errorf("invalid control_url %q: must be an http or https URL with a host", raw)
 	}
 	return nil
 }
@@ -296,29 +228,6 @@ func ValidateListenAddress(listen string) error {
 	_, port, err := net.SplitHostPort(listen)
 	if err != nil || port == "" {
 		return fmt.Errorf("invalid listen address %q: must be host:port (for example :5000)", listen)
-	}
-	return nil
-}
-
-// ValidateTailscaleCapability validates a Tailscale peer capability name of the
-// form <domain>/cap/<name> (for example ohseeeye.dev/cap/cairn).
-func ValidateTailscaleCapability(capKey string) error {
-	if capKey == "" || strings.TrimSpace(capKey) != capKey || strings.ContainsAny(capKey, " \t\r\n") || strings.Contains(capKey, "://") {
-		return fmt.Errorf("invalid capability %q: must have format <domain>/cap/<name>", capKey)
-	}
-	domain, name, ok := strings.Cut(capKey, "/cap/")
-	if !ok || domain == "" || name == "" {
-		return fmt.Errorf("invalid capability %q: must have format <domain>/cap/<name>", capKey)
-	}
-	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") || strings.Contains(domain, "/") {
-		return fmt.Errorf("invalid capability %q: domain must contain a dot", capKey)
-	}
-	parsed, err := url.Parse("https://" + domain)
-	if err != nil || parsed.Host != domain || parsed.Hostname() != domain || parsed.Port() != "" {
-		return fmt.Errorf("invalid capability %q: invalid domain %q", capKey, domain)
-	}
-	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
-		return fmt.Errorf("invalid capability %q: invalid capability path %q", capKey, name)
 	}
 	return nil
 }

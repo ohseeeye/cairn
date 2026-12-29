@@ -106,31 +106,6 @@ auth:
 	}
 }
 
-func TestBasicAuthAllowedWithTailscaleServer(t *testing.T) {
-	hash, err := auth.HashBcrypt("secret", bcrypt.MinCost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(t.TempDir(), "registry.yaml")
-	writeFile(t, cfgPath, fmt.Sprintf(`version: 1
-server:
-  tailscale:
-    hostname: reg
-auth:
-  basic:
-    users:
-      - username: alice
-        password_hash: %q
-`, hash))
-	cfg, err := Load(cfgPath)
-	if err != nil {
-		t.Fatalf("expected server.tailscale + auth.basic to be valid: %v", err)
-	}
-	if cfg.Server.Tailscale == nil || cfg.Auth.Basic == nil {
-		t.Fatalf("unexpected parsed config: %+v", cfg)
-	}
-}
-
 func TestAuthConfigValidationErrors(t *testing.T) {
 	validHash, err := auth.HashBcrypt("secret", bcrypt.MinCost)
 	if err != nil {
@@ -143,7 +118,7 @@ func TestAuthConfigValidationErrors(t *testing.T) {
 	}{
 		{"empty auth", "version: 1\nauth: {}\n"},
 		{"empty basic", "version: 1\nauth:\n  basic: {}\n"},
-		{"both basic and tailscale", fmt.Sprintf("version: 1\nserver:\n  tailscale: {}\nauth:\n  basic:\n    users:\n      - username: alice\n        password_hash: %q\n  tailscale: {}\n", validHash)},
+		{"unknown auth mode", "version: 1\nauth:\n  tailscale: {}\n"},
 		{"invalid realm quote", "version: 1\nauth:\n  basic:\n    realm: 'bad\"realm'\n    htpasswd_file: htpasswd\n"},
 		{"invalid realm newline", "version: 1\nauth:\n  basic:\n    realm: \"bad\\nrealm\"\n    htpasswd_file: htpasswd\n"},
 		{"empty inline username", fmt.Sprintf("version: 1\nauth:\n  basic:\n    users:\n      - username: \"\"\n        password_hash: %q\n", validHash)},

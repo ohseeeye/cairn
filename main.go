@@ -18,7 +18,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
 	"github.com/ohseeeye/cairn/internal/server"
-	"github.com/ohseeeye/cairn/internal/tailscale"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ocisqlite"
@@ -73,16 +72,9 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	listener := "http"
-	if cfg.Server != nil && cfg.Server.Tailscale != nil {
-		listener = "tailscale"
-	}
 	authMode := "none"
-	if cfg.Auth != nil {
-		if cfg.Auth.Basic != nil {
-			authMode = "basic"
-		} else if cfg.Auth.Tailscale != nil {
-			authMode = "tailscale"
-		}
+	if cfg.Auth != nil && cfg.Auth.Basic != nil {
+		authMode = "basic"
 	}
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))
@@ -108,9 +100,6 @@ type runtimeSettings struct {
 	UIAllowManage   bool
 	UISessionTTL    time.Duration
 	HTTPListen      string
-	Tailscale       *tailscale.ServerOptions
-	TailscaleCapKey string
-	EnforceTSCaps   bool
 }
 
 func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bool, error) {
@@ -199,79 +188,15 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		return runtimeSettings{}, err
 	}
 
-	if cfg.Server != nil && cfg.Server.Tailscale != nil {
-		tsCfg := cfg.Server.Tailscale
-		tsOpts := &tailscale.ServerOptions{
-			Hostname:   config.DefaultTailscaleHostname,
-			ControlURL: tsCfg.ControlURL,
-			Ephemeral:  tsCfg.Ephemeral,
-			TLS:        true,
-		}
-		if rt.Storage == "sqlite" {
-			tsOpts.StateDir = filepath.Join(rt.DataDir, "tsnet")
-		} else {
-			tsOpts.StateDir = "./tsnet"
-		}
-		if tsCfg.Hostname != "" {
-			tsOpts.Hostname = tsCfg.Hostname
-		}
-		if tsCfg.StateDir != "" {
-			tsOpts.StateDir = tsCfg.StateDir
-		}
-		if tsCfg.TLS != nil {
-			tsOpts.TLS = *tsCfg.TLS
-		}
-		if tsCfg.Listen != "" {
-			tsOpts.Listen = tsCfg.Listen
-		}
-		if visited["listen"] {
-			tsOpts.Listen = flags.listen
-		}
-		if tsOpts.Listen == "" {
-			if tsOpts.TLS {
-				tsOpts.Listen = config.DefaultTailscaleListenTLS
-			} else {
-				tsOpts.Listen = config.DefaultTailscaleListenPlain
-			}
-		}
-		if err := config.ValidateTailscaleHostname(tsOpts.Hostname); err != nil {
-			return runtimeSettings{}, fmt.Errorf("server.tailscale: %w", err)
-		}
-		if strings.TrimSpace(tsOpts.StateDir) == "" {
-			return runtimeSettings{}, errors.New("server.tailscale: state_dir must not be empty")
-		}
-		if err := config.ValidateListenAddress(tsOpts.Listen); err != nil {
-			return runtimeSettings{}, fmt.Errorf("server.tailscale: %w", err)
-		}
-		if tsCfg.AuthKeyFile != "" {
-			key, err := tailscale.ReadAuthKeyFile(tsCfg.AuthKeyFile)
-			if err != nil {
-				return runtimeSettings{}, err
-			}
-			tsOpts.AuthKey = key
-		} else if getenv != nil {
-			tsOpts.AuthKey = getenv("TS_AUTHKEY")
-		}
-		rt.Tailscale = tsOpts
-
-		if cfg.Auth != nil && cfg.Auth.Tailscale != nil {
-			rt.EnforceTSCaps = true
-			rt.TailscaleCapKey = cfg.Auth.Tailscale.Capability
-			if rt.TailscaleCapKey == "" {
-				rt.TailscaleCapKey = config.DefaultTailscaleCapability
-			}
-		}
-	} else {
-		rt.HTTPListen = config.DefaultHTTPListen
-		if cfg.Server != nil && cfg.Server.HTTP != nil && cfg.Server.HTTP.Listen != "" {
-			rt.HTTPListen = cfg.Server.HTTP.Listen
-		}
-		if visited["listen"] {
-			rt.HTTPListen = flags.listen
-		}
-		if err := config.ValidateListenAddress(rt.HTTPListen); err != nil {
-			return runtimeSettings{}, fmt.Errorf("server.http: %w", err)
-		}
+	rt.HTTPListen = config.DefaultHTTPListen
+	if cfg.Server != nil && cfg.Server.HTTP != nil && cfg.Server.HTTP.Listen != "" {
+		rt.HTTPListen = cfg.Server.HTTP.Listen
+	}
+	if visited["listen"] {
+		rt.HTTPListen = flags.listen
+	}
+	if err := config.ValidateListenAddress(rt.HTTPListen); err != nil {
+		return runtimeSettings{}, fmt.Errorf("server.http: %w", err)
 	}
 
 	return rt, nil
@@ -303,42 +228,6 @@ func runServe(args []string, stderr io.Writer) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	if rt.Tailscale != nil {
-		node, err := tailscale.Start(ctx, *rt.Tailscale, slog.Default())
-		if err != nil {
-			return errors.Join(err, closeBackends())
-		}
-
-		srvOpts := &server.Options{}
-		servedRegistry := registry
-
-		if basicAuth != nil {
-			srvOpts.Authorizer = basicAuth
-			if rt.UIEnabled {
-				srvOpts.UIHandler = buildBasicUIHandler(servedRegistry, rt.UIAllowManage, rt.UISessionTTL, basicAuth)
-			}
-		} else {
-			tsAuth, err := tailscale.NewAuthorizer(node.LocalClient, rt.TailscaleCapKey, rt.EnforceTSCaps, slog.Default())
-			if err != nil {
-				return errors.Join(err, node.Close(), closeBackends())
-			}
-			servedRegistry = tsAuth.Wrap(registry)
-			if rt.UIEnabled {
-				uiHandler := ociui.NewWithOptions(servedRegistry, &ociui.Options{
-					AllowManage: rt.UIAllowManage,
-				})
-				srvOpts.UIHandler = tsAuth.WrapUI(uiHandler)
-			}
-		}
-
-		if err := server.Serve(ctx, node.Listener, servedRegistry, rt.ShutdownTimeout, srvOpts); err != nil {
-			// main exits on failure. Do not close SQLite pools underneath handlers
-			// still unwinding after a forced shutdown.
-			return errors.Join(err, node.Close())
-		}
-		return errors.Join(node.Close(), closeBackends())
-	}
 
 	srvOpts := &server.Options{}
 	if basicAuth != nil {
