@@ -18,6 +18,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/cairn/internal/storage"
 )
 
@@ -37,6 +38,7 @@ var allEcosystems = []ecosystemMeta{
 	{Key: "nuget", Label: "NuGet", ArtifactType: nuget.ArtifactType},
 	{Key: "composer", Label: "Composer", ArtifactType: composer.ArtifactType},
 	{Key: "maven", Label: "Maven", ArtifactType: maven.ArtifactType},
+	{Key: "rubygems", Label: "RubyGems", ArtifactType: rubygems.ArtifactType},
 	{Key: "apt", Label: "APT", ArtifactType: apt.ArtifactType},
 }
 
@@ -119,6 +121,16 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 				return "maven", "Maven", g + ":" + a
 			}
 			return "maven", "Maven", repo
+		case rubygems.ArtifactType:
+			name := annotations[rubygems.AnnotationGem]
+			if name == "" {
+				if g, ok := rubygems.GemFromRepo(repo); ok {
+					name = g
+				} else {
+					name = repo
+				}
+			}
+			return "rubygems", "RubyGems", name
 		case apt.ArtifactType:
 			name := annotations[apt.AnnotationPackage]
 			if name == "" {
@@ -164,6 +176,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	case strings.HasSuffix(repo, "/"+maven.ModuleName):
 		if g, a, ok := maven.CoordinateFromRepo(repo); ok {
 			return "maven", "Maven", g + ":" + a
+		}
+	case strings.HasSuffix(repo, "/"+rubygems.ModuleName):
+		if g, ok := rubygems.GemFromRepo(repo); ok {
+			return "rubygems", "RubyGems", g
 		}
 	case strings.HasSuffix(repo, "/"+apt.ModuleName):
 		if p, ok := apt.PackageFromRepo(repo); ok {

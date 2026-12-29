@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd`), `auth.tokens` (Bearer / Cargo / NuGet `X-NuGet-ApiKey` / PyPI `__token__`), and optional repository-scoped `permissions` (`pull`/`push`/`delete`) + `auth.anonymous` rules shared across `/v2/` and `/pkg/*`
-- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), **Composer v2** (`/pkg/composer`), **Maven 2** (`/pkg/maven`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
+- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), **Composer v2** (`/pkg/composer`), **Maven 2** (`/pkg/maven`), **RubyGems** (`/pkg/rubygems`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and Cairn's package-aware web UI layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) (enabled with management actions by default)
 
 ### Need something else?
@@ -257,7 +257,7 @@ on by default:
 
 - **`/`** — Unified catalog across OCI images, Git repositories, and Go, npm, PyPI, Cargo, NuGet, and APT packages with search and ecosystem filter pills
 - **`/git/<repo>`** — Full OCI-backed Git code browser (`/-/tree`, `/-/blob` with pure-Go Chroma syntax highlighting & linkable line numbers, safe GFM Markdown + Mermaid rendering, sandboxed `/-/raw`, commit history, unified commit diffs, branch/tag switcher, `.tar.gz`/`.zip` source archives, and **"Inspect OCI Artifact →"**)
-- **`/packages/<ecosystem>/<repo>`** — Package detail pages with `go.mod` and Maven POM dependency summaries, version tables (dist-tags, yanked/unlisted/snapshot badges, wheels/sdists), interactive archive file browser (`/-/files/<version>/...` with Chroma syntax highlighting across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, NuGet `.nupkg`, Composer `.zip`, and Maven `.jar`/`.war`/`.aar`), copyable client snippets, and rendered READMEs
+- **`/packages/<ecosystem>/<repo>`** — Package detail pages with `go.mod`, Maven POM, and RubyGems dependency summaries, version tables (dist-tags, yanked/unlisted/snapshot/platform badges, wheels/sdists), interactive archive file browser (`/-/files/<version>/...` with Chroma syntax highlighting across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, NuGet `.nupkg`, Composer `.zip`, Maven `.jar`/`.war`/`.aar`, and RubyGems `.gem` `data.tar.gz`), copyable client snippets, and rendered READMEs
 - **`/_oci`, `/<repo>/tags/list`, `/<repo>:<tag>`, `/<repo>@<digest>`** — Native Cairn-styled OCI Explorer for inspecting container images, multi-arch indexes, image configs, annotations, referrers, and tar/gzip/zstd layer filesystems (`/-/layer/<digest>`), with inline CSRF-protected Manage actions (`+ Add Tag`, `Delete Tag`, `Delete Manifest`)
 - **`/status`** — Read-only overview of storage backend, auth mode, enabled ecosystems, configured upstreams, and operational probes (`/healthz`, `/readyz`)
 
@@ -389,6 +389,16 @@ packages:
         exclude: ["com.mycorp/**"]
         index_ttl: 5m                       # TTL for maven-metadata.xml
         fallback_on_error: true
+
+  rubygems:
+    enabled: true
+    upstreams:
+      - name: rubygems
+        url: https://rubygems.org
+        match: ["**"]
+        exclude: ["mycorp-*"]
+        index_ttl: 5m                       # TTL for Compact Index /info and /versions
+        fallback_on_error: true
 ```
 
 Reads are **local-first**: locally published packages always take precedence
@@ -492,6 +502,20 @@ dotnet add package Acme.Sdk --source cairn
 repositories {
     maven { url = uri("http://127.0.0.1:5000/pkg/maven") }
 }
+```
+
+#### RubyGems (`/pkg/rubygems`)
+
+- **Endpoints:** `POST /pkg/rubygems/api/v1/gems` (`gem push`), `DELETE /pkg/rubygems/api/v1/gems/yank` (`gem yank`), `GET /pkg/rubygems/{names,versions,info/<gem>}` (Bundler Compact Index with `ETag` + `Range` support), `GET /pkg/rubygems/gems/<file>.gem`, `GET /pkg/rubygems/api/v1/{gems,versions}/<gem>.json`, and `GET /pkg/rubygems/{specs,latest_specs,prerelease_specs}.4.8.gz` (Ruby Marshal 4.8)
+- **OCI layout:** `<gem>/rubygems:<version>[-<platform>]` stores the `.gem` layer + parsed gemspec config; `_index` maintains versions, runtime dependencies, checksums, and yanked state.
+- **Client usage:**
+
+```sh
+# Push a gem (raw Cairn API token via GEM_HOST_API_KEY)
+GEM_HOST_API_KEY="$TOKEN" gem push --host http://127.0.0.1:5000/pkg/rubygems acme-hello-1.0.0.gem
+
+# Use as a Bundler mirror or Gemfile source
+bundle config mirror.https://rubygems.org http://127.0.0.1:5000/pkg/rubygems
 ```
 
 #### Debian / Ubuntu APT (`/pkg/apt`)

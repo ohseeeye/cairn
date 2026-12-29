@@ -141,10 +141,10 @@ func selectArchiveLayer(eco string, layers []oci.Descriptor, requestedFile strin
 	for _, l := range layers {
 		mt := strings.ToLower(l.MediaType)
 		title := strings.ToLower(l.Annotations["org.opencontainers.image.title"])
-		if strings.Contains(mt, "zip") || strings.Contains(mt, "gzip") || strings.Contains(mt, "tar") || strings.Contains(mt, "crate") || strings.Contains(mt, "nupkg") || strings.Contains(mt, "wheel") || strings.Contains(mt, "java-archive") {
+		if strings.Contains(mt, "zip") || strings.Contains(mt, "gzip") || strings.Contains(mt, "tar") || strings.Contains(mt, "crate") || strings.Contains(mt, "nupkg") || strings.Contains(mt, "wheel") || strings.Contains(mt, "java-archive") || strings.Contains(mt, "rubygems") {
 			return l, true
 		}
-		if strings.HasSuffix(title, ".zip") || strings.HasSuffix(title, ".tgz") || strings.HasSuffix(title, ".tar.gz") || strings.HasSuffix(title, ".whl") || strings.HasSuffix(title, ".crate") || strings.HasSuffix(title, ".nupkg") || strings.HasSuffix(title, ".jar") || strings.HasSuffix(title, ".war") || strings.HasSuffix(title, ".aar") {
+		if strings.HasSuffix(title, ".zip") || strings.HasSuffix(title, ".tgz") || strings.HasSuffix(title, ".tar.gz") || strings.HasSuffix(title, ".whl") || strings.HasSuffix(title, ".crate") || strings.HasSuffix(title, ".nupkg") || strings.HasSuffix(title, ".jar") || strings.HasSuffix(title, ".war") || strings.HasSuffix(title, ".aar") || strings.HasSuffix(title, ".gem") {
 			return l, true
 		}
 	}
@@ -155,6 +155,11 @@ func selectArchiveLayer(eco string, layers []oci.Descriptor, requestedFile strin
 }
 
 func parsePackageArchive(eco, filename string, raw []byte) (*packageArchive, error) {
+	if eco == "rubygems" || strings.HasSuffix(strings.ToLower(filename), ".gem") {
+		if dataTgz, err := extractGemDataTarGz(raw); err == nil {
+			return parseTarGzArchive(eco, filename, dataTgz)
+		}
+	}
 	if len(raw) >= 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4 {
 		return parseZipArchive(eco, filename, raw)
 	}
@@ -162,6 +167,19 @@ func parsePackageArchive(eco, filename string, raw []byte) (*packageArchive, err
 		return parseTarGzArchive(eco, filename, raw)
 	}
 	return nil, errors.New("unsupported archive format")
+}
+
+func extractGemDataTarGz(gemRaw []byte) ([]byte, error) {
+	tr := tar.NewReader(bytes.NewReader(gemRaw))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimPrefix(hdr.Name, "./") == "data.tar.gz" {
+			return io.ReadAll(io.LimitReader(tr, maxArchiveInspectBytes))
+		}
+	}
 }
 
 func parseZipArchive(eco, filename string, raw []byte) (*packageArchive, error) {

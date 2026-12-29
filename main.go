@@ -28,6 +28,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/cairn/internal/server"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
@@ -301,7 +302,7 @@ func buildPackageRouter(
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
 	var modules []packages.Module
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
@@ -311,6 +312,7 @@ func buildPackageRouter(
 		nugetCfg = cfg.Packages.NuGet
 		composerCfg = cfg.Packages.Composer
 		mavenCfg = cfg.Packages.Maven
+		rubygemsCfg = cfg.Packages.RubyGems
 		aptCfg = cfg.Packages.APT
 	}
 	if goCfg.IsEnabled() {
@@ -389,6 +391,17 @@ func buildPackageRouter(
 			}
 		}
 		modules = append(modules, maven.NewWithOptions(&maven.Options{Upstreams: mavenUpstreams}))
+	}
+	if rubygemsCfg.IsEnabled() {
+		var rubygemsUpstreams []*packages.Upstream
+		if rubygemsCfg != nil && len(rubygemsCfg.Upstreams) > 0 {
+			var err error
+			rubygemsUpstreams, err = packages.OpenUpstreams(rubygems.ModuleName, rubygemsCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, rubygems.NewWithOptions(&rubygems.Options{Upstreams: rubygemsUpstreams}))
 	}
 	if aptCfg.IsEnabled() {
 		aptSigner, err := resolveAPTSigner(aptCfg, rt)
@@ -530,7 +543,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		})
 	}
 
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
@@ -541,6 +554,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		nugetCfg = cfg.Packages.NuGet
 		composerCfg = cfg.Packages.Composer
 		mavenCfg = cfg.Packages.Maven
+		rubygemsCfg = cfg.Packages.RubyGems
 		aptCfg = cfg.Packages.APT
 		gitCfg = cfg.Packages.Git
 	}
@@ -583,6 +597,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
 			toEco("composer", "Composer", "/pkg/composer", composerCfg),
 			toEco("maven", "Maven", "/pkg/maven", mavenCfg),
+			toEco("rubygems", "RubyGems", "/pkg/rubygems", rubygemsCfg),
 			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
 		},
 	}

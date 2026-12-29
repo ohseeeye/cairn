@@ -204,6 +204,7 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-nuget    { background: rgba(99,102,241,0.18);  color: #4f46e5; }
     .badge-composer { background: rgba(139,92,246,0.18);  color: #7c3aed; }
     .badge-maven    { background: rgba(13,148,136,0.16);  color: #0f766e; }
+    .badge-rubygems { background: rgba(190,24,93,0.16);   color: #be185d; }
     .badge-apt      { background: rgba(190,18,60,0.16);   color: #be123c; }
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
@@ -219,6 +220,7 @@ const layoutHTML = `<!DOCTYPE html>
       .badge-nuget    { color: #818cf8; }
       .badge-composer { color: #a78bfa; }
       .badge-maven    { color: #2dd4bf; }
+      .badge-rubygems { color: #f472b6; }
       .badge-apt      { color: #fb7185; }
     }
     .repo-list { display: flex; flex-direction: column; gap: 10px; }
@@ -433,7 +435,7 @@ const catalogContentHTML = `
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, APT)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, APT)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
 </form>
@@ -617,6 +619,31 @@ const packageDetailContentHTML = `
               <td class="mono">{{.GroupID}}:{{.ArtifactID}}</td>
               <td class="mono">{{if .Version}}{{.Version}}{{else}}&mdash;{{end}}</td>
               <td><span class="badge badge-tag">{{if .Scope}}{{.Scope}}{{else}}compile{{end}}</span></td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{end}}
+  </div>
+{{end}}
+
+{{if or .GemDeps .GemLicense}}
+  <div class="card" style="margin-bottom:20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="snippet-label" style="margin:0;">Gem Metadata</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .GemLicense}}<span class="badge badge-rubygems">{{.GemLicense}}</span>{{end}}
+        <span class="badge badge-tag">{{len .GemDeps}} runtime {{if eq (len .GemDeps) 1}}dependency{{else}}dependencies{{end}}</span>
+      </div>
+    </div>
+    {{if .GemDeps}}
+      <table>
+        <thead><tr><th>Gem</th><th>Requirement</th></tr></thead>
+        <tbody>
+          {{range .GemDeps}}
+            <tr>
+              <td class="mono">{{.Name}}</td>
+              <td class="mono">{{.Requirements}}</td>
             </tr>
           {{end}}
         </tbody>

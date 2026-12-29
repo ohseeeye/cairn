@@ -303,6 +303,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		{"/pkg/nuget/v3/index.json", http.StatusOK, "https://cairn.example.com/pkg/nuget/v3-flatcontainer/"},
 		{"/pkg/composer/packages.json", http.StatusOK, `"/pkg/composer/p2/%package%.json"`},
 		{"/pkg/maven/", http.StatusOK, "Cairn Maven 2 repository"},
+		{"/pkg/rubygems/", http.StatusOK, "Cairn RubyGems repository"},
 		{"/pkg/apt/key.gpg", http.StatusOK, "BEGIN PGP PUBLIC KEY BLOCK"},
 	}
 	for _, tc := range checks {

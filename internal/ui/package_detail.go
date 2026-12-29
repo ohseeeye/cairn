@@ -25,6 +25,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/oci"
 	"golang.org/x/mod/module"
 	"golang.org/x/mod/semver"
@@ -63,6 +64,8 @@ type packageDetailData struct {
 	GoMod         *goModInfo
 	POMLicense    string
 	POMDeps       []maven.POMDependency
+	GemLicense    string
+	GemDeps       []rubygems.GemDependency
 	RootFiles     []gitTreeEntry
 	Snippets      []snippet
 	DistTags      map[string]string
@@ -124,6 +127,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail, err = h.loadComposerDetail(r.Context(), repo, baseURL)
 	case "maven":
 		detail, err = h.loadMavenDetail(r.Context(), repo, baseURL)
+	case "rubygems":
+		detail, err = h.loadRubyGemsDetail(r.Context(), repo, baseURL)
 	case "apt":
 		detail, err = h.loadAPTDetail(r.Context(), repo, baseURL)
 	default:
@@ -236,6 +241,8 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 	case "maven":
 		g, a, _ := maven.CoordinateFromRepo(repo)
 		snippets = mavenSnippets(baseURL, g, a, latest)
+	case "rubygems":
+		snippets = rubygemsSnippets(baseURL, displayName, latest)
 	}
 
 	return packageDetailData{
@@ -942,6 +949,200 @@ func (h *handler) loadCachedMavenDetail(ctx context.Context, repo, baseURL strin
 		POMLicense:    pomLicense,
 		POMDeps:       pomDeps,
 		Snippets:      mavenSnippets(baseURL, groupID, artifactID, latest),
+		Versions:      rows,
+	}, nil
+}
+
+func rubygemsSnippets(baseURL, gemName, version string) []snippet {
+	verPart := ""
+	if version != "" {
+		verPart = fmt.Sprintf(", %q", "~> "+version)
+	}
+	return []snippet{
+		{
+			Label: "Gemfile (Bundler)",
+			Code:  fmt.Sprintf("source %q do\n  gem %q%s\nend", baseURL+"/pkg/rubygems", gemName, verPart),
+		},
+		{
+			Label: "Bundler mirror / gem push",
+			Code:  fmt.Sprintf("bundle config mirror.https://rubygems.org %s/pkg/rubygems\ngem push --host %s/pkg/rubygems %s-%s.gem", baseURL, baseURL, gemName, version),
+		},
+	}
+}
+
+func (h *handler) loadRubyGemsDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
+			h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			return h.loadCachedRubyGemsDetail(ctx, repo, baseURL)
+		}
+		return packageDetailData{}, err
+	}
+	var idx rubygems.PackageIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	gemName := idx.Name
+	if gemName == "" {
+		if g, ok := rubygems.GemFromRepo(repo); ok {
+			gemName = g
+		} else {
+			gemName = repo
+		}
+	}
+
+	rows := make([]versionRow, 0, len(idx.Versions))
+	var latestDeps []rubygems.GemDependency
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		if len(latestDeps) == 0 && !v.Yanked {
+			latestDeps = v.Dependencies
+		}
+		var badges []string
+		if v.Platform != "" && v.Platform != "ruby" {
+			badges = append(badges, v.Platform)
+		}
+		if v.Prerelease {
+			badges = append(badges, "pre")
+		}
+		if v.Yanked {
+			badges = append(badges, "yanked")
+		}
+		meta := ""
+		if v.RequiredRuby != "" && v.RequiredRuby != ">= 0" {
+			meta = "ruby " + v.RequiredRuby
+		}
+		if len(v.SHA256) >= 12 {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += "sha256:" + v.SHA256[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     v.FullVersion,
+			Filename:    v.Filename,
+			Badges:      badges,
+			Meta:        meta,
+			Size:        formatBytes(v.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/rubygems/gems/%s", baseURL, url.PathEscape(v.Filename)),
+			FilesURL:    "/packages/rubygems/" + repo + "/-/files/" + url.PathEscape(v.FullVersion),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.FullVersion),
+		})
+	}
+
+	desc := idx.Summary
+	if desc == "" {
+		desc = idx.Description
+	}
+	return packageDetailData{
+		Ecosystem:     "rubygems",
+		EcoLabel:      "RubyGems",
+		Repo:          repo,
+		DisplayName:   gemName,
+		LatestVersion: idx.Latest,
+		Description:   desc,
+		GemLicense:    strings.Join(idx.Licenses, ", "),
+		GemDeps:       latestDeps,
+		Snippets:      rubygemsSnippets(baseURL, gemName, idx.Latest),
+		Versions:      rows,
+	}, nil
+}
+
+func (h *handler) loadCachedRubyGemsDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	gemName, _ := rubygems.GemFromRepo(repo)
+	var tags []string
+	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
+		if err != nil {
+			return packageDetailData{}, err
+		}
+		if tag == "_index" || tag == "_refs" {
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	if len(tags) == 0 {
+		return packageDetailData{}, oci.ErrNameUnknown
+	}
+	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
+
+	latest := packages.DecodeTag(tags[0])
+	var (
+		rows       []versionRow
+		desc       string
+		gemLicense string
+		gemDeps    []rubygems.GemDependency
+	)
+	for ti, tag := range tags {
+		ver := packages.DecodeTag(tag)
+		mr, err := h.scopedReg.GetTag(ctx, repo, tag)
+		if err != nil {
+			continue
+		}
+		mRaw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
+		_ = mr.Close()
+		if readErr != nil {
+			continue
+		}
+		var m oci.IndexOrManifest
+		if json.Unmarshal(mRaw, &m) != nil {
+			continue
+		}
+		if n := m.Annotations[rubygems.AnnotationGem]; n != "" {
+			gemName = n
+		}
+		if ti == 0 && m.Config != nil {
+			if br, err := h.scopedReg.GetBlob(ctx, repo, m.Config.Digest); err == nil {
+				if cfgRaw, err := io.ReadAll(io.LimitReader(br, 2<<20)); err == nil {
+					var cfg struct {
+						Summary      string                   `json:"summary"`
+						Licenses     []string                 `json:"licenses"`
+						Dependencies []rubygems.GemDependency `json:"dependencies"`
+					}
+					if json.Unmarshal(cfgRaw, &cfg) == nil {
+						desc = cfg.Summary
+						gemLicense = strings.Join(cfg.Licenses, ", ")
+						gemDeps = cfg.Dependencies
+					}
+				}
+				_ = br.Close()
+			}
+		}
+		fname := gemName + "-" + ver + ".gem"
+		var size int64
+		var meta string
+		if len(m.Layers) > 0 {
+			if t := m.Layers[0].Annotations["org.opencontainers.image.title"]; t != "" {
+				fname = t
+			}
+			size = m.Layers[0].Size
+			if hStr, ok := strings.CutPrefix(string(m.Layers[0].Digest), "sha256:"); ok && len(hStr) >= 12 {
+				meta = "sha256:" + hStr[:12]
+			}
+		}
+		rows = append(rows, versionRow{
+			Version:     ver,
+			Filename:    fname,
+			Meta:        meta,
+			Size:        formatBytes(size),
+			DownloadURL: fmt.Sprintf("%s/pkg/rubygems/gems/%s", baseURL, url.PathEscape(fname)),
+			FilesURL:    "/packages/rubygems/" + repo + "/-/files/" + url.PathEscape(ver),
+			OCIURL:      "/" + repo + ":" + url.PathEscape(tag),
+		})
+	}
+	if desc == "" {
+		desc = "Cached pull-through RubyGem"
+	}
+	return packageDetailData{
+		Ecosystem:     "rubygems",
+		EcoLabel:      "RubyGems",
+		Repo:          repo,
+		DisplayName:   gemName,
+		LatestVersion: latest,
+		Description:   desc,
+		GemLicense:    gemLicense,
+		GemDeps:       gemDeps,
+		Snippets:      rubygemsSnippets(baseURL, gemName, latest),
 		Versions:      rows,
 	}, nil
 }

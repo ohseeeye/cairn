@@ -21,6 +21,7 @@ type PackagesConfig struct {
 	NuGet    *PackageEcosystemConfig `yaml:"nuget"`
 	Composer *PackageEcosystemConfig `yaml:"composer"`
 	Maven    *PackageEcosystemConfig `yaml:"maven"`
+	RubyGems *PackageEcosystemConfig `yaml:"rubygems"`
 	APT      *APTConfig              `yaml:"apt"`
 	Git      *GitConfig              `yaml:"git"`
 }
@@ -143,6 +144,7 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	p.NuGet.resolvePaths(baseDir)
 	p.Composer.resolvePaths(baseDir)
 	p.Maven.resolvePaths(baseDir)
+	p.RubyGems.resolvePaths(baseDir)
 	if p.APT != nil && p.APT.SigningKeyFile != "" && !filepath.IsAbs(p.APT.SigningKeyFile) {
 		p.APT.SigningKeyFile = filepath.Join(baseDir, p.APT.SigningKeyFile)
 	}
@@ -198,6 +200,11 @@ func (p PackagesConfig) Validate() error {
 	if p.Maven != nil {
 		if err := p.Maven.Validate(); err != nil {
 			return fmt.Errorf("maven: %w", err)
+		}
+	}
+	if p.RubyGems != nil {
+		if err := p.RubyGems.Validate(); err != nil {
+			return fmt.Errorf("rubygems: %w", err)
 		}
 	}
 	if p.APT != nil && p.APT.SigningKeyFile != "" && strings.TrimSpace(p.APT.SigningKeyFile) == "" {

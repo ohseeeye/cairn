@@ -167,3 +167,12 @@ upstreams:
 #         exclude: ["com.mycorp/**"]
 #         index_ttl: 5m                       # cache maven-metadata.xml for 5m
 #         fallback_on_error: true             # serve stale metadata on upstream network errors
+#   rubygems:
+#     enabled: true # default: true (mounted at /pkg/rubygems)
+#     upstreams:
+#       - name: rubygems
+#         url: https://rubygems.org
+#         match: ["**"]
+#         exclude: ["mycorp-*"]
+#         index_ttl: 5m                       # cache Compact Index /info and /versions for 5m
+#         fallback_on_error: true             # serve stale indexes on upstream network errors
