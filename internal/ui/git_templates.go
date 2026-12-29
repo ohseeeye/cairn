@@ -6,6 +6,9 @@ var (
 	gitCommitsTmpl      = mustParsePage("git_commits", gitRepoHeaderHTML+gitCommitsContentHTML)
 	gitCommitDetailTmpl = mustParsePage("git_commit_detail", gitRepoHeaderHTML+gitCommitDetailContentHTML)
 	gitRefsTmpl         = mustParsePage("git_refs", gitRepoHeaderHTML+gitRefsContentHTML)
+	gitCompareTmpl      = mustParsePage("git_compare", gitRepoHeaderHTML+gitCompareContentHTML)
+	gitSettingsTmpl     = mustParsePage("git_settings", gitRepoHeaderHTML+gitSettingsContentHTML)
+	gitNewRepoTmpl      = mustParsePage("git_new_repo", gitNewRepoContentHTML)
 )
 
 const gitRepoHeaderHTML = `
@@ -15,20 +18,62 @@ const gitRepoHeaderHTML = `
   <a href="/?type=git">Git</a>
 </div>
 
+{{if .Repo.FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.Repo.FlashMsg}}</div>
+{{end}}
+{{if .Repo.FlashErr}}
+  <div class="alert">{{.Repo.FlashErr}}</div>
+{{end}}
+
 <div class="detail-header" style="margin-bottom:16px;">
   <div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-git">Git</span>
       <span class="badge badge-tag">{{.Repo.RefCount}} refs</span>
       <span class="badge badge-tag">{{.Repo.PackCount}} pack{{if ne .Repo.PackCount 1}}s{{end}}</span>
       {{if .Repo.HasBundle}}<span class="badge badge-tag">bundle-uri</span>{{end}}
+      {{if .Repo.IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{range .Repo.UserLabels}}
+        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
+          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
+          {{if $.Repo.CanEditLabels}}
+            <form method="POST" action="/_manage/{{$.Repo.OCIRepo}}/labels" style="display:inline;margin:0;">
+              <input type="hidden" name="op" value="delete">
+              <input type="hidden" name="key" value="{{.Key}}">
+              <input type="hidden" name="next" value="{{$.Repo.CurrentURL}}">
+              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
+            </form>
+          {{end}}
+        </span>
+      {{end}}
     </div>
     <h1><a href="{{.Repo.BasePath}}" style="color:var(--text);">{{.Repo.DisplayName}}</a></h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .Repo.CanEditLabels}}
+      <form method="POST" action="/_manage/{{.Repo.OCIRepo}}/labels" style="margin:0;">
+        <input type="hidden" name="op" value="toggle-public">
+        <input type="hidden" name="next" value="{{.Repo.CurrentURL}}">
+        <button type="submit" class="btn">{{if .Repo.IsPublic}}Make Private{{else}}Make Public{{end}}</button>
+      </form>
+      <details style="position:relative;">
+        <summary class="btn" style="list-style:none;">+ Label</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo.OCIRepo}}/labels">
+            <input type="hidden" name="op" value="set">
+            <input type="hidden" name="next" value="{{.Repo.CurrentURL}}">
+            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
+            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
     {{if .Repo.ReleasesURL}}<a class="btn" href="{{.Repo.ReleasesURL}}">Releases &rarr;</a>{{end}}
-    <a class="btn" href="{{.Repo.TarGzURL}}">.tar.gz</a>
-    <a class="btn" href="{{.Repo.ZipURL}}">.zip</a>
+    {{if gt .Repo.RefCount 0}}
+      <a class="btn" href="{{.Repo.TarGzURL}}">.tar.gz</a>
+      <a class="btn" href="{{.Repo.ZipURL}}">.zip</a>
+    {{end}}
     <a class="btn" href="{{.Repo.OCIURL}}">Inspect OCI Artifact &rarr;</a>
   </div>
 </div>
@@ -38,6 +83,10 @@ const gitRepoHeaderHTML = `
     <a class="tab-pill {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "commits"}}active{{end}}" href="{{.Repo.BasePath}}/-/commits/{{.Repo.CurrentRef}}">Commits</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "refs"}}active{{end}}" href="{{.Repo.BasePath}}/-/refs">Branches &amp; Tags</a>
+    <a class="tab-pill {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
+    {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
+      <a class="tab-pill {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
+    {{end}}
   </div>
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
     {{if .Repo.RefOptions}}
@@ -60,8 +109,9 @@ const gitTreeContentHTML = `
   <div class="card empty">
     <h2>Empty Git repository</h2>
     <p>Push your first commits to this repository:</p>
-    <pre class="code" style="text-align:left;max-width:640px;margin:14px auto;">git remote add origin {{.Repo.CloneURL}}
-git push -u origin main</pre>
+    <pre class="code" style="text-align:left;max-width:640px;margin:14px auto;">git init -b {{.Repo.DefaultBranch}}
+git remote add origin {{.Repo.CloneURL}}
+git push -u origin {{.Repo.DefaultBranch}}</pre>
   </div>
 {{else}}
   {{if .Breadcrumbs}}
@@ -291,7 +341,24 @@ const gitRefsContentHTML = `
             <td style="color:var(--muted);">{{.Subject}}</td>
             <td class="mono" style="color:var(--muted);font-size:0.8rem;white-space:nowrap;">{{.ShortOID}} &middot; {{.When}}</td>
             <td style="text-align:right;white-space:nowrap;">
-              <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              <div style="display:inline-flex;gap:8px;align-items:center;">
+                {{if .CompareURL}}<a class="btn" style="padding:4px 9px;font-size:0.78rem;" href="{{.CompareURL}}">Compare</a>{{end}}
+                {{if and $.Repo.CanPush (not .IsHead)}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/default-branch" style="display:inline;margin:0;">
+                    <input type="hidden" name="branch" value="{{.Name}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;">Set default</button>
+                  </form>
+                {{end}}
+                {{if and $.Repo.CanDelete (not .IsHead)}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/delete-ref" style="display:inline;margin:0;" onsubmit="return confirm('Delete branch {{.Name}}?')">
+                    <input type="hidden" name="ref" value="{{.FullRef}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                  </form>
+                {{end}}
+                <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              </div>
             </td>
           </tr>
         {{end}}
@@ -313,7 +380,16 @@ const gitRefsContentHTML = `
             <td style="color:var(--muted);">{{.Subject}}</td>
             <td class="mono" style="color:var(--muted);font-size:0.8rem;white-space:nowrap;">{{.ShortOID}} &middot; {{.When}}</td>
             <td style="text-align:right;white-space:nowrap;">
-              <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              <div style="display:inline-flex;gap:8px;align-items:center;">
+                {{if $.Repo.CanDelete}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/delete-ref" style="display:inline;margin:0;" onsubmit="return confirm('Delete tag {{.Name}}?')">
+                    <input type="hidden" name="ref" value="{{.FullRef}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                  </form>
+                {{end}}
+                <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              </div>
             </td>
           </tr>
         {{end}}
@@ -322,5 +398,171 @@ const gitRefsContentHTML = `
   {{else}}
     <div class="empty"><p>No tags yet.</p></div>
   {{end}}
+</div>
+`
+
+const gitCompareContentHTML = `
+<div class="card" style="margin-bottom:18px;">
+  <form method="GET" action="{{.Repo.BasePath}}/-/compare" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+    <label style="font-size:0.85rem;color:var(--muted);">Base:</label>
+    <select class="ref-select" name="base" aria-label="Base ref">
+      {{range .Repo.RefOptions}}
+        <option value="{{.Name}}" {{if eq .Name $.BaseRef}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
+      {{end}}
+    </select>
+    <span class="mono" style="color:var(--muted);">{{if .ThreeDot}}...{{else}}..{{end}}</span>
+    <label style="font-size:0.85rem;color:var(--muted);">Compare:</label>
+    <select class="ref-select" name="head" aria-label="Compare ref">
+      {{range .Repo.RefOptions}}
+        <option value="{{.Name}}" {{if eq .Name $.HeadRef}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
+      {{end}}
+    </select>
+    <button type="submit" class="btn btn-primary">Compare</button>
+    {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
+    {{if .MergeBaseShort}}<span class="badge badge-tag mono" style="margin-left:auto;">merge-base {{.MergeBaseShort}}</span>{{end}}
+  </form>
+</div>
+
+{{if .Error}}
+  <div class="alert">{{.Error}}</div>
+{{else if .SameRef}}
+  <div class="card empty">
+    <h2>Nothing to compare</h2>
+    <p><code class="mono">{{.BaseRef}}</code> and <code class="mono">{{.HeadRef}}</code> point to the same commit. Pick two different branches or tags above.</p>
+  </div>
+{{else}}
+  {{if .Commits}}
+    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+      <div class="blob-header">
+        <strong>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
+        <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.BaseRef}} &rarr; {{.HeadRef}}</span>
+      </div>
+      <table>
+        <tbody>
+          {{range .Commits}}
+            <tr>
+              <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
+              <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
+              <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
+              <td class="mono" style="text-align:right;white-space:nowrap;"><a href="{{.URL}}">{{.ShortHash}}</a></td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  {{end}}
+
+  <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
+    Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
+    (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
+     <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
+    {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
+  </div>
+
+  {{if not .Files}}
+    <div class="card empty"><p>No file differences between these revisions.</p></div>
+  {{end}}
+
+  {{range .Files}}
+    <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="blob-header">
+        <div class="mono" style="font-size:0.84rem;">
+          <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
+          <strong>{{.Name}}</strong>
+        </div>
+        <div class="mono" style="font-size:0.8rem;">
+          {{if .IsBinary}}
+            <span style="color:var(--muted);">binary</span>
+          {{else}}
+            <span style="color:#16a34a;">+{{.Added}}</span>
+            <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
+          {{end}}
+        </div>
+      </div>
+      {{if not .IsBinary}}
+        <div class="code-wrap">
+          <table class="diff-table">
+            <tbody>
+              {{range .Lines}}
+                <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{end}}
+    </div>
+  {{end}}
+{{end}}
+`
+
+const gitSettingsContentHTML = `
+{{if .Repo.CanPush}}
+  <div class="card" style="margin-bottom:20px;">
+    <h2 style="margin:0 0 8px;font-size:1.1rem;">Default Branch</h2>
+    <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">Controls the symbolic <code class="mono">HEAD</code> served on clone and shown by default in the code browser.</p>
+    <form method="POST" action="{{.Repo.BasePath}}/-/default-branch" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <input type="hidden" name="next" value="{{.Repo.BasePath}}/-/settings">
+      {{if .Branches}}
+        <select class="ref-select" name="branch" aria-label="Default branch">
+          {{range .Branches}}
+            <option value="{{.}}" {{if eq . $.Repo.DefaultBranch}}selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      {{else}}
+        <input name="branch" type="text" value="{{.Repo.DefaultBranch}}" placeholder="main" required style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);">
+      {{end}}
+      <button type="submit" class="btn btn-primary">Update default branch</button>
+    </form>
+  </div>
+{{end}}
+
+{{if .Repo.CanDelete}}
+  <div class="card" style="border-color:var(--danger);">
+    <h2 style="margin:0 0 8px;font-size:1.1rem;color:var(--danger);">Danger Zone</h2>
+    <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">Deleting <code class="mono">{{.Repo.DisplayName}}</code> removes its <code class="mono">_refs</code> tag and labels. Underlying pack blobs will be reclaimed by garbage collection.</p>
+    <form method="POST" action="{{.Repo.BasePath}}/-/delete" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <input name="confirm" type="text" placeholder="Type {{.Repo.DisplayName}} to confirm" required style="min-width:260px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);">
+      <button type="submit" class="btn" style="border-color:var(--danger);color:var(--danger);">Delete repository</button>
+    </form>
+  </div>
+{{end}}
+`
+
+const gitNewRepoContentHTML = `
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type=git">Git</a>
+</div>
+
+<div class="card" style="max-width:560px;margin:0 auto;">
+  <h1 style="margin:0 0 6px;font-size:1.35rem;">Create Git Repository</h1>
+  <p style="margin:0 0 18px;color:var(--muted);font-size:0.9rem;">Initialize an empty OCI-backed Git repository ready for <code class="mono">git push</code>.</p>
+
+  {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+
+  <form method="POST" action="/git/-/new">
+    <div class="field">
+      <label for="repo-name">Repository path</label>
+      <input id="repo-name" name="name" type="text" value="{{.Name}}" placeholder="owner/my-project" required autofocus>
+    </div>
+    <div class="field">
+      <label for="default-branch">Default branch</label>
+      <input id="default-branch" name="default_branch" type="text" value="{{.DefaultBranch}}" placeholder="main">
+    </div>
+    {{if .CanSetPublic}}
+      <div class="field">
+        <label for="repo-vis">Visibility</label>
+        <select id="repo-vis" name="visibility" class="ref-select" style="width:100%;">
+          <option value="private" {{if not .Public}}selected{{end}}>Private (default)</option>
+          <option value="public" {{if .Public}}selected{{end}}>Public (visibility=public)</option>
+        </select>
+      </div>
+    {{end}}
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">
+      <a class="btn" href="/?type=git">Cancel</a>
+      <button type="submit" class="btn btn-primary">Create repository</button>
+    </div>
+  </form>
 </div>
 `

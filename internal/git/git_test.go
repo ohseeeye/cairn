@@ -3,6 +3,7 @@ package git_test
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -660,5 +661,96 @@ func TestGitBundleURIS3Redirect(t *testing.T) {
 	gitHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/redir.git/bundle/"+st.Packs[0].PackDigest.String(), nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("GET non-bundle digest = %d; want 404", rec.Code)
+	}
+}
+
+func TestStoreRepoAndRefManagement(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	store := gitpkg.NewStore(reg)
+	ctx := t.Context()
+
+	_, ociRepo, err := gitpkg.RepoForGit("acme/manage")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Nonexistent repo guards.
+	if _, err := store.SetDefaultBranch(ctx, ociRepo, "main"); !errors.Is(err, gitpkg.ErrRepoNotFound) {
+		t.Fatalf("SetDefaultBranch(missing) = %v; want ErrRepoNotFound", err)
+	}
+	if _, err := store.DeleteRef(ctx, ociRepo, "refs/heads/main"); !errors.Is(err, gitpkg.ErrRepoNotFound) {
+		t.Fatalf("DeleteRef(missing) = %v; want ErrRepoNotFound", err)
+	}
+	if err := store.DeleteRepo(ctx, ociRepo); !errors.Is(err, gitpkg.ErrRepoNotFound) {
+		t.Fatalf("DeleteRepo(missing) = %v; want ErrRepoNotFound", err)
+	}
+
+	// CreateRepo with custom default branch and duplicate rejection.
+	if _, err := store.CreateRepo(ctx, ociRepo, "acme/manage", "bad..branch"); !errors.Is(err, gitpkg.ErrInvalidRefName) {
+		t.Fatalf("CreateRepo(invalid branch) = %v; want ErrInvalidRefName", err)
+	}
+	st, err := store.CreateRepo(ctx, ociRepo, "acme/manage", "develop")
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	if st.Head != "refs/heads/develop" || st.Name != "acme/manage" {
+		t.Fatalf("unexpected initial state: %+v", st)
+	}
+	if _, err := store.CreateRepo(ctx, ociRepo, "acme/manage", "main"); !errors.Is(err, gitpkg.ErrRepoExists) {
+		t.Fatalf("duplicate CreateRepo = %v; want ErrRepoExists", err)
+	}
+
+	// Seed two branches and a tag in _refs state.
+	fakeOID1 := strings.Repeat("a", 40)
+	fakeOID2 := strings.Repeat("b", 40)
+	_, err = store.UpdateState(ctx, ociRepo, "acme/manage", func(s *gitpkg.RepoState) error {
+		s.Refs["refs/heads/develop"] = fakeOID1
+		s.Refs["refs/heads/main"] = fakeOID2
+		s.Refs["refs/tags/v0.1.0"] = fakeOID2
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed refs: %v", err)
+	}
+
+	// SetDefaultBranch validation and switch.
+	if _, err := store.SetDefaultBranch(ctx, ociRepo, "nonexistent"); !errors.Is(err, gitpkg.ErrRefNotFound) {
+		t.Fatalf("SetDefaultBranch(nonexistent) = %v; want ErrRefNotFound", err)
+	}
+	st, err = store.SetDefaultBranch(ctx, ociRepo, "main")
+	if err != nil {
+		t.Fatalf("SetDefaultBranch(main): %v", err)
+	}
+	if st.Head != "refs/heads/main" {
+		t.Fatalf("Head = %q; want refs/heads/main", st.Head)
+	}
+
+	// DeleteRef refuses default branch, deletes other branch and tag.
+	if _, err := store.DeleteRef(ctx, ociRepo, "refs/heads/main"); !errors.Is(err, gitpkg.ErrDeleteDefaultBranch) {
+		t.Fatalf("DeleteRef(default) = %v; want ErrDeleteDefaultBranch", err)
+	}
+	if _, err := store.DeleteRef(ctx, ociRepo, "refs/heads/develop"); err != nil {
+		t.Fatalf("DeleteRef(develop): %v", err)
+	}
+	st, err = store.DeleteRef(ctx, ociRepo, "refs/tags/v0.1.0")
+	if err != nil {
+		t.Fatalf("DeleteRef(v0.1.0): %v", err)
+	}
+	if len(st.Refs) != 1 || st.Refs["refs/heads/main"] != fakeOID2 {
+		t.Fatalf("unexpected refs after delete: %+v", st.Refs)
+	}
+
+	// DeleteRepo removes _refs tag.
+	if err := store.DeleteRepo(ctx, ociRepo); err != nil {
+		t.Fatalf("DeleteRepo: %v", err)
+	}
+	loaded, _, err := store.LoadState(ctx, ociRepo)
+	if err != nil || loaded != nil {
+		t.Fatalf("LoadState after DeleteRepo = (%+v, %v); want (nil, nil)", loaded, err)
 	}
 }

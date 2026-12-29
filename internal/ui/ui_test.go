@@ -1035,3 +1035,79 @@ func TestUIHostedCachedOriginAndLabelsEditor(t *testing.T) {
 		t.Fatalf("?label=project:cairn filter mismatch: status=%d", rec.Code)
 	}
 }
+
+func TestCatalogDefaultNameOrderingAndUpdatedSort(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	// Push out of alphabetical order with distinct timestamps.
+	pushOCIImage(t, reg, "zeta/service", "v1", "Zeta")
+	time.Sleep(2 * time.Millisecond)
+	pushOCIImage(t, reg, "alpha/service", "v1", "Alpha")
+	time.Sleep(2 * time.Millisecond)
+	pushOCIImage(t, reg, "middle/service", "v1", "Middle")
+
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatalf("ui.New: %v", err)
+	}
+
+	assertOrder := func(t *testing.T, body string, names ...string) {
+		t.Helper()
+		prev := -1
+		for _, name := range names {
+			needle := `>` + name + `</a>`
+			idx := strings.Index(body, needle)
+			if idx < 0 {
+				t.Fatalf("catalog body missing %q", needle)
+			}
+			if idx <= prev {
+				t.Fatalf("expected %q after previous item in catalog order (prev=%d, got=%d)", name, prev, idx)
+			}
+			prev = idx
+		}
+	}
+
+	// Default catalog orders alphabetically by name.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d; want 200", rec.Code)
+	}
+	assertOrder(t, rec.Body.String(), "alpha/service", "middle/service", "zeta/service")
+
+	// ?sort=updated orders most recently updated first and preserves sort in tab URLs.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/?sort=updated", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?sort=updated = %d; want 200", rec.Code)
+	}
+	updatedBody := rec.Body.String()
+	assertOrder(t, updatedBody, "middle/service", "alpha/service", "zeta/service")
+	if !strings.Contains(updatedBody, "sort=updated") {
+		t.Errorf("expected filter links to preserve sort=updated")
+	}
+
+	// Fallback path without CatalogSearch also orders alphabetically by name.
+	fallbackUI, err := ui.New(ui.Options{
+		Registry:    reg,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatalf("ui.New(fallback): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	fallbackUI.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fallback GET / = %d; want 200", rec.Code)
+	}
+	assertOrder(t, rec.Body.String(), "alpha/service", "middle/service", "zeta/service")
+}

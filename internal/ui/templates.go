@@ -38,13 +38,19 @@ type catalogPageData struct {
 	Query          string
 	SelectedType   string
 	SelectedOrigin string
+	SelectedSort   string
 	LabelFilter    string
 	ClearLabelURL  string
+	ClearQueryURL  string
 	OriginTabs     []filterTab
+	SortTabs       []filterTab
 	HasCached      bool
 	Tabs           []filterTab
 	Items          []catalogItem
 	TotalCount     int
+	CanCreateGit   bool
+	FlashMsg       string
+	FlashErr       string
 }
 
 type statusPageData struct {
@@ -441,13 +447,22 @@ const layoutHTML = `<!DOCTYPE html>
 `
 
 const catalogContentHTML = `
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
 <form class="search-bar" method="GET" action="/">
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
+  {{if ne .SelectedSort "name"}}<input type="hidden" name="sort" value="{{.SelectedSort}}">{{end}}
   <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, Generic, APT)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
-  {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
+  {{if .Query}}<a class="btn" href="{{.ClearQueryURL}}">Clear</a>{{end}}
+  {{if .CanCreateGit}}<a class="btn" href="/git/-/new">+ New Git Repo</a>{{end}}
 </form>
 
 {{if or .HasCached .LabelFilter}}
@@ -474,6 +489,15 @@ const catalogContentHTML = `
     </a>
   {{end}}
 </div>
+
+{{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
+  <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:-8px 0 14px;">
+    <span style="font-size:0.8rem;color:var(--muted);">Sort:</span>
+    {{range .SortTabs}}
+      <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}" style="padding:4px 10px;font-size:0.8rem;">{{.Label}}</a>
+    {{end}}
+  </div>
+{{end}}
 
 {{if .Items}}
   <div class="repo-list">
