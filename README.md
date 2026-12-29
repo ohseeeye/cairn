@@ -248,15 +248,15 @@ cairn generate-token                # outputs a random cairn_... token + $sha256
 
 ### Web UI (`ui`)
 
-Cairn serves a package-aware web interface at `/` alongside `/v2` and `/pkg/*`,
-layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) and
-enabled with tag/manifest management on by default:
+Cairn serves a unified, package-aware forge web interface at `/` alongside
+`/v2`, `/git`, and `/pkg/*`, enabled with permission-scoped management actions
+on by default:
 
 - **`/`** — Unified catalog across OCI images, Git repositories, and Go, npm, PyPI, Cargo, NuGet, and APT packages with search and ecosystem filter pills
 - **`/git/<repo>`** — Full OCI-backed Git code browser (`/-/tree`, `/-/blob` with pure-Go Chroma syntax highlighting & linkable line numbers, safe GFM Markdown + Mermaid rendering, sandboxed `/-/raw`, commit history, unified commit diffs, branch/tag switcher, `.tar.gz`/`.zip` source archives, and **"Inspect OCI Artifact →"**)
-- **`/packages/<ecosystem>/<repo>`** — Package detail pages with version tables (dist-tags, yanked/unlisted badges, wheels/sdists), copyable client install/setup snippets, rendered README/description, and an **"Inspect OCI Artifact →"** link into `ociui`
+- **`/packages/<ecosystem>/<repo>`** — Package detail pages with `go.mod` dependency summaries for Go modules, version tables (dist-tags, yanked/unlisted badges, wheels/sdists), interactive archive file browser (`/-/files/<version>/...` with Chroma syntax highlighting across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, and NuGet `.nupkg`), copyable client snippets, and rendered READMEs
+- **`/_oci`, `/<repo>/tags/list`, `/<repo>:<tag>`, `/<repo>@<digest>`** — Native Cairn-styled OCI Explorer for inspecting container images, multi-arch indexes, image configs, annotations, referrers, and tar/gzip/zstd layer filesystems (`/-/layer/<digest>`), with inline CSRF-protected Manage actions (`+ Add Tag`, `Delete Tag`, `Delete Manifest`)
 - **`/status`** — Read-only overview of storage backend, auth mode, enabled ecosystems, configured upstreams, and operational probes (`/healthz`, `/readyz`)
-- **`/_oci` & `/<repo>/tags/list`** — Full `ociui` explorer for deep OCI inspection (manifests, layers, filesystems, SBOMs, tag management), sharing a single `cairn_session` cookie (supports both Basic users and API tokens) and repository-scoped permissions
 
 ```yaml
 ui:

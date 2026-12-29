@@ -40,6 +40,8 @@ type versionRow struct {
 	Meta        string
 	Size        string
 	DownloadURL string
+	ModURL      string
+	FilesURL    string
 	OCIURL      string
 }
 
@@ -54,6 +56,10 @@ type packageDetailData struct {
 	Readme        string
 	ReadmeHTML    template.HTML
 	OCIURL        string
+	FilesURL      string
+	GitURL        string
+	GoMod         *goModInfo
+	RootFiles     []gitTreeEntry
 	Snippets      []snippet
 	DistTags      map[string]string
 	Versions      []versionRow
@@ -65,7 +71,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		http.NotFound(w, r)
 		return
 	}
-	eco, repo, ok := strings.Cut(rest, "/")
+	basePart, subPart, hasSub := strings.Cut(rest, "/-/")
+	eco, repo, ok := strings.Cut(basePart, "/")
 	if !ok || eco == "" || repo == "" {
 		http.NotFound(w, r)
 		return
@@ -76,6 +83,10 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if hasSub {
+		h.handlePackageSubroute(w, r, p, eco, repo, subPart)
 		return
 	}
 
@@ -110,6 +121,23 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		}
 		http.Error(w, "failed to load package details", http.StatusInternalServerError)
 		return
+	}
+
+	// Enrich with README / Files link from latest archive when applicable.
+	if detail.LatestVersion != "" && eco != "git" && eco != "apt" {
+		detail.FilesURL = "/packages/" + eco + "/" + repo + "/-/files/" + url.PathEscape(detail.LatestVersion)
+		if detail.ReadmeHTML == "" && detail.Readme == "" {
+			if arch, err := h.loadPackageArchive(r.Context(), eco, repo, detail.LatestVersion, ""); err == nil {
+				if _, rBytes := arch.findReadme(""); len(rBytes) > 0 {
+					if res, err := renderMarkdown(rBytes, "", "", ""); err == nil {
+						detail.ReadmeHTML = res.HTML
+						if res.HasMermaid {
+							detail.basePageData.HasMermaid = true
+						}
+					}
+				}
+			}
+		}
 	}
 
 	hasMermaid := detail.basePageData.HasMermaid
@@ -185,12 +213,15 @@ func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packa
 		}
 		rows = append(rows, versionRow{
 			Version:     v,
+			Filename:    v + ".zip",
 			DownloadURL: fmt.Sprintf("%s/pkg/go/%s/@v/%s.zip", baseURL, escMod, escVer),
+			ModURL:      fmt.Sprintf("%s/pkg/go/%s/@v/%s.mod", baseURL, escMod, escVer),
+			FilesURL:    "/packages/go/" + repo + "/-/files/" + url.PathEscape(v),
 			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
 		})
 	}
 
-	return packageDetailData{
+	detail := packageDetailData{
 		Ecosystem:     "go",
 		EcoLabel:      "Go",
 		Repo:          repo,
@@ -201,7 +232,35 @@ func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packa
 			{Label: "Publish module zip", Code: fmt.Sprintf("curl -X PUT --data-binary @%s.zip %s/pkg/go/upload", latest, baseURL)},
 		},
 		Versions: rows,
-	}, nil
+	}
+
+	// Inspect latest module zip to populate go.mod summary, root files, and README.
+	if arch, err := h.loadPackageArchive(ctx, "go", repo, latest, ""); err == nil {
+		if modBytes, _, ok := arch.readFile("go.mod"); ok {
+			detail.GoMod = parseGoModSummary(modBytes)
+		}
+		filesBase := "/packages/go/" + repo + "/-/files/" + url.PathEscape(latest)
+		if entries, ok := arch.listDir("", filesBase); ok {
+			detail.RootFiles = entries
+		}
+		if _, rBytes := arch.findReadme(""); len(rBytes) > 0 {
+			if res, err := renderMarkdown(rBytes, "", "", ""); err == nil {
+				detail.ReadmeHTML = res.HTML
+				detail.basePageData.HasMermaid = res.HasMermaid
+			}
+		}
+	}
+
+	// Link to companion Cairn Git repository if one exists for this module path.
+	if _, restPath, hasHost := strings.Cut(modPath, "/"); hasHost && restPath != "" {
+		if cleanGit, gitRepo, err := gitpkg.RepoForGit(restPath); err == nil {
+			if _, err := h.scopedReg.ResolveTag(ctx, gitRepo, "_refs"); err == nil {
+				detail.GitURL = "/git/" + cleanGit
+			}
+		}
+	}
+
+	return detail, nil
 }
 
 func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
@@ -262,6 +321,7 @@ func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (pack
 			Meta:        meta,
 			Size:        formatBytes(entry.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/npm/%s/-/%s", baseURL, pkgName, url.PathEscape(entry.Tarball)),
+			FilesURL:    "/packages/npm/" + repo + "/-/files/" + url.PathEscape(v),
 			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
 		})
 	}
@@ -360,6 +420,7 @@ func (h *handler) loadPyPIDetail(ctx context.Context, repo, baseURL string) (pac
 			Meta:        meta,
 			Size:        formatBytes(f.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/pypi/packages/%s/%s", baseURL, url.PathEscape(norm), url.PathEscape(f.Filename)),
+			FilesURL:    "/packages/pypi/" + repo + "/-/files/" + url.PathEscape(f.Version) + "?file=" + url.QueryEscape(f.Filename),
 			OCIURL:      "/" + repo + ":" + packages.EncodeTag(f.Version),
 		})
 	}
@@ -422,6 +483,7 @@ func (h *handler) loadCargoDetail(ctx context.Context, repo, baseURL string) (pa
 			Meta:        meta,
 			Size:        formatBytes(v.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/cargo/api/v1/crates/%s/%s/download", baseURL, url.PathEscape(crateName), url.PathEscape(v.Entry.Vers)),
+			FilesURL:    "/packages/cargo/" + repo + "/-/files/" + url.PathEscape(v.Entry.Vers),
 			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Entry.Vers),
 		})
 	}
@@ -496,6 +558,7 @@ func (h *handler) loadNuGetDetail(ctx context.Context, repo, baseURL string) (pa
 			Meta:        meta,
 			Size:        formatBytes(v.NupkgSize),
 			DownloadURL: fmt.Sprintf("%s/pkg/nuget/v3-flatcontainer/%s/%s/%s.%s.nupkg", baseURL, url.PathEscape(lowerID), url.PathEscape(v.LowerVersion), url.PathEscape(lowerID), url.PathEscape(v.LowerVersion)),
+			FilesURL:    "/packages/nuget/" + repo + "/-/files/" + url.PathEscape(v.LowerVersion),
 			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.LowerVersion),
 		})
 	}

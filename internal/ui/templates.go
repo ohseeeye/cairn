@@ -50,6 +50,7 @@ var (
 	}
 	catalogTmpl       = mustParsePage("catalog", catalogContentHTML)
 	packageDetailTmpl = mustParsePage("package_detail", packageDetailContentHTML)
+	pkgFilesTmpl      = mustParsePage("pkg_files", pkgFilesContentHTML)
 	statusTmpl        = mustParsePage("status", statusContentHTML)
 	loginTmpl         = mustParsePage("login", loginContentHTML)
 )
@@ -365,7 +366,7 @@ const layoutHTML = `<!DOCTYPE html>
         <nav class="nav">
           <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
           <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
-          <a href="/_oci">OCI Explorer</a>
+          <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
         </nav>
       </div>
       <div class="auth-box">
@@ -477,7 +478,9 @@ const packageDetailContentHTML = `
     <h1>{{.DisplayName}}</h1>
     {{if .Description}}<p style="margin:0;color:var(--muted);">{{.Description}}</p>{{end}}
   </div>
-  <div style="display:flex;gap:8px;align-items:center;">
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .GitURL}}<a class="btn" href="{{.GitURL}}">Git Repo &rarr;</a>{{end}}
+    {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}">Browse Files &rarr;</a>{{end}}
     <a class="btn" href="{{.OCIURL}}">Inspect OCI Artifact &rarr;</a>
   </div>
 </div>
@@ -491,6 +494,56 @@ const packageDetailContentHTML = `
         <button type="button" class="copy-btn" data-copy="{{.Code}}">Copy</button>
       </div>
     {{end}}
+  </div>
+{{end}}
+
+{{if .GoMod}}
+  <div class="card" style="margin-bottom:20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="snippet-label" style="margin:0;">Module Info (go.mod)</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .GoMod.GoVersion}}<span class="badge badge-go">go {{.GoMod.GoVersion}}</span>{{end}}
+        <span class="badge badge-tag">{{len .GoMod.Deps}} {{if eq (len .GoMod.Deps) 1}}dependency{{else}}dependencies{{end}}</span>
+      </div>
+    </div>
+    {{if .GoMod.Deps}}
+      <table>
+        <thead><tr><th>Dependency</th><th>Version</th><th>Type</th></tr></thead>
+        <tbody>
+          {{range .GoMod.Deps}}
+            <tr>
+              <td class="mono">{{.Path}}</td>
+              <td class="mono">{{.Version}}</td>
+              <td>{{if .Indirect}}<span class="badge badge-tag">indirect</span>{{else}}<span class="badge badge-go">direct</span>{{end}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p style="margin:0;color:var(--muted);font-size:0.88rem;">Zero external module dependencies.</p>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .RootFiles}}
+  <div class="card" style="margin-bottom:20px;padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.85rem;font-weight:600;">Source Files ({{.LatestVersion}})</div>
+      {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}" style="padding:4px 10px;font-size:0.8rem;">Open File Browser &rarr;</a>{{end}}
+    </div>
+    <table class="tree-table">
+      <tbody>
+        {{range .RootFiles}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
   </div>
 {{end}}
 
@@ -529,6 +582,8 @@ const packageDetailContentHTML = `
           <td class="mono" style="color:var(--muted);font-size:0.8rem;">{{if .Meta}}{{.Meta}}{{else}}&mdash;{{end}}</td>
           <td class="mono">{{if .Size}}{{.Size}}{{else}}&mdash;{{end}}</td>
           <td style="white-space:nowrap;">
+            {{if .FilesURL}}<a href="{{.FilesURL}}">Files</a> &middot; {{end}}
+            {{if .ModURL}}<a href="{{.ModURL}}">go.mod</a> &middot; {{end}}
             {{if .DownloadURL}}<a href="{{.DownloadURL}}">Download</a> &middot; {{end}}
             <a href="{{.OCIURL}}">OCI</a>
           </td>
@@ -548,6 +603,100 @@ const packageDetailContentHTML = `
     <div class="snippet-label">README</div>
     <pre class="readme">{{.Readme}}</pre>
   </div>
+{{end}}
+`
+
+const pkgFilesContentHTML = `
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+  &nbsp;/&nbsp;
+  <a href="{{.PackageURL}}">{{.DisplayName}}</a>
+</div>
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      <span class="badge badge-tag">{{.Version}}</span>
+      {{if .Filename}}<span class="mono" style="font-size:0.82rem;color:var(--muted);">{{.Filename}}</span>{{end}}
+    </div>
+    <h1>{{.DisplayName}}</h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <a class="btn" href="{{.PackageURL}}">&larr; Package Overview</a>
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
+  </div>
+</div>
+
+<div class="breadcrumbs mono">
+  {{range $i, $c := .Breadcrumbs}}
+    {{if $i}}<span>/</span>{{end}}
+    <a href="{{$c.URL}}">{{$c.Name}}</a>
+  {{end}}
+</div>
+
+{{if .ViewingFile}}
+  <div class="card" style="padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.86rem;">
+        <strong>{{.ViewFilename}}</strong>
+        <span style="color:var(--muted);margin-left:10px;">{{.SizeLabel}}{{if .LineCount}} &middot; {{.LineCount}} lines{{end}}{{if .LangName}} &middot; {{.LangName}}{{end}}</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .IsMarkdown}}
+          <a class="btn" href="{{.ToggleURL}}" style="padding:4px 10px;font-size:0.8rem;">{{if .RenderAsMD}}Source{{else}}Rendered{{end}}</a>
+        {{end}}
+        <a class="btn" href="{{.RawURL}}" style="padding:4px 10px;font-size:0.8rem;">Raw</a>
+      </div>
+    </div>
+    {{if .IsTooLarge}}
+      <div class="empty">
+        <p>File is too large ({{.SizeLabel}}) to render inline.</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .IsImage}}
+      <div class="image-stage"><img src="{{.RawURL}}" alt="{{.ViewFilename}}"></div>
+    {{else if .IsBinary}}
+      <div class="empty">
+        <p>Binary file ({{.SizeLabel}}).</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .RenderAsMD}}
+      <div style="padding:22px;"><article class="markdown-body">{{.MarkdownHTML}}</article></div>
+    {{else}}
+      <div class="code-wrap">{{.CodeHTML}}</div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+    <table class="tree-table">
+      <tbody>
+        {{if .ParentURL}}
+          <tr>
+            <td class="mono" colspan="2"><a href="{{.ParentURL}}">..</a></td>
+          </tr>
+        {{end}}
+        {{range .Entries}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  {{if .ReadmeHTML}}
+    <div class="card">
+      <div class="snippet-label" style="margin-bottom:14px;">{{.ReadmeName}}</div>
+      <article class="markdown-body">{{.ReadmeHTML}}</article>
+    </div>
+  {{end}}
 {{end}}
 `
 

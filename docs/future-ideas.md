@@ -17,12 +17,13 @@ ideas. Items are checked off as they land.
 
 ## Package-Aware Forge UI
 
-Keep `ociui` for deep OCI inspection (layers, filesystems, manifests, SBOMs,
-signatures) and layer a clean, package-aware Cairn UI in front of it powered by
-`CatalogSearch` and `ManifestSearch` (no ugly YAML/config editor forms):
+Unified package-aware Cairn Web UI powered by `CatalogSearch`, `ManifestSearch`,
+and direct OCI inspection (no jarring switch to a separate `ociui` theme, and no
+ugly YAML/config editor forms):
 
-- [x] **Unified catalog home page** — search box, ecosystem filter pills (`All`, `OCI`, `Go`, `npm`, `PyPI`, `Cargo`, `NuGet`), ecosystem badges, latest version, and last-updated timestamp.
-- [x] **Package detail pages** — README/description, version list (dist-tags, yanked/unlisted status, uploaded wheels/sdists), copyable client setup & install snippets, and an **"Inspect OCI artifact →"** link into `ociui`.
+- [x] **Unified catalog home page** — search box, ecosystem filter pills (`All`, `OCI`, `Git`, `Go`, `npm`, `PyPI`, `Cargo`, `NuGet`, `APT`), ecosystem badges, latest version, and last-updated timestamp.
+- [x] **Package detail pages & archive code browser** — README/description, `go.mod` dependency summary for Go modules, version list (dist-tags, yanked/unlisted status, uploaded wheels/sdists), copyable client setup & install snippets, interactive archive file browser with Chroma syntax highlighting (`/-/files/<version>/...` across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, NuGet `.nupkg`), and companion Git repo links.
+- [x] **Native OCI Artifact Inspector & Manage UI** — cohesive Cairn-styled `/_oci` explorer, `/<repo>/tags/list` (separating user tags from internal `_index`/`_refs` tags), `/<repo>:<tag>` and `/<repo>@<digest>` manifest/index/config/annotation/referrer views, container tar/gzip/zstd layer filesystem browser (`/-/layer/<digest>`), and inline CSRF-protected, permission-scoped Manage actions (`+ Add Tag`, `Delete Tag`, `Delete Manifest`).
 - [x] **Read-only registry status page** — display enabled ecosystems, configured upstreams, storage backend, and auth mode without mutating config.
 
 ---
@@ -54,7 +55,7 @@ SSH:
 - [x] **Phase 1 — OCI Pack Store & Smart HTTP (Protocol v1 + v2)** — stream incoming `.pack` blobs directly to OCI (resolving thin packs into self-contained `OFS_DELTA` packs), maintain `_refs` via CAS (`If-Match`), LSM-tree tiered compaction (`L0 → L1 → L2`), Protocol v2 `bundle-uri` S3/CDN clone offload (with `ociserver.Redirecter` presigned redirects on `ocis3`), Smart HTTP v2 (`ls-refs`, `fetch`, `--depth` shallow clones) + v1 fallback + `receive-pack` (`atomic`, `delete-refs`, `side-band-64k`), unified repository-scoped auth (`pull`/`push`), and Git repos in the catalog & status UI.
 - [x] **Phase 2 — Code Browsing UI** — full repository browser under `/git/<owner>/<repo>` (`/-/tree/<ref>/<path>`, `/-/blob/<ref>/<path>` with pure-Go Chroma syntax highlighting & clickable line numbers, safe `goldmark` GFM Markdown README rendering with relative link/image rewriting & Mermaid diagrams, `/-/raw/` with sandboxed CSP, `/-/commits/<ref>`, `/-/commit/<sha>` unified diffs, `/-/refs` branch/tag switcher, and on-the-fly `.tar.gz`/`.zip` source archives).
 - [ ] **Phase 3 — Embedded SSH Server & Commit/Tag Signing Verification** — pure-Go `golang.org/x/crypto/ssh` listener (`server.ssh.listen`) with shared multi-node host keys, user `ssh_keys` & `gpg_keys` behind a pluggable `IdentityStore`/`KeyStore` interface (YAML-first, DB-ready), SSH `git-upload-pack`/`git-receive-pack` piping into the Phase 1 protocol core, and pure-Go SSH (`SSHSIG`) + OpenPGP signature verification ("Verified" badges in UI + optional signed-push policy).
-- [ ] **Phase 4 — Git LFS, Partial Clones & OCI Metadata Referrers** — Git LFS batch API backed 1:1 by OCI blobs (with S3 presigned redirects via `ocis3`), partial clones (`--filter=blob:none`) + splitting large (>1 MiB) Git blobs out of `.pack` files into standalone deduplicated OCI blobs, attaching commit-graph / reachability bitmaps / CI attestations via OCI Referrers, and an optional ephemeral per-node pack cache for multi-GB repos.
+- [ ] **Phase 4 — Git LFS, Partial Clones & OCI Metadata Referrers** — Git LFS batch API backed 1:1 by OCI blobs (with S3 presigned redirects via `ocis3`), partial clones (`--filter=blob:none`) + splitting large (>1 MiB) Git blobs out of `.pack` files into standalone deduplicated OCI blobs, projecting valid Git tags (e.g. `v1.0.0`) as secondary OCI tags alongside `_refs` for cosign/SBOM attachment, attaching commit-graph / reachability bitmaps / CI attestations via OCI Referrers, and an optional ephemeral per-node pack cache for multi-GB repos.
 
 ---
 

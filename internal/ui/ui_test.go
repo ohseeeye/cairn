@@ -1,8 +1,10 @@
 package ui_test
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -720,5 +722,184 @@ func TestForgeUIProxyAuth(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "alice@example.com") || !strings.Contains(rec.Body.String(), "acme/app") || !strings.Contains(rec.Body.String(), "public/app") {
 		t.Errorf("alice proxy catalog missing expected repos")
+	}
+}
+
+func TestPackageArchiveBrowserAndGoModuleInfo(t *testing.T) {
+	reg := seedTestRegistry(t)
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		AllowManage: true,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Go module overview page now shows go.mod info, root files, and Browse Files link.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/go/example.com/acme/lib/go", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET Go detail = %d; want 200", rec.Code)
+	}
+	goBody := rec.Body.String()
+	for _, want := range []string{"go 1.24", "go.mod", "lib.go", "/packages/go/example.com/acme/lib/go/-/files/v1.2.3"} {
+		if !strings.Contains(goBody, want) {
+			t.Errorf("Go detail missing %q", want)
+		}
+	}
+
+	// Browse Go module archive root directory.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/go/example.com/acme/lib/go/-/files/v1.2.3", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET Go files root = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "lib.go") || !strings.Contains(rec.Body.String(), "go.mod") {
+		t.Errorf("Go files root missing lib.go / go.mod")
+	}
+
+	// View syntax-highlighted Go file inside archive.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/go/example.com/acme/lib/go/-/files/v1.2.3/lib.go", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET Go file lib.go = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "package") || !strings.Contains(rec.Body.String(), "chroma") {
+		t.Errorf("Go file view missing highlighted source")
+	}
+
+	// Raw file has sandboxed CSP.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/go/example.com/acme/lib/go/-/raw/v1.2.3/lib.go", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "package lib\n" {
+		t.Fatalf("GET Go raw lib.go = %d body=%q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "sandbox") {
+		t.Errorf("raw file missing sandbox CSP: %q", got)
+	}
+
+	// NuGet .nupkg zip browsing works too.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/nuget/acme.sdk/nuget/-/files/1.1.0/Acme.Sdk.nuspec", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Acme.Sdk") {
+		t.Fatalf("GET NuGet nuspec = %d; want 200 with Acme.Sdk", rec.Code)
+	}
+}
+
+func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
+	reg := seedTestRegistry(t)
+	ctx := t.Context()
+
+	// Push an OCI image with a real tar.gz layer so we can test layer browsing.
+	var layerBuf bytes.Buffer
+	gz := gzip.NewWriter(&layerBuf)
+	tw := tar.NewWriter(gz)
+	fileContent := []byte("hello from container layer\n")
+	_ = tw.WriteHeader(&tar.Header{Name: "etc/greeting.txt", Mode: 0644, Size: int64(len(fileContent))})
+	_, _ = tw.Write(fileContent)
+	_ = tw.Close()
+	_ = gz.Close()
+
+	layerBytes := layerBuf.Bytes()
+	layerSum := sha256.Sum256(layerBytes)
+	layerDesc := oci.Descriptor{
+		MediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
+		Digest:    oci.Digest("sha256:" + hex.EncodeToString(layerSum[:])),
+		Size:      int64(len(layerBytes)),
+	}
+	if _, err := reg.PushBlob(ctx, "demo/layered", layerDesc, bytes.NewReader(layerBytes)); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes := []byte(`{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/sh"],"WorkingDir":"/app"}}`)
+	cfgSum := sha256.Sum256(cfgBytes)
+	cfgDesc := oci.Descriptor{
+		MediaType: "application/vnd.oci.image.config.v1+json",
+		Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
+		Size:      int64(len(cfgBytes)),
+	}
+	if _, err := reg.PushBlob(ctx, "demo/layered", cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
+		t.Fatal(err)
+	}
+	m := oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		Config:        &cfgDesc,
+		Layers:        []oci.Descriptor{layerDesc},
+	}
+	mRaw, _ := json.Marshal(m)
+	if _, err := reg.PushManifest(ctx, "demo/layered", mRaw, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{"v1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		AllowManage: true,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Native OCI Explorer uses Cairn layout and lists repositories.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "demo/layered") || !strings.Contains(rec.Body.String(), "OCI Explorer") {
+		t.Fatalf("GET /_oci = %d; missing demo/layered", rec.Code)
+	}
+
+	// Native manifest page shows image config summary and Browse Files button for tar layer.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered:v1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /demo/layered:v1 = %d; want 200", rec.Code)
+	}
+	mBody := rec.Body.String()
+	for _, want := range []string{"linux/amd64", "/bin/sh", "/app", "Browse Files", string(layerDesc.Digest)} {
+		if !strings.Contains(mBody, want) {
+			t.Errorf("manifest view missing %q", want)
+		}
+	}
+
+	// Browse tar layer directory and file inside Cairn layout.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "greeting.txt") {
+		t.Fatalf("GET layer dir /etc = %d; missing greeting.txt", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc/greeting.txt", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hello from container layer") {
+		t.Fatalf("GET layer file = %d; missing content", rec.Code)
+	}
+
+	// Retag v1 -> latest via clean Manage POST.
+	retagForm := url.Values{"source": {"v1"}, "target": {"latest"}}.Encode()
+	req := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/_manage/demo/layered/retag", strings.NewReader(retagForm))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/demo/layered:latest") {
+		t.Fatalf("retag = %d loc=%q; want 303 /demo/layered:latest", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Delete tag latest via clean Manage POST.
+	delForm := url.Values{"tag": {"latest"}}.Encode()
+	req = httptest.NewRequest(http.MethodPost, "https://cairn.example.com/_manage/demo/layered/delete-tag", strings.NewReader(delForm))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/demo/layered/tags/list") {
+		t.Fatalf("delete-tag = %d loc=%q; want 303 tags/list", rec.Code, rec.Header().Get("Location"))
+	}
+	// Verify latest is gone while v1 remains.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered:latest", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("deleted tag still returned %d; want 404", rec.Code)
 	}
 }

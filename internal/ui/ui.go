@@ -1,18 +1,18 @@
-// Package ui implements Cairn's package-aware forge web interface layered in
-// front of ociui.
+// Package ui implements Cairn's unified package-aware forge web interface.
 //
 // Cairn serves:
-//   - GET  /                           Unified Forge Catalog (containers + Go/npm/PyPI/Cargo/NuGet)
-//   - GET  /packages/<eco>/<name>      Ecosystem-aware package detail page + setup snippets
-//   - GET  /status                     Read-only registry configuration & upstream overview
-//   - GET  /favicon.svg                Cairn logo icon
-//   - GET  /_login, POST /_login       Unified browser session login (Basic user or API token)
-//   - POST /_logout                    Clear browser session
-//   - GET  /_oci                       Direct link to raw ociui catalog
-//
-// All remaining paths (/<repo>/tags/list, /<repo>:<tag>, /fs/..., /layers/...,
-// /_manage/..., etc.) pass straight through to ociui with the authenticated
-// Principal attached to the request context.
+//   - GET  /                                        Unified Forge Catalog
+//   - GET  /packages/<eco>/<repo>                   Package detail, go.mod, README & snippets
+//   - GET  /packages/<eco>/<repo>/-/files/<ver>/... Package archive tree & syntax-highlighted file viewer
+//   - GET  /packages/<eco>/<repo>/-/raw/<ver>/...   Sandboxed raw file from package archive
+//   - GET  /git/<repo>...                           Git code browser, diffs, commits & archives
+//   - GET  /status                                  Read-only registry status & upstreams
+//   - GET  /_oci                                    Native OCI Explorer repository index
+//   - GET  /<repo>/tags/list, /<repo>:<tag>, /<repo>@<digest>
+//     Native OCI tag, manifest, layer & referrer inspector
+//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest}
+//     CSRF-protected, permission-scoped OCI management
+//   - GET  /_login, POST /_login, POST /_logout     Browser session authentication
 package ui
 
 import (
@@ -26,7 +26,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociui"
 )
 
 // EcosystemStatus summarizes one configured package ecosystem for /status.
@@ -75,12 +74,11 @@ type Options struct {
 type handler struct {
 	opts      Options
 	scopedReg oci.Registry
-	ociUI     http.Handler
 	sessions  *sessionManager
 	csrf      *http.CrossOriginProtection
 }
 
-// New constructs Cairn's forge web handler layered seamlessly in front of ociui.
+// New constructs Cairn's unified forge web handler.
 func New(opts Options) (http.Handler, error) {
 	if opts.Registry == nil {
 		return nil, fmt.Errorf("ui: registry must not be nil")
@@ -93,15 +91,9 @@ func New(opts Options) (http.Handler, error) {
 	if opts.Auth != nil {
 		scoped = opts.Auth.ScopeRegistry(opts.Registry)
 	}
-	// Auth is enforced once at Cairn's UI boundary (sharing one cairn_session
-	// cookie and Principal across Cairn's forge pages and ociui).
-	ociHandler := ociui.NewWithOptions(scoped, &ociui.Options{
-		AllowManage: opts.AllowManage,
-	})
 	return &handler{
 		opts:      opts,
 		scopedReg: scoped,
-		ociUI:     ociHandler,
 		sessions:  sessions,
 		csrf:      http.NewCrossOriginProtection(),
 	}, nil
@@ -182,11 +174,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handlePackageDetail(w, r, principal)
 	case r.URL.Path == "/_oci":
-		clone := r.Clone(r.Context())
-		clone.URL.Path = "/"
-		h.ociUI.ServeHTTP(w, clone)
+		h.handleOCIRepos(w, r, principal)
 	default:
-		h.ociUI.ServeHTTP(w, r)
+		h.handleOCIPath(w, r, principal)
 	}
 }
 
