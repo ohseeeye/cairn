@@ -5,9 +5,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"mime"
@@ -27,13 +27,16 @@ import (
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/generic"
+	"github.com/ohseeeye/cairn/internal/storage"
 )
 
 const (
-	maxBlobViewBytes = 2 << 20 // 2 MiB max inline text view
-	maxDiffFiles     = 64
-	maxDiffLines     = 2000
-	commitsPerPage   = 30
+	maxBlobViewBytes    = 2 << 20 // 2 MiB max inline text view
+	maxDiffFiles        = 64
+	maxDiffLines        = 2000
+	commitsPerPage      = 30
+	maxCompareCommits   = 100
+	maxBaseAncestorWalk = 4096
 )
 
 type gitRefOption struct {
@@ -93,7 +96,7 @@ type gitRepoHeader struct {
 	CloneURL      string
 	OCIURL        string
 	ReleasesURL   string
-	ActiveTab     string // "code", "commits", "refs"
+	ActiveTab     string // "code", "commits", "refs", "compare", "settings"
 	CurrentRef    string
 	DefaultBranch string
 	RefCount      int
@@ -102,6 +105,14 @@ type gitRepoHeader struct {
 	RefOptions    []gitRefOption
 	TarGzURL      string
 	ZipURL        string
+	IsPublic      bool
+	UserLabels    []labelPill
+	CanEditLabels bool
+	CanPush       bool
+	CanDelete     bool
+	CurrentURL    string
+	FlashMsg      string
+	FlashErr      string
 }
 
 type gitTreePageData struct {
@@ -158,16 +169,18 @@ type gitCommitDetailPageData struct {
 }
 
 type gitRefRow struct {
-	Name     string
-	Kind     string
-	IsHead   bool
-	ShortOID string
-	Subject  string
-	Author   string
-	When     string
-	TreeURL  string
-	TarGzURL string
-	ZipURL   string
+	Name       string
+	FullRef    string
+	Kind       string
+	IsHead     bool
+	ShortOID   string
+	Subject    string
+	Author     string
+	When       string
+	TreeURL    string
+	CompareURL string
+	TarGzURL   string
+	ZipURL     string
 }
 
 type gitRefsPageData struct {
@@ -177,16 +190,87 @@ type gitRefsPageData struct {
 	Tags     []gitRefRow
 }
 
+type gitComparePageData struct {
+	basePageData
+	Repo           gitRepoHeader
+	BaseRef        string
+	HeadRef        string
+	ThreeDot       bool
+	MergeBaseShort string
+	SwapURL        string
+	SameRef        bool
+	Error          string
+	Commits        []gitCommitSummary
+	CommitsTrimmed bool
+	Files          []gitDiffFile
+	TotalAdd       int
+	TotalDel       int
+	DiffTrimmed    bool
+}
+
+type gitNewRepoPageData struct {
+	basePageData
+	Name          string
+	DefaultBranch string
+	Public        bool
+	CanSetPublic  bool
+	Error         string
+}
+
+type gitSettingsPageData struct {
+	basePageData
+	Repo     gitRepoHeader
+	Branches []string
+}
+
+func redirectWithFlash(w http.ResponseWriter, r *http.Request, target, key, val string) {
+	u, err := url.Parse(target)
+	if err != nil {
+		http.Redirect(w, r, target, http.StatusSeeOther)
+		return
+	}
+	q := u.Query()
+	q.Set(key, val)
+	u.RawQuery = q.Encode()
+	http.Redirect(w, r, u.String(), http.StatusSeeOther)
+}
+
 func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	rest := strings.TrimPrefix(r.URL.Path, "/git/")
+	if rest == "" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		http.Redirect(w, r, "/?type=git", http.StatusSeeOther)
 		return
 	}
 
-	rest := strings.TrimPrefix(r.URL.Path, "/git/")
-	if rest == "" {
-		http.Redirect(w, r, "/?type=git", http.StatusSeeOther)
+	// Go vanity import discovery: GET /git/<repo>[/<subpkg>]?go-get=1
+	if r.URL.Query().Get("go-get") == "1" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleGoGet(w, r, p, rest)
+		return
+	}
+
+	// Create new Git repository form/action: /git/-/new
+	if rest == "-/new" {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			h.renderGitNewRepo(w, r, p, http.StatusOK, "", "main", false, "")
+		case http.MethodPost:
+			h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.handleGitNewRepoSubmit(w, r, p)
+			})).ServeHTTP(w, r)
+		default:
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 		return
 	}
 
@@ -196,6 +280,25 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		http.NotFound(w, r)
 		return
 	}
+
+	// POST management actions under /git/<repo>/-/{default-branch,delete-ref,delete}
+	if r.Method == http.MethodPost && hasAction {
+		if !h.opts.AllowManage {
+			http.Error(w, "management actions are disabled", http.StatusForbidden)
+			return
+		}
+		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.handleGitManagePost(w, r, p, ociRepo, displayName, actionPath)
+		})).ServeHTTP(w, r)
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	if !p.Can(ociRepo, auth.ActionPull) {
 		if p.Anonymous {
 			http.Redirect(w, r, "/_login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
@@ -263,6 +366,10 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitCommitDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "refs":
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
+	case "compare":
+		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
+	case "settings":
+		h.renderGitSettings(w, r, p, st, ociRepo, displayName, baseURL)
 	case "archive":
 		h.serveGitArchive(w, r, st, objStore, displayName, sub)
 	default:
@@ -270,8 +377,88 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 	}
 }
 
+func (h *handler) handleGoGet(w http.ResponseWriter, r *http.Request, p auth.Principal, rest string) {
+	clean := strings.Trim(strings.TrimSuffix(rest, ".git"), "/")
+	if clean == "" {
+		http.NotFound(w, r)
+		return
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) > 16 {
+		parts = parts[:16]
+	}
+
+	store := gitpkg.NewStore(h.scopedReg)
+	var (
+		matchedState *gitpkg.RepoState
+		matchedName  string
+		sawForbidden bool
+	)
+	for n := min(len(parts), 8); n >= 1; n-- {
+		candidate := strings.Join(parts[:n], "/")
+		disp, ociRepo, err := gitpkg.RepoForGit(candidate)
+		if err != nil {
+			continue
+		}
+		if !p.Can(ociRepo, auth.ActionPull) {
+			sawForbidden = true
+			continue
+		}
+		st, _, err := store.LoadState(r.Context(), ociRepo)
+		if err != nil || st == nil {
+			continue
+		}
+		matchedState = st
+		matchedName = disp
+		if st.Name != "" {
+			matchedName = st.Name
+		}
+		break
+	}
+	if matchedState == nil {
+		if sawForbidden {
+			if p.Anonymous && h.opts.Auth != nil {
+				w.Header().Set("WWW-Authenticate", h.opts.Auth.Challenge())
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+
+	baseURL := packages.ExternalBaseURL(r, h.opts.ExternalURL)
+	host := strings.TrimPrefix(strings.TrimPrefix(baseURL, "https://"), "http://")
+	importPrefix := host + "/git/" + matchedName
+	repoRoot := baseURL + "/git/" + matchedName
+	cloneURL := repoRoot + ".git"
+	defRef := escapePathSegments(defaultRefName(matchedState))
+
+	doc := fmt.Sprintf(
+		"<!DOCTYPE html>\n<html><head>\n<meta name=\"go-import\" content=\"%s git %s\">\n<meta name=\"go-source\" content=\"%s %s %s/-/tree/%s{/dir} %s/-/blob/%s{/dir}/{file}#L{line}\">\n</head><body></body></html>\n",
+		html.EscapeString(importPrefix),
+		html.EscapeString(cloneURL),
+		html.EscapeString(importPrefix),
+		html.EscapeString(repoRoot),
+		html.EscapeString(repoRoot),
+		html.EscapeString(defRef),
+		html.EscapeString(repoRoot),
+		html.EscapeString(defRef),
+	)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Length", strconv.Itoa(len(doc)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, doc)
+}
+
 func defaultRefName(st *gitpkg.RepoState) string {
-	if st.Head != "" && st.Refs[st.Head] != "" {
+	if st.Head != "" && (st.Refs[st.Head] != "" || len(st.Refs) == 0) {
 		return strings.TrimPrefix(st.Head, "refs/heads/")
 	}
 	if st.Refs["refs/heads/main"] != "" {
@@ -375,7 +562,8 @@ func resolveCommitForRef(st *gitpkg.RepoState, objStore *gitpkg.ObjectStore, ref
 	return nil, plumbing.ErrObjectNotFound
 }
 
-func (h *handler) buildRepoHeader(ctx context.Context, st *gitpkg.RepoState, ociRepo, displayName, baseURL, currentRef, activeTab string) gitRepoHeader {
+func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.RepoState, ociRepo, displayName, baseURL, currentRef, activeTab string) gitRepoHeader {
+	ctx := r.Context()
 	basePath := "/git/" + displayName
 	opts := make([]gitRefOption, 0, len(st.Refs))
 	for _, full := range gitpkg.SortedRefNames(st.Refs) {
@@ -405,6 +593,7 @@ func (h *handler) buildRepoHeader(ctx context.Context, st *gitpkg.RepoState, oci
 			releasesURL = "/packages/generic/" + genRepo
 		}
 	}
+	_, _, isPublic, userLabels := h.extractLabelMeta(ociRepo)
 	return gitRepoHeader{
 		DisplayName:   displayName,
 		OCIRepo:       ociRepo,
@@ -421,6 +610,14 @@ func (h *handler) buildRepoHeader(ctx context.Context, st *gitpkg.RepoState, oci
 		RefOptions:    opts,
 		TarGzURL:      basePath + "/-/archive/" + escRef + ".tar.gz",
 		ZipURL:        basePath + "/-/archive/" + escRef + ".zip",
+		IsPublic:      isPublic,
+		UserLabels:    userLabels,
+		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
+		CanPush:       h.opts.AllowManage && p.Can(ociRepo, auth.ActionPush),
+		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
+		CurrentURL:    r.URL.Path,
+		FlashMsg:      r.URL.Query().Get("msg"),
+		FlashErr:      r.URL.Query().Get("err"),
 	}
 }
 
@@ -476,7 +673,7 @@ func (h *handler) renderGitTree(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL, ref, subPath string,
 ) {
-	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, ref, "code")
 
 	if len(st.Refs) == 0 {
 		data := gitTreePageData{
@@ -639,7 +836,7 @@ func (h *handler) renderGitBlob(
 		return
 	}
 
-	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, ref, "code")
 	escRef := escapePathSegments(ref)
 	escPath := escapePathSegments(subPath)
 	rawURL := header.BasePath + "/-/raw/" + escRef + "/" + escPath
@@ -787,7 +984,7 @@ func (h *handler) renderGitCommits(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL, ref string,
 ) {
-	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "commits")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, ref, "commits")
 
 	startRef := ref
 	if after := strings.TrimSpace(r.URL.Query().Get("after")); len(after) == 40 && isHexString(after) {
@@ -873,17 +1070,39 @@ func (h *handler) renderGitCommitDetail(
 		parentTree = &object.Tree{}
 	}
 
-	patch, err := parentTree.Patch(commitTree)
+	files, totalAdd, totalDel, trimmed, err := buildTreeDiff(parentTree, commitTree)
 	if err != nil {
 		http.Error(w, "failed to generate commit diff", http.StatusInternalServerError)
 		return
 	}
 
-	var files []gitDiffFile
-	totalAdd, totalDel := 0, 0
-	totalLines := 0
-	trimmed := false
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
+	sum := commitSummaryFrom(commit, header.BasePath)
+	data := gitCommitDetailPageData{
+		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
+		Repo:         header,
+		Commit:       sum,
+		Files:        files,
+		TotalAdd:     totalAdd,
+		TotalDel:     totalDel,
+		DiffTrimmed:  trimmed,
+	}
+	renderTemplate(w, r, gitCommitDetailTmpl, data)
+}
 
+func buildTreeDiff(fromTree, toTree *object.Tree) (files []gitDiffFile, totalAdd, totalDel int, trimmed bool, err error) {
+	if fromTree == nil {
+		fromTree = &object.Tree{}
+	}
+	if toTree == nil {
+		toTree = &object.Tree{}
+	}
+	patch, err := fromTree.Patch(toTree)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+
+	totalLines := 0
 	for _, fp := range patch.FilePatches() {
 		if len(files) >= maxDiffFiles || totalLines >= maxDiffLines {
 			trimmed = true
@@ -941,19 +1160,332 @@ func (h *handler) renderGitCommitDetail(
 		}
 		files = append(files, df)
 	}
+	return files, totalAdd, totalDel, trimmed, nil
+}
 
-	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
-	sum := commitSummaryFrom(commit, header.BasePath)
-	data := gitCommitDetailPageData{
-		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
-		Repo:         header,
-		Commit:       sum,
-		Files:        files,
-		TotalAdd:     totalAdd,
-		TotalDel:     totalDel,
-		DiffTrimmed:  trimmed,
+func collectCompareCommits(objStore *gitpkg.ObjectStore, baseCommit, headCommit *object.Commit, basePath string) ([]gitCommitSummary, bool) {
+	if baseCommit.Hash == headCommit.Hash {
+		return nil, false
 	}
-	renderTemplate(w, r, gitCommitDetailTmpl, data)
+	baseAncestors := map[plumbing.Hash]bool{baseCommit.Hash: true}
+	queue := []*object.Commit{baseCommit}
+	for len(queue) > 0 && len(baseAncestors) < maxBaseAncestorWalk {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ph := range cur.ParentHashes {
+			if baseAncestors[ph] {
+				continue
+			}
+			baseAncestors[ph] = true
+			if parent, err := object.GetCommit(objStore, ph); err == nil {
+				queue = append(queue, parent)
+			}
+		}
+	}
+
+	seen := map[plumbing.Hash]bool{}
+	walk := []*object.Commit{headCommit}
+	rawCommits := make([]*object.Commit, 0, 16)
+	trimmed := false
+	for len(walk) > 0 {
+		cur := walk[0]
+		walk = walk[1:]
+		if baseAncestors[cur.Hash] || seen[cur.Hash] {
+			continue
+		}
+		seen[cur.Hash] = true
+		if len(rawCommits) >= maxCompareCommits {
+			trimmed = true
+			break
+		}
+		rawCommits = append(rawCommits, cur)
+		for _, ph := range cur.ParentHashes {
+			if !baseAncestors[ph] && !seen[ph] {
+				if parent, err := object.GetCommit(objStore, ph); err == nil {
+					walk = append(walk, parent)
+				}
+			}
+		}
+	}
+	slices.SortFunc(rawCommits, func(a, b *object.Commit) int {
+		if a.Committer.When.After(b.Committer.When) {
+			return -1
+		}
+		if a.Committer.When.Before(b.Committer.When) {
+			return 1
+		}
+		return strings.Compare(a.Hash.String(), b.Hash.String())
+	})
+	out := make([]gitCommitSummary, 0, len(rawCommits))
+	for _, c := range rawCommits {
+		out = append(out, commitSummaryFrom(c, basePath))
+	}
+	return out, trimmed
+}
+
+func (h *handler) renderGitCompare(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	objStore *gitpkg.ObjectStore,
+	ociRepo, displayName, baseURL, spec string,
+) {
+	defRef := defaultRefName(st)
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defRef, "compare")
+
+	// Canonicalize ?base=X&head=Y form submissions to /-/compare/X...Y.
+	if spec == "" {
+		qBase := strings.TrimSpace(r.URL.Query().Get("base"))
+		qHead := strings.TrimSpace(r.URL.Query().Get("head"))
+		if qBase != "" && qHead != "" {
+			http.Redirect(w, r, header.BasePath+"/-/compare/"+escapePathSegments(qBase)+"..."+escapePathSegments(qHead), http.StatusSeeOther)
+			return
+		}
+	}
+
+	baseRef := defRef
+	headRef := defRef
+	threeDot := true
+	if spec != "" {
+		if b, hd, ok := strings.Cut(spec, "..."); ok {
+			baseRef, headRef, threeDot = b, hd, true
+		} else if b, hd, ok := strings.Cut(spec, ".."); ok {
+			baseRef, headRef, threeDot = b, hd, false
+		} else {
+			headRef = spec
+		}
+	} else {
+		// Default head to the first non-default branch when one exists.
+		for _, opt := range header.RefOptions {
+			if opt.Kind == "branch" && opt.Name != baseRef {
+				headRef = opt.Name
+				break
+			}
+		}
+	}
+
+	sep := "..."
+	if !threeDot {
+		sep = ".."
+	}
+	data := gitComparePageData{
+		basePageData: h.baseData(r, p, fmt.Sprintf("Compare %s%s%s · %s", baseRef, sep, headRef, displayName), "catalog"),
+		Repo:         header,
+		BaseRef:      baseRef,
+		HeadRef:      headRef,
+		ThreeDot:     threeDot,
+		SwapURL:      header.BasePath + "/-/compare/" + escapePathSegments(headRef) + sep + escapePathSegments(baseRef),
+	}
+
+	if len(st.Refs) == 0 {
+		data.SameRef = true
+		renderTemplate(w, r, gitCompareTmpl, data)
+		return
+	}
+
+	baseCommit, err := resolveCommitForRef(st, objStore, baseRef)
+	if err != nil {
+		data.Error = fmt.Sprintf("Base ref %q not found.", baseRef)
+		renderTemplateStatus(w, r, http.StatusNotFound, gitCompareTmpl, data)
+		return
+	}
+	headCommit, err := resolveCommitForRef(st, objStore, headRef)
+	if err != nil {
+		data.Error = fmt.Sprintf("Head ref %q not found.", headRef)
+		renderTemplateStatus(w, r, http.StatusNotFound, gitCompareTmpl, data)
+		return
+	}
+
+	if baseCommit.Hash == headCommit.Hash {
+		data.SameRef = true
+		renderTemplate(w, r, gitCompareTmpl, data)
+		return
+	}
+
+	diffBaseCommit := baseCommit
+	if threeDot {
+		if bases, err := baseCommit.MergeBase(headCommit); err == nil && len(bases) > 0 {
+			diffBaseCommit = bases[0]
+			data.MergeBaseShort = bases[0].Hash.String()[:8]
+		}
+	}
+	fromTree, err := diffBaseCommit.Tree()
+	if err != nil {
+		http.Error(w, "failed to load base tree", http.StatusInternalServerError)
+		return
+	}
+	toTree, err := headCommit.Tree()
+	if err != nil {
+		http.Error(w, "failed to load head tree", http.StatusInternalServerError)
+		return
+	}
+
+	files, totalAdd, totalDel, diffTrimmed, err := buildTreeDiff(fromTree, toTree)
+	if err != nil {
+		http.Error(w, "failed to compute compare diff", http.StatusInternalServerError)
+		return
+	}
+	commits, commitsTrimmed := collectCompareCommits(objStore, baseCommit, headCommit, header.BasePath)
+
+	data.Commits = commits
+	data.CommitsTrimmed = commitsTrimmed
+	data.Files = files
+	data.TotalAdd = totalAdd
+	data.TotalDel = totalDel
+	data.DiffTrimmed = diffTrimmed
+	renderTemplate(w, r, gitCompareTmpl, data)
+}
+
+func (h *handler) renderGitNewRepo(w http.ResponseWriter, r *http.Request, p auth.Principal, status int, name, defaultBranch string, public bool, errMsg string) {
+	if !h.opts.AllowManage || (h.opts.Auth != nil && !p.HasAnyAction(auth.ActionPush)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	data := gitNewRepoPageData{
+		basePageData:  h.baseData(r, p, "New Git Repository", "catalog"),
+		Name:          name,
+		DefaultBranch: defaultBranch,
+		Public:        public,
+		CanSetPublic:  h.opts.Labels != nil && p.FullAccess,
+		Error:         errMsg,
+	}
+	renderTemplateStatus(w, r, status, gitNewRepoTmpl, data)
+}
+
+func (h *handler) handleGitNewRepoSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	if !h.opts.AllowManage || (h.opts.Auth != nil && !p.HasAnyAction(auth.ActionPush)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	rawName := strings.TrimSpace(r.FormValue("name"))
+	defaultBranch := strings.TrimSpace(r.FormValue("default_branch"))
+	if defaultBranch == "" {
+		defaultBranch = "main"
+	}
+	makePublic := r.FormValue("visibility") == "public"
+
+	displayName, ociRepo, err := gitpkg.RepoForGit(rawName)
+	if err != nil {
+		h.renderGitNewRepo(w, r, p, http.StatusBadRequest, rawName, defaultBranch, makePublic, err.Error())
+		return
+	}
+	if !p.Can(ociRepo, auth.ActionPush) {
+		h.renderGitNewRepo(w, r, p, http.StatusForbidden, rawName, defaultBranch, makePublic, "you do not have push permission for "+displayName)
+		return
+	}
+
+	store := gitpkg.NewStore(h.scopedReg)
+	if _, err := store.CreateRepo(r.Context(), ociRepo, displayName, defaultBranch); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, gitpkg.ErrRepoExists) {
+			status = http.StatusConflict
+		} else if errors.Is(err, gitpkg.ErrInvalidRefName) {
+			status = http.StatusBadRequest
+		}
+		h.renderGitNewRepo(w, r, p, status, rawName, defaultBranch, makePublic, err.Error())
+		return
+	}
+	if makePublic && h.opts.Labels != nil && p.FullAccess {
+		_ = h.opts.Labels.SetLabel(r.Context(), ociRepo, storage.LabelVisibility, "public")
+	}
+	redirectWithFlash(w, r, "/git/"+displayName, "msg", "Created repository "+displayName)
+}
+
+func (h *handler) renderGitSettings(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	st *gitpkg.RepoState,
+	ociRepo, displayName, baseURL string,
+) {
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "settings")
+	if !header.CanPush && !header.CanDelete && !header.CanEditLabels {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var branches []string
+	for _, full := range gitpkg.SortedRefNames(st.Refs) {
+		if b, ok := strings.CutPrefix(full, "refs/heads/"); ok {
+			branches = append(branches, b)
+		}
+	}
+	data := gitSettingsPageData{
+		basePageData: h.baseData(r, p, "Settings · "+displayName, "catalog"),
+		Repo:         header,
+		Branches:     branches,
+	}
+	renderTemplate(w, r, gitSettingsTmpl, data)
+}
+
+func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName, actionPath string) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	basePath := "/git/" + displayName
+	store := gitpkg.NewStore(h.scopedReg)
+
+	switch actionPath {
+	case "default-branch":
+		if !p.Can(ociRepo, auth.ActionPush) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		branch := strings.TrimSpace(r.FormValue("branch"))
+		next := safeNextURL(r.FormValue("next"))
+		if next == "/" {
+			next = basePath + "/-/refs"
+		}
+		if _, err := store.SetDefaultBranch(r.Context(), ociRepo, branch); err != nil {
+			redirectWithFlash(w, r, next, "err", err.Error())
+			return
+		}
+		redirectWithFlash(w, r, next, "msg", fmt.Sprintf("Default branch set to %s", strings.TrimPrefix(branch, "refs/heads/")))
+
+	case "delete-ref":
+		if !p.Can(ociRepo, auth.ActionDelete) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fullRef := strings.TrimSpace(r.FormValue("ref"))
+		next := safeNextURL(r.FormValue("next"))
+		if next == "/" {
+			next = basePath + "/-/refs"
+		}
+		if _, err := store.DeleteRef(r.Context(), ociRepo, fullRef); err != nil {
+			redirectWithFlash(w, r, next, "err", err.Error())
+			return
+		}
+		short := strings.TrimPrefix(strings.TrimPrefix(fullRef, "refs/heads/"), "refs/tags/")
+		redirectWithFlash(w, r, next, "msg", fmt.Sprintf("Deleted ref %s", short))
+
+	case "delete":
+		if !p.Can(ociRepo, auth.ActionDelete) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		confirm := strings.TrimSpace(r.FormValue("confirm"))
+		if confirm != displayName {
+			redirectWithFlash(w, r, basePath+"/-/settings", "err", fmt.Sprintf("Confirmation must match %q", displayName))
+			return
+		}
+		if err := store.DeleteRepo(r.Context(), ociRepo); err != nil {
+			redirectWithFlash(w, r, basePath+"/-/settings", "err", "failed to delete repository: "+err.Error())
+			return
+		}
+		if h.opts.Labels != nil {
+			_ = h.opts.Labels.DeleteRepoLabels(r.Context(), ociRepo)
+		}
+		redirectWithFlash(w, r, "/?type=git", "msg", fmt.Sprintf("Deleted Git repository %s", displayName))
+
+	default:
+		http.NotFound(w, r)
+	}
 }
 
 func (h *handler) renderGitRefs(
@@ -964,13 +1496,14 @@ func (h *handler) renderGitRefs(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL string,
 ) {
-	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "refs")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "refs")
+	defEsc := escapePathSegments(header.DefaultBranch)
 	var branches, tags []gitRefRow
 
 	for _, full := range gitpkg.SortedRefNames(st.Refs) {
 		oidHex := st.Refs[full]
 		shortOID := oidHex[:min(8, len(oidHex))]
-		row := gitRefRow{ShortOID: shortOID}
+		row := gitRefRow{FullRef: full, ShortOID: shortOID}
 
 		if c, err := resolveCommitForRef(st, objStore, full); err == nil {
 			subject, _, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
@@ -987,6 +1520,9 @@ func (h *handler) renderGitRefs(
 			row.Kind = "branch"
 			row.IsHead = full == st.Head
 			row.TreeURL = header.BasePath + "/-/tree/" + esc
+			if !row.IsHead {
+				row.CompareURL = header.BasePath + "/-/compare/" + defEsc + "..." + esc
+			}
 			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
 			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
 			branches = append(branches, row)

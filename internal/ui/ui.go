@@ -141,7 +141,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	principal, ok := h.sessions.resolvePrincipal(r, h.opts.Auth)
 	if !ok {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!(strings.HasPrefix(r.URL.Path, "/git/") && r.URL.Query().Get("go-get") == "1") {
 			next := r.URL.RequestURI()
 			http.Redirect(w, r, "/_login?next="+url.QueryEscape(safeNextURL(next)), http.StatusSeeOther)
 			return

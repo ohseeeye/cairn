@@ -281,6 +281,10 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 	}
 	labelFilter := strings.TrimSpace(r.URL.Query().Get("label"))
 	labelKey, labelVal, hasLabelFilter := strings.Cut(labelFilter, ":")
+	selectedSort := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sort")))
+	if selectedSort != "updated" {
+		selectedSort = "name"
+	}
 
 	items, err := h.loadCatalogItems(r.Context(), p, q)
 	if err != nil {
@@ -338,13 +342,15 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		}
 	}
 
+	sortCatalogItems(filtered, selectedSort)
+
 	tabs := make([]filterTab, 0, len(allEcosystems)+1)
 	tabs = append(tabs, filterTab{
 		Key:    "all",
 		Label:  "All",
 		Count:  counts["all"],
 		Active: selectedType == "" || selectedType == "all",
-		URL:    catalogFilterURL("", selectedOrigin, q, labelFilter),
+		URL:    catalogFilterURL("", selectedOrigin, q, labelFilter, selectedSort),
 	})
 	for _, eco := range allEcosystems {
 		tabs = append(tabs, filterTab{
@@ -352,19 +358,27 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 			Label:  eco.Label,
 			Count:  counts[eco.Key],
 			Active: selectedType == eco.Key,
-			URL:    catalogFilterURL(eco.Key, selectedOrigin, q, labelFilter),
+			URL:    catalogFilterURL(eco.Key, selectedOrigin, q, labelFilter, selectedSort),
 		})
 	}
 
 	originTabs := []filterTab{
-		{Key: "all", Label: "All", Count: len(items), Active: selectedOrigin == "all", URL: catalogFilterURL(selectedType, "all", q, labelFilter)},
-		{Key: "hosted", Label: "Hosted", Count: hostedCount, Active: selectedOrigin == "hosted", URL: catalogFilterURL(selectedType, "hosted", q, labelFilter)},
+		{Key: "all", Label: "All", Count: len(items), Active: selectedOrigin == "all", URL: catalogFilterURL(selectedType, "all", q, labelFilter, selectedSort)},
+		{Key: "hosted", Label: "Hosted", Count: hostedCount, Active: selectedOrigin == "hosted", URL: catalogFilterURL(selectedType, "hosted", q, labelFilter, selectedSort)},
 	}
 	if mirroredCount > 0 || selectedOrigin == "mirrored" {
-		originTabs = append(originTabs, filterTab{Key: "mirrored", Label: "Mirrored", Count: mirroredCount, Active: selectedOrigin == "mirrored", URL: catalogFilterURL(selectedType, "mirrored", q, labelFilter)})
+		originTabs = append(originTabs, filterTab{Key: "mirrored", Label: "Mirrored", Count: mirroredCount, Active: selectedOrigin == "mirrored", URL: catalogFilterURL(selectedType, "mirrored", q, labelFilter, selectedSort)})
 	}
 	if cachedCount > 0 || selectedOrigin == "cached" {
-		originTabs = append(originTabs, filterTab{Key: "cached", Label: "Cached", Count: cachedCount, Active: selectedOrigin == "cached", URL: catalogFilterURL(selectedType, "cached", q, labelFilter)})
+		originTabs = append(originTabs, filterTab{Key: "cached", Label: "Cached", Count: cachedCount, Active: selectedOrigin == "cached", URL: catalogFilterURL(selectedType, "cached", q, labelFilter, selectedSort)})
+	}
+
+	var sortTabs []filterTab
+	if h.opts.Catalog != nil || selectedSort == "updated" {
+		sortTabs = []filterTab{
+			{Key: "name", Label: "Name", Active: selectedSort == "name", URL: catalogFilterURL(selectedType, selectedOrigin, q, labelFilter, "name")},
+			{Key: "updated", Label: "Recently updated", Active: selectedSort == "updated", URL: catalogFilterURL(selectedType, selectedOrigin, q, labelFilter, "updated")},
+		}
 	}
 
 	data := catalogPageData{
@@ -372,18 +386,24 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		Query:          q,
 		SelectedType:   selectedType,
 		SelectedOrigin: selectedOrigin,
+		SelectedSort:   selectedSort,
 		LabelFilter:    labelFilter,
-		ClearLabelURL:  catalogFilterURL(selectedType, selectedOrigin, q, ""),
+		ClearLabelURL:  catalogFilterURL(selectedType, selectedOrigin, q, "", selectedSort),
+		ClearQueryURL:  catalogFilterURL(selectedType, selectedOrigin, "", labelFilter, selectedSort),
 		OriginTabs:     originTabs,
+		SortTabs:       sortTabs,
 		HasCached:      cachedCount > 0 || mirroredCount > 0 || selectedOrigin != "all",
 		Tabs:           tabs,
 		Items:          filtered,
 		TotalCount:     len(items),
+		CanCreateGit:   h.opts.AllowManage && (h.opts.Auth == nil || p.HasAnyAction(auth.ActionPush)),
+		FlashMsg:       r.URL.Query().Get("msg"),
+		FlashErr:       r.URL.Query().Get("err"),
 	}
 	renderTemplate(w, r, catalogTmpl, data)
 }
 
-func catalogFilterURL(ecoType, origin, q, label string) string {
+func catalogFilterURL(ecoType, origin, q, label, sortBy string) string {
 	v := url.Values{}
 	if ecoType != "" && ecoType != "all" {
 		v.Set("type", ecoType)
@@ -397,10 +417,42 @@ func catalogFilterURL(ecoType, origin, q, label string) string {
 	if label != "" {
 		v.Set("label", label)
 	}
+	if sortBy != "" && sortBy != "name" {
+		v.Set("sort", sortBy)
+	}
 	if len(v) == 0 {
 		return "/"
 	}
 	return "/?" + v.Encode()
+}
+
+func compareCatalogByName(a, b catalogItem) int {
+	if c := strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.DisplayName, b.DisplayName); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Ecosystem, b.Ecosystem); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Repo, b.Repo)
+}
+
+func sortCatalogItems(items []catalogItem, sortBy string) {
+	if sortBy == "updated" {
+		slices.SortFunc(items, func(a, b catalogItem) int {
+			if !a.UpdatedAt.Equal(b.UpdatedAt) {
+				if a.UpdatedAt.After(b.UpdatedAt) {
+					return -1
+				}
+				return 1
+			}
+			return compareCatalogByName(a, b)
+		})
+		return
+	}
+	slices.SortFunc(items, compareCatalogByName)
 }
 
 func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q string) ([]catalogItem, error) {
@@ -486,16 +538,8 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 		}
 	}
 
-	// Sort most-recently-updated first, then lexically by display name.
-	slices.SortFunc(items, func(a, b catalogItem) int {
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			if a.UpdatedAt.After(b.UpdatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName))
-	})
+	// Enforce deterministic alphabetical ordering by display name by default.
+	slices.SortFunc(items, compareCatalogByName)
 	return items, nil
 }
 

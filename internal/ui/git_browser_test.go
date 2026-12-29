@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/cairn/internal/ui"
 	"golang.org/x/crypto/bcrypt"
@@ -298,5 +300,226 @@ See the [guide](docs/guide.md) and logo: ![logo](assets/logo.svg).
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("outsider GET %s = %d; want 403", p, rec.Code)
 		}
+	}
+}
+
+func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	labels, err := storage.NewCachedLabelStore(reg, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	uiHandler, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Labels:      labels,
+		AllowManage: true,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gitpkg.IsSmartHTTPPath(r.URL.Path) {
+			gitHTTP.ServeHTTP(w, r)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+path, nil))
+		return rec
+	}
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "https://cairn.example.com"+path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Catalog shows "+ New Git Repo" button and GET /git/-/new renders form.
+	rec := get("/")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/git/-/new") {
+		t.Fatalf("catalog missing + New Git Repo button: %d", rec.Code)
+	}
+	rec = get("/git/-/new")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Create Git Repository") {
+		t.Fatalf("GET /git/-/new failed: %d", rec.Code)
+	}
+
+	// 2. POST /git/-/new creates an empty Git repo with custom default branch and public visibility.
+	rec = postForm("/git/-/new", url.Values{
+		"name":           {"acme/forge"},
+		"default_branch": {"develop"},
+		"visibility":     {"public"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/forge") {
+		t.Fatalf("POST /git/-/new = %d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+	// Duplicate creation returns 409.
+	rec = postForm("/git/-/new", url.Values{"name": {"acme/forge"}})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate POST /git/-/new = %d; want 409", rec.Code)
+	}
+
+	// Empty repo page shows custom default branch + Public badge.
+	rec = get("/git/acme/forge")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "git push -u origin develop") || !strings.Contains(body, "Public") {
+		t.Fatalf("empty repo page missing custom branch or Public badge: %d", rec.Code)
+	}
+
+	// 3. Push real commits on develop + a diverged feature/diff branch + a tag.
+	work := filepath.Join(t.TempDir(), "work")
+	_ = os.MkdirAll(work, 0o755)
+	runGitCmd(t, work, "init", "-b", "develop")
+	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/forge.git")
+	writeTestFile(t, filepath.Join(work, "go.mod"), []byte("module cairn.example.com/git/acme/forge\n\ngo 1.24\n"))
+	writeTestFile(t, filepath.Join(work, "main.go"), []byte("package main\n\nfunc main() {}\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Base commit")
+
+	// Branch feature/diff off Base commit.
+	runGitCmd(t, work, "checkout", "-b", "feature/diff")
+	writeTestFile(t, filepath.Join(work, "pkg/hello/hello.go"), []byte("package hello\n\nconst Greeting = \"hi\"\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Add hello package")
+
+	// Advance develop independently to verify three-dot merge-base diff excludes develop-only changes.
+	runGitCmd(t, work, "checkout", "develop")
+	writeTestFile(t, filepath.Join(work, "DEVELOP_ONLY.txt"), []byte("only on develop\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Develop-only doc")
+	runGitCmd(t, work, "tag", "v0.1.0")
+	runGitCmd(t, work, "push", "-u", "origin", "develop", "feature/diff", "--tags")
+
+	// 4. Compare view: query redirect + three-dot merge-base diff.
+	rec = get("/git/acme/forge/-/compare?base=develop&head=feature/diff")
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/git/acme/forge/-/compare/develop...feature/diff" {
+		t.Fatalf("compare query redirect = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = get("/git/acme/forge/-/compare/develop...feature/diff")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET compare = %d", rec.Code)
+	}
+	cmpBody := rec.Body.String()
+	if !strings.Contains(cmpBody, "Add hello package") || !strings.Contains(cmpBody, "pkg/hello/hello.go") || !strings.Contains(cmpBody, "merge-base") {
+		t.Errorf("compare page missing commit, file diff, or merge-base badge")
+	}
+	if strings.Contains(cmpBody, "DEVELOP_ONLY.txt") {
+		t.Errorf("three-dot compare should use merge-base and not show develop-only file deletions")
+	}
+
+	// 5. Go vanity import discovery (?go-get=1) at repo root and nested subpackage.
+	for _, goPath := range []string{
+		"/git/acme/forge?go-get=1",
+		"/git/acme/forge/pkg/hello?go-get=1",
+	} {
+		rec = get(goPath)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", goPath, rec.Code)
+		}
+		metaBody := rec.Body.String()
+		wantImport := `<meta name="go-import" content="cairn.example.com/git/acme/forge git https://cairn.example.com/git/acme/forge.git">`
+		if !strings.Contains(metaBody, wantImport) {
+			t.Errorf("GET %s missing go-import meta:\ngot:  %s\nwant: %s", goPath, metaBody, wantImport)
+		}
+		if !strings.Contains(metaBody, `name="go-source"`) {
+			t.Errorf("GET %s missing go-source meta", goPath)
+		}
+	}
+
+	// Private ?go-get=1 must return 401 + WWW-Authenticate (not a 303 redirect to /_login).
+	passHash, _ := auth.HashBcrypt("secret", bcrypt.MinCost)
+	privateAuth, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Realm: "cairn",
+		Users: []auth.User{
+			{
+				Username:     "dev",
+				PasswordHash: passHash,
+				Permissions:  []auth.Permission{{Match: []string{"**"}, Actions: []auth.Action{auth.ActionPull}}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authUI, err := ui.New(ui.Options{Registry: reg, Catalog: reg, Auth: privateAuth, ExternalURL: "https://cairn.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	authUI.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/forge/pkg/hello?go-get=1", nil))
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("unauthenticated private ?go-get=1 = %d WWW-Auth=%q; want 401 with challenge", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	reqAuth := httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/forge/pkg/hello?go-get=1", nil)
+	reqAuth.SetBasicAuth("dev", "secret")
+	rec = httptest.NewRecorder()
+	authUI.ServeHTTP(rec, reqAuth)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `name="go-import"`) {
+		t.Fatalf("authenticated private ?go-get=1 = %d", rec.Code)
+	}
+
+	// 6. Set default branch + delete branch & tag via POST management routes.
+	rec = postForm("/git/acme/forge/-/default-branch", url.Values{"branch": {"feature/diff"}})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST default-branch = %d", rec.Code)
+	}
+	st, _, err := gitpkg.NewStore(reg).LoadState(t.Context(), "acme/forge/git")
+	if err != nil || st == nil || st.Head != "refs/heads/feature/diff" {
+		t.Fatalf("Head after default-branch = %+v, %v", st, err)
+	}
+
+	// Deleting the now-default branch redirects with error; deleting old branch & tag succeeds.
+	rec = postForm("/git/acme/forge/-/delete-ref", url.Values{"ref": {"refs/heads/feature/diff"}})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("delete default branch should redirect with err: %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = postForm("/git/acme/forge/-/delete-ref", url.Values{"ref": {"refs/heads/develop"}})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("delete non-default branch failed: %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = postForm("/git/acme/forge/-/delete-ref", url.Values{"ref": {"refs/tags/v0.1.0"}})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("delete tag failed: %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 7. Settings page & Delete repository (mismatch rejected, exact match deletes repo + labels).
+	rec = get("/git/acme/forge/-/settings")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Danger Zone") {
+		t.Fatalf("GET settings = %d", rec.Code)
+	}
+	rec = postForm("/git/acme/forge/-/delete", url.Values{"confirm": {"wrong/name"}})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("delete repo with wrong confirm = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = postForm("/git/acme/forge/-/delete", url.Values{"confirm": {"acme/forge"}})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "type=git") {
+		t.Fatalf("delete repo = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec = get("/git/acme/forge"); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET deleted repo = %d; want 404", rec.Code)
+	}
+	if len(labels.LookupLabels("acme/forge/git")) != 0 {
+		t.Errorf("labels not cleaned up after deleting repo: %+v", labels.LookupLabels("acme/forge/git"))
 	}
 }

@@ -64,6 +64,42 @@ const (
 	defaultPackWindow          = uint(10)
 )
 
+var (
+	// ErrRepoExists is returned by [Store.CreateRepo] when a Git repository already exists.
+	ErrRepoExists = errors.New("git repository already exists")
+	// ErrRepoNotFound is returned when an operation targets a nonexistent Git repository.
+	ErrRepoNotFound = errors.New("git repository not found")
+	// ErrRefNotFound is returned when an operation targets a nonexistent branch or tag.
+	ErrRefNotFound = errors.New("git ref not found")
+	// ErrDeleteDefaultBranch is returned when attempting to delete the repository's default branch.
+	ErrDeleteDefaultBranch = errors.New("cannot delete the default branch")
+	// ErrInvalidRefName is returned when a branch or ref name fails validation.
+	ErrInvalidRefName = errors.New("invalid git ref name")
+)
+
+// IsValidBranchName reports whether name is a safe short Git branch name
+// (for example "main" or "feature/ui", without a "refs/heads/" prefix).
+func IsValidBranchName(name string) bool {
+	if name == "" || len(name) > 200 || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasPrefix(name, "-") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.Contains(name, "@{") || strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if c <= 0x20 || c == 0x7f || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' {
+			return false
+		}
+	}
+	for seg := range strings.SplitSeq(name, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
 // PackEntry describes one self-contained packfile + v2 index pair stored in OCI.
 // Level implements LSM-tree tiering: 0 = fresh push pack (L0), 1 = compacted
 // delta pack (L1), 2 = compacted base pack (L2, paired with RepoState.Bundle).
@@ -278,6 +314,97 @@ func (s *Store) UpdateState(ctx context.Context, ociRepo, displayName string, mu
 		return next, nil
 	}
 	return nil, errors.New("git: too many concurrent updates to repository refs")
+}
+
+// CreateRepo initializes a new empty Git repository at ociRepo with the given
+// default branch (defaulting to "main"). Returns [ErrRepoExists] if the
+// repository already exists.
+func (s *Store) CreateRepo(ctx context.Context, ociRepo, displayName, defaultBranch string) (*RepoState, error) {
+	branch := strings.TrimPrefix(strings.TrimSpace(defaultBranch), "refs/heads/")
+	if branch == "" {
+		branch = "main"
+	}
+	if !IsValidBranchName(branch) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRefName, defaultBranch)
+	}
+	cur, _, err := s.LoadState(ctx, ociRepo)
+	if err != nil {
+		return nil, err
+	}
+	if cur != nil {
+		return nil, ErrRepoExists
+	}
+	st := newEmptyRepoState(displayName)
+	st.Head = "refs/heads/" + branch
+	if err := s.commitState(ctx, ociRepo, st, ""); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// SetDefaultBranch updates the repository's symbolic HEAD to refs/heads/<branch>.
+// For non-empty repositories, refs/heads/<branch> must already exist.
+func (s *Store) SetDefaultBranch(ctx context.Context, ociRepo, branch string) (*RepoState, error) {
+	branch = strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if !IsValidBranchName(branch) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRefName, branch)
+	}
+	fullRef := "refs/heads/" + branch
+	cur, _, err := s.LoadState(ctx, ociRepo)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return nil, ErrRepoNotFound
+	}
+	return s.UpdateState(ctx, ociRepo, cur.Name, func(st *RepoState) error {
+		if len(st.Refs) > 0 {
+			if _, ok := st.Refs[fullRef]; !ok {
+				return ErrRefNotFound
+			}
+		}
+		st.Head = fullRef
+		return nil
+	})
+}
+
+// DeleteRef removes a branch (refs/heads/...) or tag (refs/tags/...) from the
+// repository. Refuses to delete the current default branch ([ErrDeleteDefaultBranch]).
+func (s *Store) DeleteRef(ctx context.Context, ociRepo, fullRef string) (*RepoState, error) {
+	fullRef = strings.TrimSpace(fullRef)
+	if !strings.HasPrefix(fullRef, "refs/heads/") && !strings.HasPrefix(fullRef, "refs/tags/") {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRefName, fullRef)
+	}
+	cur, _, err := s.LoadState(ctx, ociRepo)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return nil, ErrRepoNotFound
+	}
+	return s.UpdateState(ctx, ociRepo, cur.Name, func(st *RepoState) error {
+		if fullRef == st.Head {
+			return ErrDeleteDefaultBranch
+		}
+		if _, ok := st.Refs[fullRef]; !ok {
+			return ErrRefNotFound
+		}
+		delete(st.Refs, fullRef)
+		return nil
+	})
+}
+
+// DeleteRepo removes the repository's _refs tag so it is no longer served or
+// listed; unreferenced pack/idx/manifest blobs are subsequently reclaimed by GC.
+func (s *Store) DeleteRepo(ctx context.Context, ociRepo string) error {
+	cur, _, err := s.LoadState(ctx, ociRepo)
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		return ErrRepoNotFound
+	}
+	return s.reg.DeleteTag(ctx, ociRepo, refsTag)
 }
 
 func (s *Store) commitState(ctx context.Context, ociRepo string, st *RepoState, prevDigest oci.Digest) error {
