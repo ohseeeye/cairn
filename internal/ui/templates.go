@@ -32,11 +32,16 @@ type loginPageData struct {
 
 type catalogPageData struct {
 	basePageData
-	Query        string
-	SelectedType string
-	Tabs         []filterTab
-	Items        []catalogItem
-	TotalCount   int
+	Query          string
+	SelectedType   string
+	SelectedOrigin string
+	LabelFilter    string
+	ClearLabelURL  string
+	OriginTabs     []filterTab
+	HasCached      bool
+	Tabs           []filterTab
+	Items          []catalogItem
+	TotalCount     int
 }
 
 type statusPageData struct {
@@ -200,7 +205,10 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-apt   { background: rgba(190,18,60,0.16);   color: #be123c; }
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
+    .badge-pub   { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
+    .badge-cache { background: rgba(14,165,233,0.14); color: var(--accent); text-transform: none; font-family: ui-monospace, monospace; }
     @media (prefers-color-scheme: dark) {
+      .badge-pub   { color: #4ade80; }
       .badge-git   { color: #fb923c; }
       .badge-go    { color: #38bdf8; }
       .badge-npm   { color: #f87171; }
@@ -419,10 +427,28 @@ const layoutHTML = `<!DOCTYPE html>
 const catalogContentHTML = `
 <form class="search-bar" method="GET" action="/">
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
+  {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
+  {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
   <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, APT)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
 </form>
+
+{{if or .HasCached .LabelFilter}}
+  <div class="tabs" style="margin-bottom:10px;">
+    {{if .HasCached}}
+      {{range .OriginTabs}}
+        <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
+          <span>{{.Label}}</span>
+          <span class="tab-count">{{.Count}}</span>
+        </a>
+      {{end}}
+    {{end}}
+    {{if .LabelFilter}}
+      <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter">label: {{.LabelFilter}} &times;</a>
+    {{end}}
+  </div>
+{{end}}
 
 <div class="tabs">
   {{range .Tabs}}
@@ -442,6 +468,9 @@ const catalogContentHTML = `
             <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
             <a class="repo-name" href="{{.DetailURL}}">{{.DisplayName}}</a>
             {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+            {{if .IsPublic}}<a class="badge badge-pub" href="/?label=visibility%3Apublic">Public</a>{{end}}
+            {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
           </div>
           {{if .Description}}<p class="repo-desc">{{.Description}}</p>{{end}}
         </div>
@@ -469,16 +498,57 @@ const packageDetailContentHTML = `
   <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
 </div>
 
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
 <div class="detail-header">
   <div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
       {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}
+        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
+          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
+          {{if $.CanEditLabels}}
+            <form method="POST" action="/_manage/{{$.Repo}}/labels" style="display:inline;margin:0;">
+              <input type="hidden" name="op" value="delete">
+              <input type="hidden" name="key" value="{{.Key}}">
+              <input type="hidden" name="next" value="{{$.CurrentURL}}">
+              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
+            </form>
+          {{end}}
+        </span>
+      {{end}}
     </div>
     <h1>{{.DisplayName}}</h1>
     {{if .Description}}<p style="margin:0;color:var(--muted);">{{.Description}}</p>{{end}}
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .CanEditLabels}}
+      <form method="POST" action="/_manage/{{.Repo}}/labels" style="margin:0;">
+        <input type="hidden" name="op" value="toggle-public">
+        <input type="hidden" name="next" value="{{.CurrentURL}}">
+        <button type="submit" class="btn">{{if .IsPublic}}Make Private{{else}}Make Public{{end}}</button>
+      </form>
+      <details style="position:relative;">
+        <summary class="btn" style="list-style:none;">+ Label</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo}}/labels">
+            <input type="hidden" name="op" value="set">
+            <input type="hidden" name="next" value="{{.CurrentURL}}">
+            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
+            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
     {{if .GitURL}}<a class="btn" href="{{.GitURL}}">Git Repo &rarr;</a>{{end}}
     {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}">Browse Files &rarr;</a>{{end}}
     <a class="btn" href="{{.OCIURL}}">Inspect OCI Artifact &rarr;</a>

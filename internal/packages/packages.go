@@ -25,6 +25,7 @@ type Deps struct {
 	Registry    oci.Registry
 	Catalog     storage.CatalogSearch
 	Manifests   storage.ManifestSearch
+	Labels      *storage.CachedLabelStore
 	Auth        *auth.BasicAuthenticator
 	MountPrefix string // e.g. "/pkg/go"
 	ExternalURL string // optional explicit base URL (e.g. "https://cairn.example.com")

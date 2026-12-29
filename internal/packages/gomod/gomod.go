@@ -461,6 +461,12 @@ func (h *handler) handleList(w http.ResponseWriter, r *http.Request, modEsc stri
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
+	if h.deps.Labels != nil && h.deps.Labels.IsCached(repo) {
+		if u := packages.MatchUpstream(h.upstreams, modPath); u != nil {
+			h.handleUpstreamList(w, r, u, modPath, modEsc)
+			return
+		}
+	}
 	versions, err := h.listVersions(r.Context(), modPath, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "gomod: list versions", "module", modPath, "error", err)
@@ -505,6 +511,12 @@ func (h *handler) handleLatest(w http.ResponseWriter, r *http.Request, modEsc st
 	}
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
+	}
+	if h.deps.Labels != nil && h.deps.Labels.IsCached(repo) {
+		if u := packages.MatchUpstream(h.upstreams, modPath); u != nil {
+			h.handleUpstreamLatest(w, r, u, modPath, modEsc)
+			return
+		}
 	}
 	versions, err := h.listVersions(r.Context(), modPath, repo)
 	if err != nil {

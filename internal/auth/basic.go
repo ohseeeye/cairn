@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -27,6 +28,7 @@ type Principal struct {
 	ViaProxy    bool
 	FullAccess  bool
 	Permissions []Permission
+	labelLookup func(repo string) map[string]string
 }
 
 type principalContextKey struct{}
@@ -83,6 +85,7 @@ type AuthenticatorOptions struct {
 	Tokens               []Token
 	Proxy                *ProxyAuthOptions
 	AnonymousPermissions []Permission
+	LabelLookup          func(repo string) map[string]string
 }
 
 // ValidateHeaderName checks that name is a non-empty RFC 9110 HTTP header
@@ -196,12 +199,13 @@ type compiledProxy struct {
 // enforces repository-scoped permissions across /v2, /git, /pkg, and the UI.
 // It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
-	challenge string
-	users     map[string]compiledUser
-	tokens    []compiledToken
-	proxy     *compiledProxy
-	anonymous *Principal
-	dummy     Verifier
+	challenge   string
+	users       map[string]compiledUser
+	tokens      []compiledToken
+	proxy       *compiledProxy
+	anonymous   *Principal
+	dummy       Verifier
+	labelLookup func(repo string) map[string]string
 }
 
 var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
@@ -350,13 +354,26 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 	}
 
 	return &BasicAuthenticator{
-		challenge: challenge,
-		users:     users,
-		tokens:    tokens,
-		proxy:     proxy,
-		anonymous: anon,
-		dummy:     dummy,
+		challenge:   challenge,
+		users:       users,
+		tokens:      tokens,
+		proxy:       proxy,
+		anonymous:   anon,
+		dummy:       dummy,
+		labelLookup: opts.LabelLookup,
 	}, nil
+}
+
+// SetLabelLookup wires a live repository label resolver (such as
+// storage.CachedLabelStore.LookupLabels) used to evaluate label-based
+// permission rules. Must be called before serving HTTP requests.
+func (a *BasicAuthenticator) SetLabelLookup(fn func(repo string) map[string]string) {
+	a.labelLookup = fn
+}
+
+func (a *BasicAuthenticator) attachLabels(p Principal) Principal {
+	p.labelLookup = a.labelLookup
+	return p
 }
 
 func clonePermissions(in []Permission) []Permission {
@@ -367,6 +384,7 @@ func clonePermissions(in []Permission) []Permission {
 	for i, p := range in {
 		out[i] = Permission{
 			Match:   append([]string(nil), p.Match...),
+			Labels:  maps.Clone(p.Labels),
 			Actions: append([]Action(nil), p.Actions...),
 		}
 	}
@@ -415,7 +433,7 @@ func (a *BasicAuthenticator) VerifyUserCredentials(_ context.Context, username, 
 func (a *BasicAuthenticator) PrincipalForUsername(username string) (Principal, bool) {
 	if username == "" {
 		if a.anonymous != nil {
-			return *a.anonymous, true
+			return a.attachLabels(*a.anonymous), true
 		}
 		return Principal{}, false
 	}
@@ -423,11 +441,11 @@ func (a *BasicAuthenticator) PrincipalForUsername(username string) (Principal, b
 	if !exists {
 		return Principal{}, false
 	}
-	return Principal{
+	return a.attachLabels(Principal{
 		Username:    u.username,
 		FullAccess:  u.fullAccess,
 		Permissions: u.permissions,
-	}, true
+	}), true
 }
 
 // PrincipalForTokenName returns the compiled [Principal] (with its configured
@@ -438,11 +456,11 @@ func (a *BasicAuthenticator) PrincipalForTokenName(name string) (Principal, bool
 	}
 	for _, t := range a.tokens {
 		if t.name == name {
-			return Principal{
+			return a.attachLabels(Principal{
 				TokenName:   t.name,
 				FullAccess:  t.fullAccess,
 				Permissions: t.permissions,
-			}, true
+			}), true
 		}
 	}
 	return Principal{}, false
@@ -477,11 +495,11 @@ func (a *BasicAuthenticator) authenticateBasic(username, password string) (Princ
 	if !u.verifier.Verify(password) {
 		return Principal{}, false
 	}
-	return Principal{
+	return a.attachLabels(Principal{
 		Username:    u.username,
 		FullAccess:  u.fullAccess,
 		Permissions: u.permissions,
-	}, true
+	}), true
 }
 
 func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) {
@@ -490,11 +508,11 @@ func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) 
 	}
 	for _, t := range a.tokens {
 		if t.verifier.Verify(secret) {
-			return Principal{
+			return a.attachLabels(Principal{
 				TokenName:   t.name,
 				FullAccess:  t.fullAccess,
 				Permissions: t.permissions,
-			}, true
+			}), true
 		}
 	}
 	return Principal{}, false
@@ -517,20 +535,20 @@ func (a *BasicAuthenticator) authenticateProxy(r *http.Request) (Principal, bool
 		return Principal{}, false
 	}
 	if u, exists := a.proxy.users[hdrUser]; exists {
-		return Principal{
+		return a.attachLabels(Principal{
 			Username:    u.username,
 			ViaProxy:    true,
 			FullAccess:  u.fullAccess,
 			Permissions: u.permissions,
-		}, true
+		}), true
 	}
 	if len(a.proxy.defaultPerms) > 0 {
-		return Principal{
+		return a.attachLabels(Principal{
 			Username:    hdrUser,
 			ViaProxy:    true,
 			FullAccess:  false,
 			Permissions: a.proxy.defaultPerms,
-		}, true
+		}), true
 	}
 	return Principal{}, false
 }
@@ -604,7 +622,7 @@ func (a *BasicAuthenticator) AuthenticateRequest(r *http.Request) (Principal, bo
 	}
 
 	if a.anonymous != nil {
-		return *a.anonymous, true
+		return a.attachLabels(*a.anonymous), true
 	}
 	return Principal{}, false
 }

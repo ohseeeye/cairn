@@ -1,4 +1,4 @@
--- Schema version 3. Content lives in blobs/<algorithm>/<encoded digest>.
+-- Schema version 4. Content lives in blobs/<algorithm>/<encoded digest>.
 CREATE TABLE repository (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -86,4 +86,12 @@ CREATE TABLE upload (
     last_upload_at INTEGER NOT NULL
 );
 CREATE INDEX upload_repository ON upload(repository_id);
-PRAGMA user_version = 3;
+CREATE TABLE repo_labels (
+    repo TEXT NOT NULL,
+    label_key TEXT NOT NULL,
+    label_value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, label_key)
+);
+CREATE INDEX repo_labels_kv ON repo_labels(label_key, label_value, repo);
+PRAGMA user_version = 4;

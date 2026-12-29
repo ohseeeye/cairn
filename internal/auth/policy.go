@@ -13,6 +13,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"github.com/ohseeeye/cairn/internal/storage"
 )
 
 // Action identifies an operation checked against a repository permission rule.
@@ -34,22 +36,33 @@ func ValidateAction(a Action) error {
 	}
 }
 
-// Permission grants a set of actions on repositories matching any glob in Match.
+// Permission grants a set of actions on repositories matching Match globs
+// and/or Labels selectors. When both Match and Labels are set on a rule, both
+// must match (AND semantics).
 type Permission struct {
 	Match   []string
+	Labels  map[string]string
 	Actions []Action
 }
 
 // ValidatePermissions checks that every permission has at least one valid glob
-// pattern and at least one valid action.
+// pattern or label selector and at least one valid action.
 func ValidatePermissions(perms []Permission) error {
 	for i, p := range perms {
-		if len(p.Match) == 0 {
-			return fmt.Errorf("permissions[%d]: match must contain at least one repository pattern", i)
+		if len(p.Match) == 0 && len(p.Labels) == 0 {
+			return fmt.Errorf("permissions[%d]: match or labels must be specified", i)
 		}
 		for _, pat := range p.Match {
 			if err := ValidatePermissionPattern(pat); err != nil {
 				return fmt.Errorf("permissions[%d]: invalid match pattern %q: %w", i, pat, err)
+			}
+		}
+		for k, v := range p.Labels {
+			if err := storage.ValidateLabelKey(k); err != nil {
+				return fmt.Errorf("permissions[%d]: %w", i, err)
+			}
+			if err := storage.ValidateLabelValue(v); err != nil {
+				return fmt.Errorf("permissions[%d]: %w", i, err)
 			}
 		}
 		if len(p.Actions) == 0 {
@@ -126,30 +139,68 @@ func MatchPermissionPattern(pattern, repo string) bool {
 
 // Can reports whether p is permitted to perform action on repo.
 func (p Principal) Can(repo string, action Action) bool {
+	if storage.IsInternalRepo(repo) {
+		return false
+	}
 	if p.FullAccess {
 		return true
 	}
+	var (
+		repoLabels map[string]string
+		loadedLbls bool
+	)
 	for _, perm := range p.Permissions {
 		if !slices.Contains(perm.Actions, action) {
 			continue
 		}
-		for _, pat := range perm.Match {
-			if MatchPermissionPattern(pat, repo) {
-				return true
+		if len(perm.Match) > 0 {
+			matched := false
+			for _, pat := range perm.Match {
+				if MatchPermissionPattern(pat, repo) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
 			}
 		}
+		if len(perm.Labels) > 0 {
+			if !loadedLbls {
+				loadedLbls = true
+				if p.labelLookup != nil {
+					repoLabels = p.labelLookup(repo)
+				}
+			}
+			if !matchLabels(perm.Labels, repoLabels) {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
 
+func matchLabels(required, actual map[string]string) bool {
+	if len(actual) == 0 {
+		return false
+	}
+	for k, want := range required {
+		if actual[k] != want {
+			return false
+		}
+	}
+	return true
+}
+
 // HasAnyAction reports whether p has permission for action on at least one
-// repository pattern.
+// repository pattern or label selector.
 func (p Principal) HasAnyAction(action Action) bool {
 	if p.FullAccess {
 		return true
 	}
 	for _, perm := range p.Permissions {
-		if slices.Contains(perm.Actions, action) && len(perm.Match) > 0 {
+		if slices.Contains(perm.Actions, action) && (len(perm.Match) > 0 || len(perm.Labels) > 0) {
 			return true
 		}
 	}

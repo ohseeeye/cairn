@@ -27,6 +27,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
@@ -901,5 +902,136 @@ func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered:latest", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("deleted tag still returned %d; want 404", rec.Code)
+	}
+}
+
+func TestUIHostedCachedOriginAndLabelsEditor(t *testing.T) {
+	reg := seedTestRegistry(t)
+	labels, err := storage.NewCachedLabelStore(reg, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate cached OCI image and cached npm package (version tag without _index).
+	pushOCIImage(t, reg, "library/debian", "bookworm-slim", "Official Debian image")
+	if err := labels.SetLabels(t.Context(), "library/debian", map[string]string{
+		storage.LabelOrigin:   storage.OriginCached,
+		storage.LabelUpstream: "dockerhub",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pushOCIImage(t, reg, "is-odd/npm", "3.0.1", "")
+	if err := labels.SetLabels(t.Context(), "is-odd/npm", map[string]string{
+		storage.LabelOrigin:   storage.OriginCached,
+		storage.LabelUpstream: "npmjs",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyAuth, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Proxy: &auth.ProxyAuthOptions{
+			UserHeader:   "Tailscale-User-Login",
+			TrustedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			Users: []auth.ProxyUser{
+				{Username: "alice@example.com"},
+				{
+					Username: "bob@example.com",
+					Permissions: []auth.Permission{
+						{Match: []string{"**"}, Actions: []auth.Action{auth.ActionPull, auth.ActionPush}},
+					},
+				},
+			},
+		},
+		AnonymousPermissions: []auth.Permission{
+			{Labels: map[string]string{"visibility": "public"}, Actions: []auth.Action{auth.ActionPull}},
+		},
+		LabelLookup: labels.LookupLabels,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		Labels:      labels,
+		Auth:        proxyAuth,
+		AllowManage: true,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asAlice := func(req *http.Request) *http.Request {
+		req.RemoteAddr = "127.0.0.1:4242"
+		req.Header.Set("Tailscale-User-Login", "alice@example.com")
+		return req
+	}
+
+	// Default catalog shows both hosted and cached with Hosted / Cached / All pills.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, asAlice(httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d; want 200", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "library/debian") || !strings.Contains(body, "cached &middot; dockerhub") || !strings.Contains(body, "acme/app") {
+		t.Errorf("GET / missing hosted or cached repos")
+	}
+
+	// ?origin=hosted hides cached repos; ?origin=cached isolates them.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, asAlice(httptest.NewRequest(http.MethodGet, "https://cairn.example.com/?origin=hosted", nil)))
+	if body := rec.Body.String(); strings.Contains(body, "library/debian") || !strings.Contains(body, "acme/app") {
+		t.Errorf("?origin=hosted failed to filter cached repos")
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, asAlice(httptest.NewRequest(http.MethodGet, "https://cairn.example.com/?origin=cached", nil)))
+	if body := rec.Body.String(); !strings.Contains(body, "library/debian") || strings.Contains(body, "acme/app") {
+		t.Errorf("?origin=cached failed to isolate cached repos")
+	}
+
+	// Cached npm package detail page renders cleanly without hosted _index.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, asAlice(httptest.NewRequest(http.MethodGet, "https://cairn.example.com/packages/npm/is-odd/npm", nil)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "3.0.1") || !strings.Contains(rec.Body.String(), "cached &middot; npmjs") {
+		t.Fatalf("cached npm package detail = %d; want 200 with 3.0.1", rec.Code)
+	}
+
+	// Non-admin (bob) cannot mutate repo labels.
+	bobPost := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/_manage/acme/app/labels", strings.NewReader("op=toggle-public"))
+	bobPost.RemoteAddr = "127.0.0.1:4242"
+	bobPost.Header.Set("Tailscale-User-Login", "bob@example.com")
+	bobPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, bobPost)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bob label edit = %d; want 403", rec.Code)
+	}
+
+	// Admin (alice) toggles acme/app public and sets project=cairn.
+	for _, form := range []string{"op=toggle-public&next=/acme/app/tags/list", "op=set&key=project&value=cairn&next=/acme/app/tags/list"} {
+		req := asAlice(httptest.NewRequest(http.MethodPost, "https://cairn.example.com/_manage/acme/app/labels", strings.NewReader(form)))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("alice label POST (%s) = %d; want 303", form, rec.Code)
+		}
+	}
+
+	// Anonymous user now sees acme/app (visibility=public) and NOT public/app (still unlabeled).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "acme/app") || strings.Contains(rec.Body.String(), "public/app") {
+		t.Fatalf("anonymous label-based catalog mismatch: status=%d", rec.Code)
+	}
+
+	// Filter by ?label=project:cairn isolates acme/app.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, asAlice(httptest.NewRequest(http.MethodGet, "https://cairn.example.com/?label=project:cairn", nil)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "acme/app") || strings.Contains(rec.Body.String(), "library/debian") {
+		t.Fatalf("?label=project:cairn filter mismatch: status=%d", rec.Code)
 	}
 }

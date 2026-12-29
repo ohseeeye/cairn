@@ -52,6 +52,18 @@ CREATE INDEX IF NOT EXISTS tag_repo_created ON tag(repository_id, created_at DES
 PRAGMA user_version=3;
 `
 
+const labelsMigration = `
+CREATE TABLE IF NOT EXISTS repo_labels (
+    repo TEXT NOT NULL,
+    label_key TEXT NOT NULL,
+    label_value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, label_key)
+);
+CREATE INDEX IF NOT EXISTS repo_labels_kv ON repo_labels(label_key, label_value, repo);
+PRAGMA user_version=4;
+`
+
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -75,7 +87,17 @@ var (
 	_ oci.OhSeeEye           = (*Registry)(nil)
 	_ storage.CatalogSearch  = (*Registry)(nil)
 	_ storage.ManifestSearch = (*Registry)(nil)
+	_ storage.LabelStore     = (*Registry)(nil)
 )
+
+// SparseView returns a lightweight handle sharing this Registry's SQLite pool
+// and blob directory with AllowSparseManifests enabled (for upstream pull-through
+// caches sharing combined storage without SQLite lock contention).
+func (r *Registry) SparseView() *Registry {
+	cp := *r
+	cp.allowSparseManifests = true
+	return &cp
+}
 
 // New opens or creates a registry rooted at dir. The directory contains
 // metadata.db, blobs/<algorithm>/<digest>, and uploads/<session>.
@@ -140,10 +162,18 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, sparseMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
 		case 2:
-			return sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
 		case 3:
+			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
+		case 4:
 			return nil
 		default:
 			return fmt.Errorf("unsupported metadata schema version %d", version)

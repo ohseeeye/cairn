@@ -26,6 +26,7 @@ const ociReposContentHTML = `
   <a class="tab-pill {{if eq .Scope "all"}}active{{end}}" href="/_oci{{if .Query}}?q={{.Query}}{{end}}">All ({{.TotalCount}})</a>
   <a class="tab-pill {{if eq .Scope "oci"}}active{{end}}" href="/_oci?scope=oci{{if .Query}}&amp;q={{.Query}}{{end}}">Container &amp; OCI Images</a>
   <a class="tab-pill {{if eq .Scope "backing"}}active{{end}}" href="/_oci?scope=backing{{if .Query}}&amp;q={{.Query}}{{end}}">Package &amp; Git Artifacts</a>
+  <a class="tab-pill {{if eq .Scope "cached"}}active{{end}}" href="/_oci?scope=cached{{if .Query}}&amp;q={{.Query}}{{end}}">Cached Upstreams</a>
 </div>
 
 {{if .Rows}}
@@ -43,7 +44,11 @@ const ociReposContentHTML = `
       <tbody>
         {{range .Rows}}
           <tr>
-            <td class="mono" style="font-weight:600;"><a href="{{.TagsURL}}">{{.Repo}}</a></td>
+            <td class="mono" style="font-weight:600;">
+              <a href="{{.TagsURL}}">{{.Repo}}</a>
+              {{if .IsPublic}}<span class="badge badge-pub" style="margin-left:6px;">Public</span>{{end}}
+              {{if .IsCached}}<span class="badge badge-cache" style="margin-left:6px;">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            </td>
             <td><span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span></td>
             <td class="mono">{{if gt .TagCount 0}}{{.TagCount}}{{else}}&mdash;{{end}}</td>
             <td style="color:var(--muted);font-size:0.84rem;">{{if .UpdatedLabel}}{{.UpdatedLabel}}{{else}}&mdash;{{end}}</td>
@@ -82,13 +87,47 @@ const ociTagsContentHTML = `
 
 <div class="detail-header" style="margin-bottom:18px;">
   <div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
       <span class="badge badge-tag">{{len .Tags}} {{if eq (len .Tags) 1}}tag{{else}}tags{{end}}</span>
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}
+        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
+          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
+          {{if $.CanEditLabels}}
+            <form method="POST" action="/_manage/{{$.Repo}}/labels" style="display:inline;margin:0;">
+              <input type="hidden" name="op" value="delete">
+              <input type="hidden" name="key" value="{{.Key}}">
+              <input type="hidden" name="next" value="{{$.CurrentURL}}">
+              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
+            </form>
+          {{end}}
+        </span>
+      {{end}}
     </div>
     <h1 class="mono" style="font-size:1.45rem;">{{.Repo}}</h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .CanEditLabels}}
+      <form method="POST" action="/_manage/{{.Repo}}/labels" style="margin:0;">
+        <input type="hidden" name="op" value="toggle-public">
+        <input type="hidden" name="next" value="{{.CurrentURL}}">
+        <button type="submit" class="btn">{{if .IsPublic}}Make Private{{else}}Make Public{{end}}</button>
+      </form>
+      <details style="position:relative;">
+        <summary class="btn" style="list-style:none;">+ Label</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo}}/labels">
+            <input type="hidden" name="op" value="set">
+            <input type="hidden" name="next" value="{{.CurrentURL}}">
+            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
+            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
     {{if .ForgeURL}}<a class="btn" href="{{.ForgeURL}}">Open {{.EcoLabel}} View &rarr;</a>{{end}}
     {{if and .CanPush (or .Tags .InternalTags)}}
       <details style="position:relative;">

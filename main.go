@@ -237,12 +237,15 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	registry, catalog, manifests, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
+	registry, catalog, manifests, labels, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		return err
 	}
+	if basicAuth != nil && labels != nil {
+		basicAuth.SetLabelLookup(labels.LookupLabels)
+	}
 
-	pkgRouter, err := buildPackageRouter(cfg, rt, registry, catalog, manifests, newCache, basicAuth)
+	pkgRouter, err := buildPackageRouter(cfg, rt, registry, catalog, manifests, labels, newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, closeBackends())
 	}
@@ -270,7 +273,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, registry, catalog, manifests, basicAuth)
+		uiHandler, err := buildUIHandler(cfg, rt, registry, catalog, manifests, labels, basicAuth)
 		if err != nil {
 			return errors.Join(err, closeBackends())
 		}
@@ -291,6 +294,7 @@ func buildPackageRouter(
 	registry oci.Registry,
 	catalog storage.CatalogSearch,
 	manifests storage.ManifestSearch,
+	labels *storage.CachedLabelStore,
 	newCache config.CacheFactory,
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
@@ -376,6 +380,7 @@ func buildPackageRouter(
 		Registry:    registry,
 		Catalog:     catalog,
 		Manifests:   manifests,
+		Labels:      labels,
 		Auth:        basicAuth,
 		ExternalURL: rt.ExternalURL,
 		Logger:      slog.Default(),
@@ -396,63 +401,70 @@ func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer
 	return signer, err
 }
 
-func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, config.CacheFactory, func(context.Context) error, func() error, error) {
+func openRegistry(rt runtimeSettings, cfg config.Config) (oci.Registry, storage.CatalogSearch, storage.ManifestSearch, *storage.CachedLabelStore, config.CacheFactory, func(context.Context) error, func() error, error) {
 	switch rt.Storage {
 	case "memory":
-		newCache := func(string) (oci.Registry, error) {
-			return ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}), nil
-		}
-		registry, err := cfg.Wrap(ocimem.New(), newCache)
+		raw := ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true})
+		labels, err := storage.NewCachedLabelStore(storage.NewOCILabelStore(raw), 0)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
-		return registry, nil, nil, newCache, nil, func() error { return nil }, nil
+		hosted := storage.NewHostedRegistry(raw, labels)
+		newCache := func(namespace string) (oci.Registry, error) {
+			name, id := storage.ParseUpstreamCacheNamespace(namespace)
+			return storage.NewCacheRegistry(raw, labels, name, id), nil
+		}
+		registry, err := cfg.Wrap(hosted, newCache)
+		if err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, err
+		}
+		return registry, nil, nil, labels, newCache, nil, func() error { return nil }, nil
 
 	case "s3":
 		bucket, err := rt.S3.OpenBucket()
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
-		backend, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
+		rawHosted, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, false)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
 		}
+		rawSparse, err := rt.S3.OpenRegistry(bucket, rt.S3.Prefix, true)
+		if err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("storage.s3: %w", err)
+		}
+		labels := storage.NewLazyCachedLabelStore(storage.NewOCILabelStore(rawHosted), 5*time.Second)
+		hosted := storage.NewHostedRegistry(rawHosted, labels)
 		newCache := func(namespace string) (oci.Registry, error) {
-			return rt.S3.OpenRegistry(bucket, rt.S3.CachePrefix(namespace), true)
+			name, id := storage.ParseUpstreamCacheNamespace(namespace)
+			return storage.NewCacheRegistry(rawSparse, labels, name, id), nil
 		}
-		registry, err := cfg.Wrap(backend, newCache)
+		registry, err := cfg.Wrap(hosted, newCache)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
-		return registry, nil, nil, newCache, nil, func() error { return nil }, nil
+		return registry, nil, nil, labels, newCache, nil, func() error { return nil }, nil
 	}
 
 	backend, err := sqlite.New(rt.DataDir, nil)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, nil, err
 	}
-	backends := []*sqlite.Registry{backend}
-	closeBackends := func() error {
-		var err error
-		for _, b := range backends {
-			err = errors.Join(err, b.Close())
-		}
-		return err
-	}
-
-	newCache := func(namespace string) (oci.Registry, error) {
-		cache, err := sqlite.New(filepath.Join(rt.DataDir, "caches", namespace), &sqlite.Options{AllowSparseManifests: true})
-		if err != nil {
-			return nil, err
-		}
-		backends = append(backends, cache)
-		return cache, nil
-	}
-	registry, err := cfg.Wrap(backend, newCache)
+	labels, err := storage.NewCachedLabelStore(backend, 0)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, errors.Join(err, closeBackends())
+		return nil, nil, nil, nil, nil, nil, nil, errors.Join(err, backend.Close())
 	}
-	return registry, backend, backend, newCache, backend.Ping, closeBackends, nil
+	hosted := storage.NewHostedRegistry(backend, labels)
+	sparse := backend.SparseView()
+	newCache := func(namespace string) (oci.Registry, error) {
+		name, id := storage.ParseUpstreamCacheNamespace(namespace)
+		return storage.NewCacheRegistry(sparse, labels, name, id), nil
+	}
+	registry, err := cfg.Wrap(hosted, newCache)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, errors.Join(err, backend.Close())
+	}
+	return registry, backend, backend, labels, newCache, backend.Ping, backend.Close, nil
 }
 
 func buildUIHandler(
@@ -461,12 +473,14 @@ func buildUIHandler(
 	registry oci.Registry,
 	catalog storage.CatalogSearch,
 	manifests storage.ManifestSearch,
+	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
 ) (http.Handler, error) {
 	return ui.New(ui.Options{
 		Registry:    registry,
 		Catalog:     catalog,
 		Manifests:   manifests,
+		Labels:      labels,
 		Auth:        authenticator,
 		AllowManage: rt.UIAllowManage,
 		SessionTTL:  rt.UISessionTTL,

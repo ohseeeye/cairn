@@ -162,7 +162,7 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
 	}
 
-	reg, _, _, _, _, closeBackends, err := openRegistry(got, cfg)
+	reg, _, _, _, _, _, closeBackends, err := openRegistry(got, cfg)
 	if err != nil {
 		t.Fatalf("openRegistry(s3): %v", err)
 	}
@@ -277,7 +277,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		ExternalURL: "https://cairn.example.com",
 	}
 	cfg := config.Config{Version: 1}
-	reg, cat, man, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
+	reg, cat, man, labels, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		t.Fatalf("expected working SQLite readyCheck")
 	}
 
-	router, err := buildPackageRouter(cfg, rt, reg, cat, man, newCache, nil)
+	router, err := buildPackageRouter(cfg, rt, reg, cat, man, labels, newCache, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		}
 	}
 
-	uiHandler, err := buildUIHandler(cfg, rt, reg, cat, man, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, reg, cat, man, labels, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}

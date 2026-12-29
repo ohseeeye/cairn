@@ -231,6 +231,9 @@ auth:
     permissions:
       - match: ["public/**"]
         actions: ["pull"]
+      - labels:
+          visibility: public
+        actions: ["pull"]
 ```
 
 Generate password hashes and API tokens with the built-in subcommands:
@@ -241,7 +244,7 @@ cairn hash-password -algo bcrypt    # outputs bcrypt hash ($2a$...)
 cairn generate-token                # outputs a random cairn_... token + $sha256$ hash
 ```
 
-- **Unified repository scoping:** every OCI image, Git repository, and non-OCI package maps to an OCI repository name (`acme/app`, `acme/app/git`, `acme/sdk/npm`, `acme-py/pypi`, `acme-hello/cargo`, `acme.hello/nuget`, `example.com/acme/hello/go`, `main/apt`), so the same `permissions` rules (`**`, `<prefix>/**`, `**/<suffix>`, or `path.Match` globs with `pull`, `push`, `delete`) govern `/v2/`, `/git/`, `/pkg/*`, and the Web UI. Search and index listings automatically filter results by `pull` permission.
+- **Unified repository scoping & label-based ABAC:** every OCI image, Git repository, and non-OCI package maps to an OCI repository name (`acme/app`, `acme/app/git`, `acme/sdk/npm`, `acme-py/pypi`, `acme-hello/cargo`, `acme.hello/nuget`, `example.com/acme/hello/go`, `main/apt`), so the same `permissions` rules (`match:` globs and/or `labels:` key/value selectors such as `visibility: public` or `project: cairn` with `pull`, `push`, `delete`) govern `/v2/`, `/git/`, `/pkg/*`, and the Web UI. Full-access admins can toggle `Public`/`Private` and edit repository labels live in the UI (persisted in SQLite `repo_labels` or a reserved `cairn-internal/labels` CAS manifest on S3). Pull-through caches share combined storage (deduplicating blobs across cached base images and hosted artifacts) and are automatically stamped `origin=cached` + `upstream=<name>` so they appear with `All / Hosted / Cached` filter pills in the UI while never overwriting hosted repositories.
 - **Trusted reverse-proxy auth (`auth.proxy`):** trusts `user_header` (such as `Tailscale-User-Login`, `Remote-User`, or `X-Forwarded-User`) **only** when the immediate peer IP in `RemoteAddr` matches `trusted_cidrs`. Explicit `Authorization` or `X-NuGet-ApiKey` credentials always take strict precedence over `auth.proxy` (and invalid explicit credentials never fall back to proxy or anonymous), allowing passwordless human access over Tailscale/Caddy alongside scoped machine `auth.tokens` or `auth.basic` accounts. See [`examples/tailscale-compose/`](examples/tailscale-compose/) for a ready-to-run Tailscale + Caddy DNS-01 Docker Compose stack.
 - **Native package-client credentials:** API tokens work directly with `Authorization: Bearer <token>` (npm `_authToken`, Docker/OCI, `curl`), raw `Authorization: <token>` (`cargo publish` / `CARGO_REGISTRIES_CAIRN_TOKEN`), `X-NuGet-ApiKey: <token>` (`dotnet nuget push --api-key`), and Basic `__token__:<token>` (`twine` / `uv publish`).
 - **Password & token hash formats:** user passwords support `argon2id` (`$argon2id$...`) and `bcrypt` (`$2a$`, `$2b$`, `$2y$`, compatible with `htpasswd -nbB`); API tokens additionally support `$sha256$<hex>` (output by `cairn generate-token`). Relative `htpasswd_file` paths resolve beside the YAML file. Empty `auth: {}`, missing or empty `htpasswd_file`, or duplicate usernames/token names fail startup.

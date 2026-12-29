@@ -141,6 +141,12 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	return "oci", "OCI", repo
 }
 
+type labelPill struct {
+	Key   string
+	Value string
+	URL   string
+}
+
 type catalogItem struct {
 	Repo          string
 	DisplayName   string
@@ -153,6 +159,10 @@ type catalogItem struct {
 	UpdatedLabel  string
 	DetailURL     string
 	OCIURL        string
+	IsCached      bool
+	Upstream      string
+	IsPublic      bool
+	UserLabels    []labelPill
 }
 
 type filterTab struct {
@@ -163,9 +173,45 @@ type filterTab struct {
 	URL    string
 }
 
+func (h *handler) extractLabelMeta(repo string) (isCached bool, upstream string, isPublic bool, userLabels []labelPill) {
+	if h.opts.Labels == nil {
+		return false, "", false, nil
+	}
+	lbls := h.opts.Labels.LookupLabels(repo)
+	if len(lbls) == 0 {
+		return false, "", false, nil
+	}
+	isCached = lbls[storage.LabelOrigin] == storage.OriginCached
+	upstream = lbls[storage.LabelUpstream]
+	isPublic = lbls[storage.LabelVisibility] == "public"
+	for k, v := range lbls {
+		if storage.IsSystemLabelKey(k) {
+			continue
+		}
+		if k == storage.LabelVisibility && v == "public" {
+			continue
+		}
+		userLabels = append(userLabels, labelPill{
+			Key:   k,
+			Value: v,
+			URL:   "/?label=" + url.QueryEscape(k+":"+v),
+		})
+	}
+	slices.SortFunc(userLabels, func(a, b labelPill) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+	return isCached, upstream, isPublic, userLabels
+}
+
 func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	selectedType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+	selectedOrigin := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("origin")))
+	if selectedOrigin != "hosted" && selectedOrigin != "cached" {
+		selectedOrigin = "all"
+	}
+	labelFilter := strings.TrimSpace(r.URL.Query().Get("label"))
+	labelKey, labelVal, hasLabelFilter := strings.Cut(labelFilter, ":")
 
 	items, err := h.loadCatalogItems(r.Context(), p, q)
 	if err != nil {
@@ -173,15 +219,45 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	counts := map[string]int{"all": len(items)}
+	if hasLabelFilter && labelKey != "" && labelVal != "" {
+		matched := make([]catalogItem, 0, len(items))
+		for _, it := range items {
+			lbls := h.opts.Labels.LookupLabels(it.Repo)
+			if lbls[labelKey] == labelVal {
+				matched = append(matched, it)
+			}
+		}
+		items = matched
+	}
+
+	hostedCount, cachedCount := 0, 0
 	for _, it := range items {
+		if it.IsCached {
+			cachedCount++
+		} else {
+			hostedCount++
+		}
+	}
+
+	originFiltered := items
+	if selectedOrigin != "all" {
+		originFiltered = make([]catalogItem, 0, len(items))
+		for _, it := range items {
+			if (selectedOrigin == "cached" && it.IsCached) || (selectedOrigin == "hosted" && !it.IsCached) {
+				originFiltered = append(originFiltered, it)
+			}
+		}
+	}
+
+	counts := map[string]int{"all": len(originFiltered)}
+	for _, it := range originFiltered {
 		counts[it.Ecosystem]++
 	}
 
-	filtered := items
+	filtered := originFiltered
 	if selectedType != "" && selectedType != "all" {
 		filtered = make([]catalogItem, 0, counts[selectedType])
-		for _, it := range items {
+		for _, it := range originFiltered {
 			if it.Ecosystem == selectedType {
 				filtered = append(filtered, it)
 			}
@@ -194,7 +270,7 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		Label:  "All",
 		Count:  counts["all"],
 		Active: selectedType == "" || selectedType == "all",
-		URL:    catalogFilterURL("", q),
+		URL:    catalogFilterURL("", selectedOrigin, q, labelFilter),
 	})
 	for _, eco := range allEcosystems {
 		tabs = append(tabs, filterTab{
@@ -202,28 +278,45 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 			Label:  eco.Label,
 			Count:  counts[eco.Key],
 			Active: selectedType == eco.Key,
-			URL:    catalogFilterURL(eco.Key, q),
+			URL:    catalogFilterURL(eco.Key, selectedOrigin, q, labelFilter),
 		})
 	}
 
+	originTabs := []filterTab{
+		{Key: "all", Label: "All", Count: len(items), Active: selectedOrigin == "all", URL: catalogFilterURL(selectedType, "all", q, labelFilter)},
+		{Key: "hosted", Label: "Hosted", Count: hostedCount, Active: selectedOrigin == "hosted", URL: catalogFilterURL(selectedType, "hosted", q, labelFilter)},
+		{Key: "cached", Label: "Cached", Count: cachedCount, Active: selectedOrigin == "cached", URL: catalogFilterURL(selectedType, "cached", q, labelFilter)},
+	}
+
 	data := catalogPageData{
-		basePageData: h.baseData(r, p, "Catalog", "catalog"),
-		Query:        q,
-		SelectedType: selectedType,
-		Tabs:         tabs,
-		Items:        filtered,
-		TotalCount:   len(items),
+		basePageData:   h.baseData(r, p, "Catalog", "catalog"),
+		Query:          q,
+		SelectedType:   selectedType,
+		SelectedOrigin: selectedOrigin,
+		LabelFilter:    labelFilter,
+		ClearLabelURL:  catalogFilterURL(selectedType, selectedOrigin, q, ""),
+		OriginTabs:     originTabs,
+		HasCached:      cachedCount > 0 || selectedOrigin != "all",
+		Tabs:           tabs,
+		Items:          filtered,
+		TotalCount:     len(items),
 	}
 	renderTemplate(w, r, catalogTmpl, data)
 }
 
-func catalogFilterURL(ecoType, q string) string {
+func catalogFilterURL(ecoType, origin, q, label string) string {
 	v := url.Values{}
 	if ecoType != "" && ecoType != "all" {
 		v.Set("type", ecoType)
 	}
+	if origin != "" && origin != "all" {
+		v.Set("origin", origin)
+	}
 	if q != "" {
 		v.Set("q", q)
+	}
+	if label != "" {
+		v.Set("label", label)
 	}
 	if len(v) == 0 {
 		return "/"
@@ -243,7 +336,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
-			if isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
+			if storage.IsInternalRepo(summary.Name) || isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
@@ -253,8 +346,9 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + summary.Name
 			}
+			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(summary.Name)
 			tagCount := summary.TagCount
-			if ecoKey != "oci" && ecoKey != "go" && tagCount > 0 {
+			if !isCached && ecoKey != "oci" && ecoKey != "go" && tagCount > 0 {
 				// Exclude internal _index / _refs tag from displayed version count.
 				tagCount--
 			}
@@ -270,6 +364,10 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				UpdatedLabel:  formatUpdatedTime(summary.UpdatedAt),
 				DetailURL:     detailURL,
 				OCIURL:        "/" + summary.Name + "/tags/list",
+				IsCached:      isCached,
+				Upstream:      upstream,
+				IsPublic:      isPublic,
+				UserLabels:    userLabels,
 			})
 		}
 	} else {
@@ -278,7 +376,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if err != nil {
 				return nil, err
 			}
-			if isInternalAPTDistRepo(repoName, nil) {
+			if storage.IsInternalRepo(repoName) || isInternalAPTDistRepo(repoName, nil) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil)
@@ -291,6 +389,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + repoName
 			}
+			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repoName)
 			items = append(items, catalogItem{
 				Repo:        repoName,
 				DisplayName: displayName,
@@ -298,6 +397,10 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				EcoLabel:    ecoLabel,
 				DetailURL:   detailURL,
 				OCIURL:      "/" + repoName + "/tags/list",
+				IsCached:    isCached,
+				Upstream:    upstream,
+				IsPublic:    isPublic,
+				UserLabels:  userLabels,
 			})
 		}
 	}

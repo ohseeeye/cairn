@@ -372,3 +372,74 @@ func TestProxyAuthenticator(t *testing.T) {
 		t.Fatalf("default_permissions pull acme/app = %d; want 403", status)
 	}
 }
+
+func TestLabelBasedPermissionsABAC(t *testing.T) {
+	labelsMap := map[string]map[string]string{
+		"acme/public-lib":    {"visibility": "public", "project": "cairn"},
+		"acme/private-app":   {"project": "cairn"},
+		"other/private-repo": {"project": "other"},
+	}
+	tok, tokHash, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewAuthenticator(AuthenticatorOptions{
+		Tokens: []Token{
+			{
+				Name:      "cairn-dev",
+				TokenHash: tokHash,
+				Permissions: []Permission{
+					{Labels: map[string]string{"project": "cairn"}, Actions: []Action{ActionPull, ActionPush}},
+					{Match: []string{"sandbox/**"}, Labels: map[string]string{"env": "dev"}, Actions: []Action{ActionDelete}},
+				},
+			},
+		},
+		AnonymousPermissions: []Permission{
+			{Labels: map[string]string{"visibility": "public"}, Actions: []Action{ActionPull}},
+		},
+		LabelLookup: func(repo string) map[string]string {
+			return labelsMap[repo]
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	anonReq := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	if _, status := a.AuthorizeAction(anonReq, "acme/public-lib", ActionPull); status != http.StatusOK {
+		t.Fatalf("anon pull visibility=public = %d; want 200", status)
+	}
+	if _, status := a.AuthorizeAction(anonReq, "acme/private-app", ActionPull); status != http.StatusUnauthorized {
+		t.Fatalf("anon pull private = %d; want 401", status)
+	}
+	// Dynamically flip private repo to public -> immediate effect.
+	labelsMap["acme/private-app"]["visibility"] = "public"
+	if _, status := a.AuthorizeAction(anonReq, "acme/private-app", ActionPull); status != http.StatusOK {
+		t.Fatalf("anon pull newly-public = %d; want 200", status)
+	}
+
+	// Token with project=cairn accesses all cairn repos but not project=other.
+	tokReq := httptest.NewRequest(http.MethodPut, "/v2/", nil)
+	tokReq.Header.Set("Authorization", "Bearer "+tok)
+	if _, status := a.AuthorizeAction(tokReq, "acme/private-app", ActionPush); status != http.StatusOK {
+		t.Fatalf("token push project=cairn = %d; want 200", status)
+	}
+	if _, status := a.AuthorizeAction(tokReq, "other/private-repo", ActionPull); status != http.StatusForbidden {
+		t.Fatalf("token pull project=other = %d; want 403", status)
+	}
+
+	// Combined Match + Labels requires BOTH (AND semantics).
+	labelsMap["sandbox/test"] = map[string]string{"env": "prod"}
+	if _, status := a.AuthorizeAction(tokReq, "sandbox/test", ActionDelete); status != http.StatusForbidden {
+		t.Fatalf("match without matching label = %d; want 403", status)
+	}
+	labelsMap["sandbox/test"]["env"] = "dev"
+	if _, status := a.AuthorizeAction(tokReq, "sandbox/test", ActionDelete); status != http.StatusOK {
+		t.Fatalf("match + label both match = %d; want 200", status)
+	}
+
+	// Reserved cairn-internal/* repos are always denied.
+	if (Principal{FullAccess: true}).Can("cairn-internal/labels", ActionPull) {
+		t.Fatal("FullAccess principal allowed on cairn-internal/labels")
+	}
+}

@@ -317,6 +317,8 @@ func TestAuthProxyValidationErrors(t *testing.T) {
 		{"no users or defaults", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n"},
 		{"duplicate proxy user", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    users:\n      - username: alice\n      - username: alice\n"},
 		{"invalid default action", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    default_permissions:\n      - match: [\"**\"]\n        actions: [\"admin\"]\n"},
+		{"empty permission selector", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    default_permissions:\n      - actions: [\"pull\"]\n"},
+		{"invalid label key in permission", "version: 1\nauth:\n  proxy:\n    user_header: Remote-User\n    trusted_cidrs: [\"127.0.0.1/32\"]\n    default_permissions:\n      - labels: { BadKey: public }\n        actions: [\"pull\"]\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -326,5 +328,44 @@ func TestAuthProxyValidationErrors(t *testing.T) {
 				t.Fatalf("Load accepted invalid proxy auth config %q", tt.name)
 			}
 		})
+	}
+}
+
+func TestAuthLabelPermissionsYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cairn.yaml")
+	writeFile(t, cfgPath, `version: 1
+auth:
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs: ["127.0.0.1/32"]
+    users:
+      - username: alice@example.com
+  anonymous:
+    permissions:
+      - labels:
+          visibility: public
+        actions: ["pull"]
+`)
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := cfg.BasicAuthenticator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetLabelLookup(func(repo string) map[string]string {
+		if repo == "public-demo/app" {
+			return map[string]string{"visibility": "public"}
+		}
+		return nil
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	if _, status := a.AuthorizeAction(req, "public-demo/app", auth.ActionPull); status != http.StatusOK {
+		t.Fatalf("anon label-based pull = %d; want 200", status)
+	}
+	if _, status := a.AuthorizeAction(req, "private-demo/app", auth.ActionPull); status != http.StatusUnauthorized {
+		t.Fatalf("anon private pull = %d; want 401", status)
 	}
 }

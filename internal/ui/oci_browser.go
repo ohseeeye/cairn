@@ -40,12 +40,15 @@ type ociRepoListRow struct {
 	UpdatedLabel string
 	TagsURL      string
 	ForgeURL     string
+	IsCached     bool
+	Upstream     string
+	IsPublic     bool
 }
 
 type ociReposPageData struct {
 	basePageData
 	Query      string
-	Scope      string // "all", "oci", "backing"
+	Scope      string // "all", "oci", "backing", "cached"
 	Rows       []ociRepoListRow
 	TotalCount int
 }
@@ -64,17 +67,23 @@ type ociTagRow struct {
 
 type ociTagsPageData struct {
 	basePageData
-	Repo         string
-	Ecosystem    string
-	EcoLabel     string
-	ForgeURL     string
-	PullSnippet  string
-	Tags         []ociTagRow
-	InternalTags []ociTagRow
-	CanPush      bool
-	CanDelete    bool
-	FlashMsg     string
-	FlashErr     string
+	Repo          string
+	Ecosystem     string
+	EcoLabel      string
+	ForgeURL      string
+	PullSnippet   string
+	Tags          []ociTagRow
+	InternalTags  []ociTagRow
+	CanPush       bool
+	CanDelete     bool
+	IsCached      bool
+	Upstream      string
+	IsPublic      bool
+	UserLabels    []labelPill
+	CanEditLabels bool
+	CurrentURL    string
+	FlashMsg      string
+	FlashErr      string
 }
 
 type ociChildManifestRow struct {
@@ -196,7 +205,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
-	if scope != "oci" && scope != "backing" {
+	if scope != "oci" && scope != "backing" && scope != "cached" {
 		scope = "all"
 	}
 
@@ -207,7 +216,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
 			}
-			if !p.Can(summary.Name, auth.ActionPull) {
+			if storage.IsInternalRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
@@ -217,6 +226,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			} else if ecoKey != "oci" && !isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				forgeURL = "/packages/" + ecoKey + "/" + summary.Name
 			}
+			isCached, upstream, isPublic, _ := h.extractLabelMeta(summary.Name)
 			allRows = append(allRows, ociRepoListRow{
 				Repo:         summary.Name,
 				DisplayName:  displayName,
@@ -226,6 +236,9 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				UpdatedLabel: formatUpdatedTime(summary.UpdatedAt),
 				TagsURL:      "/" + summary.Name + "/tags/list",
 				ForgeURL:     forgeURL,
+				IsCached:     isCached,
+				Upstream:     upstream,
+				IsPublic:     isPublic,
 			})
 		}
 	} else {
@@ -234,6 +247,9 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			if err != nil {
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
+			}
+			if storage.IsInternalRepo(repoName) {
+				continue
 			}
 			if qLower != "" && !strings.Contains(strings.ToLower(repoName), qLower) {
 				continue
@@ -245,6 +261,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			} else if ecoKey != "oci" && !isInternalAPTDistRepo(repoName, nil) {
 				forgeURL = "/packages/" + ecoKey + "/" + repoName
 			}
+			isCached, upstream, isPublic, _ := h.extractLabelMeta(repoName)
 			allRows = append(allRows, ociRepoListRow{
 				Repo:        repoName,
 				DisplayName: displayName,
@@ -252,6 +269,9 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				EcoLabel:    ecoLabel,
 				TagsURL:     "/" + repoName + "/tags/list",
 				ForgeURL:    forgeURL,
+				IsCached:    isCached,
+				Upstream:    upstream,
+				IsPublic:    isPublic,
 			})
 		}
 	}
@@ -264,10 +284,19 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 	if scope != "all" {
 		filtered = make([]ociRepoListRow, 0, len(allRows))
 		for _, row := range allRows {
-			if scope == "oci" && row.Ecosystem == "oci" {
-				filtered = append(filtered, row)
-			} else if scope == "backing" && row.Ecosystem != "oci" {
-				filtered = append(filtered, row)
+			switch scope {
+			case "oci":
+				if row.Ecosystem == "oci" {
+					filtered = append(filtered, row)
+				}
+			case "backing":
+				if row.Ecosystem != "oci" {
+					filtered = append(filtered, row)
+				}
+			case "cached":
+				if row.IsCached {
+					filtered = append(filtered, row)
+				}
 			}
 		}
 	}
@@ -413,19 +442,26 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
 	}
 
+	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
 	data := ociTagsPageData{
-		basePageData: h.baseData(r, p, repo+" · OCI", "oci"),
-		Repo:         repo,
-		Ecosystem:    ecoKey,
-		EcoLabel:     ecoLabel,
-		ForgeURL:     forgeURL,
-		PullSnippet:  pullSnippet,
-		Tags:         userTags,
-		InternalTags: internalTags,
-		CanPush:      h.opts.AllowManage && p.Can(repo, auth.ActionPush),
-		CanDelete:    h.opts.AllowManage && p.Can(repo, auth.ActionDelete),
-		FlashMsg:     r.URL.Query().Get("msg"),
-		FlashErr:     r.URL.Query().Get("err"),
+		basePageData:  h.baseData(r, p, repo+" · OCI", "oci"),
+		Repo:          repo,
+		Ecosystem:     ecoKey,
+		EcoLabel:      ecoLabel,
+		ForgeURL:      forgeURL,
+		PullSnippet:   pullSnippet,
+		Tags:          userTags,
+		InternalTags:  internalTags,
+		CanPush:       h.opts.AllowManage && !isCached && p.Can(repo, auth.ActionPush),
+		CanDelete:     h.opts.AllowManage && !isCached && p.Can(repo, auth.ActionDelete),
+		IsCached:      isCached,
+		Upstream:      upstream,
+		IsPublic:      isPublic,
+		UserLabels:    userLabels,
+		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
+		CurrentURL:    "/" + repo + "/tags/list",
+		FlashMsg:      r.URL.Query().Get("msg"),
+		FlashErr:      r.URL.Query().Get("err"),
 	}
 	renderTemplate(w, r, ociTagsTmpl, data)
 }
@@ -1060,6 +1096,63 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 			return
 		}
 		redirectWith(tagsURL, "msg", fmt.Sprintf("Deleted manifest %s", shortDigest(dig)))
+
+	case "labels":
+		if h.opts.Labels == nil || !p.FullAccess {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if storage.IsInternalRepo(repo) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next := safeNextURL(r.FormValue("next"))
+		if next == "/" {
+			next = tagsURL
+		}
+		op := strings.TrimSpace(r.FormValue("op"))
+		switch op {
+		case "toggle-public":
+			cur := h.opts.Labels.LookupLabels(repo)
+			if cur[storage.LabelVisibility] == "public" {
+				if err := h.opts.Labels.DeleteLabel(r.Context(), repo, storage.LabelVisibility); err != nil {
+					redirectWith(next, "err", "failed to update visibility: "+err.Error())
+					return
+				}
+				redirectWith(next, "msg", "Repository set to private")
+			} else {
+				if err := h.opts.Labels.SetLabel(r.Context(), repo, storage.LabelVisibility, "public"); err != nil {
+					redirectWith(next, "err", "failed to update visibility: "+err.Error())
+					return
+				}
+				redirectWith(next, "msg", "Repository set to public (visibility=public)")
+			}
+		case "set":
+			key := strings.ToLower(strings.TrimSpace(r.FormValue("key")))
+			val := strings.TrimSpace(r.FormValue("value"))
+			if storage.IsSystemLabelKey(key) {
+				redirectWith(next, "err", fmt.Sprintf("label key %q is reserved", key))
+				return
+			}
+			if err := h.opts.Labels.SetLabel(r.Context(), repo, key, val); err != nil {
+				redirectWith(next, "err", err.Error())
+				return
+			}
+			redirectWith(next, "msg", fmt.Sprintf("Set label %s=%s", key, val))
+		case "delete":
+			key := strings.ToLower(strings.TrimSpace(r.FormValue("key")))
+			if storage.IsSystemLabelKey(key) {
+				redirectWith(next, "err", fmt.Sprintf("label key %q is reserved", key))
+				return
+			}
+			if err := h.opts.Labels.DeleteLabel(r.Context(), repo, key); err != nil {
+				redirectWith(next, "err", err.Error())
+				return
+			}
+			redirectWith(next, "msg", fmt.Sprintf("Removed label %s", key))
+		default:
+			redirectWith(next, "err", "unknown label action")
+		}
 
 	default:
 		http.NotFound(w, r)

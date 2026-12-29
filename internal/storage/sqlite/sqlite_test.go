@@ -184,8 +184,59 @@ PRAGMA user_version = 2;
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d; want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d; want 4", version)
+	}
+	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
+		t.Fatalf("SetLabels on migrated DB: %v", err)
+	}
+	got, err := r.GetLabels(t.Context(), "acme/app")
+	if err != nil || got["visibility"] != "public" {
+		t.Fatalf("GetLabels = (%v, %v); want visibility=public", got, err)
+	}
+}
+
+func TestSparseViewSharesPoolAndBlobs(t *testing.T) {
+	r, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	ctx := t.Context()
+	// Sparse manifest referencing a missing child blob is rejected by strict r,
+	// accepted by r.SparseView(), and visible in the same catalog.
+	missingCfg := oci.Descriptor{
+		MediaType: "application/vnd.oci.image.config.v1+json",
+		Digest:    "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		Size:      42,
+	}
+	mRaw, _ := json.Marshal(oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		Config:        &missingCfg,
+	})
+	if _, err := r.PushManifest(ctx, "strict/repo", mRaw, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{"v1"}}); err == nil {
+		t.Fatal("strict registry accepted sparse manifest with missing config blob")
+	}
+
+	sparse := r.SparseView()
+	if _, err := sparse.PushManifest(ctx, "library/debian", mRaw, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{"bookworm-slim"}}); err != nil {
+		t.Fatalf("SparseView rejected sparse manifest: %v", err)
+	}
+
+	// Main strict registry sees the cached repo in the unified catalog immediately.
+	found := false
+	for sum, err := range r.Catalog(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Name == "library/debian" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("unified catalog missing sparse-cached library/debian")
 	}
 }
 

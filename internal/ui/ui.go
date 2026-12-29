@@ -63,6 +63,7 @@ type Options struct {
 	Registry    oci.Registry
 	Catalog     storage.CatalogSearch
 	Manifests   storage.ManifestSearch
+	Labels      *storage.CachedLabelStore
 	Auth        *auth.BasicAuthenticator
 	AllowManage bool
 	SessionTTL  time.Duration

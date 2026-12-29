@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"strings"
 
@@ -77,8 +78,9 @@ type AnonymousAuthConfig struct {
 }
 
 type PermissionConfig struct {
-	Match   []string `yaml:"match"`
-	Actions []string `yaml:"actions"`
+	Match   []string          `yaml:"match"`
+	Labels  map[string]string `yaml:"labels"`
+	Actions []string          `yaml:"actions"`
 }
 
 func (p PermissionConfig) toAuth() auth.Permission {
@@ -88,6 +90,7 @@ func (p PermissionConfig) toAuth() auth.Permission {
 	}
 	return auth.Permission{
 		Match:   append([]string(nil), p.Match...),
+		Labels:  maps.Clone(p.Labels),
 		Actions: acts,
 	}
 }

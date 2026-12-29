@@ -63,6 +63,14 @@ type packageDetailData struct {
 	Snippets      []snippet
 	DistTags      map[string]string
 	Versions      []versionRow
+	IsCached      bool
+	Upstream      string
+	IsPublic      bool
+	UserLabels    []labelPill
+	CanEditLabels bool
+	CurrentURL    string
+	FlashMsg      string
+	FlashErr      string
 }
 
 func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -115,6 +123,12 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	if err != nil {
+		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
+			eco != "git" && eco != "apt" && h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			detail, err = h.loadCachedPackageDetail(r.Context(), eco, repo, baseURL)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
 			http.NotFound(w, r)
 			return
@@ -140,6 +154,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		}
 	}
 
+	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
 	hasMermaid := detail.basePageData.HasMermaid
 	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
 	detail.basePageData.HasMermaid = hasMermaid
@@ -147,7 +162,76 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail.basePageData.ChromaCSS = chromaThemeCSS()
 	}
 	detail.OCIURL = "/" + repo + "/tags/list"
+	detail.IsCached = isCached
+	detail.Upstream = upstream
+	detail.IsPublic = isPublic
+	detail.UserLabels = userLabels
+	detail.CanEditLabels = h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess
+	detail.CurrentURL = "/packages/" + eco + "/" + repo
+	detail.FlashMsg = r.URL.Query().Get("msg")
+	detail.FlashErr = r.URL.Query().Get("err")
 	renderTemplate(w, r, packageDetailTmpl, detail)
+}
+
+func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseURL string) (packageDetailData, error) {
+	_, ecoLabel, displayName := classifyRepository(repo, nil, nil)
+	var tags []string
+	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
+		if err != nil {
+			return packageDetailData{}, err
+		}
+		if tag == "_index" || tag == "_refs" {
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	if len(tags) == 0 {
+		return packageDetailData{}, oci.ErrNameUnknown
+	}
+	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
+
+	rows := make([]versionRow, 0, len(tags))
+	latest := packages.DecodeTag(tags[0])
+	for _, tag := range tags {
+		ver := packages.DecodeTag(tag)
+		rows = append(rows, versionRow{
+			Version:  ver,
+			FilesURL: "/packages/" + eco + "/" + repo + "/-/files/" + url.PathEscape(ver),
+			OCIURL:   "/" + repo + ":" + url.PathEscape(tag),
+		})
+	}
+
+	var snippets []snippet
+	switch eco {
+	case "npm":
+		snippets = []snippet{
+			{Label: "Configure registry", Code: fmt.Sprintf("npm config set registry %s/pkg/npm/", baseURL)},
+			{Label: "Install package", Code: fmt.Sprintf("npm install %s", displayName)},
+		}
+	case "pypi":
+		snippets = []snippet{
+			{Label: "Install with pip", Code: fmt.Sprintf("pip install --index-url %s/pkg/pypi/simple/ %s", baseURL, displayName)},
+		}
+	case "cargo":
+		snippets = []snippet{
+			{Label: ".cargo/config.toml", Code: fmt.Sprintf("[registries.cairn]\nindex = \"sparse+%s/pkg/cargo/index/\"", baseURL)},
+		}
+	case "nuget":
+		snippets = []snippet{
+			{Label: "Add NuGet source", Code: fmt.Sprintf("dotnet nuget add source %s/pkg/nuget/v3/index.json --name cairn", baseURL)},
+		}
+	}
+
+	return packageDetailData{
+		Ecosystem:     eco,
+		EcoLabel:      ecoLabel,
+		Repo:          repo,
+		DisplayName:   displayName,
+		LatestVersion: latest,
+		Description:   "Cached pull-through package",
+		Snippets:      snippets,
+		Versions:      rows,
+	}, nil
 }
 
 func (h *handler) readIndexConfig(ctx context.Context, repo string) ([]byte, error) {
