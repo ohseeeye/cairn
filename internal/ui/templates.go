@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/ohseeeye/cairn/internal/mirror"
+	"github.com/ohseeeye/cairn/internal/storage"
 )
 
 type basePageData struct {
@@ -46,7 +49,10 @@ type catalogPageData struct {
 
 type statusPageData struct {
 	basePageData
-	Status StatusInfo
+	Status       StatusInfo
+	GC           storage.GCStatus
+	GCBytesFreed string
+	Mirrors      []mirror.TargetStatus
 }
 
 var (
@@ -209,10 +215,12 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-apt      { background: rgba(190,18,60,0.16);   color: #be123c; }
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
-    .badge-pub   { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
-    .badge-cache { background: rgba(14,165,233,0.14); color: var(--accent); text-transform: none; font-family: ui-monospace, monospace; }
+    .badge-pub    { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
+    .badge-cache  { background: rgba(14,165,233,0.14); color: var(--accent); text-transform: none; font-family: ui-monospace, monospace; }
+    .badge-mirror { background: rgba(124,58,237,0.14); color: #6d28d9; text-transform: none; font-family: ui-monospace, monospace; }
     @media (prefers-color-scheme: dark) {
-      .badge-pub   { color: #4ade80; }
+      .badge-pub    { color: #4ade80; }
+      .badge-mirror { color: #c4b5fd; }
       .badge-git   { color: #fb923c; }
       .badge-go    { color: #38bdf8; }
       .badge-npm   { color: #f87171; }
@@ -477,6 +485,7 @@ const catalogContentHTML = `
             <a class="repo-name" href="{{.DetailURL}}">{{.DisplayName}}</a>
             {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
             {{if .IsPublic}}<a class="badge badge-pub" href="/?label=visibility%3Apublic">Public</a>{{end}}
+            {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
             {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
             {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
           </div>
@@ -849,6 +858,21 @@ const statusContentHTML = `
     <div class="kv-k">UI Management</div>
     <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
   </div>
+  <div class="kv">
+    <div class="kv-k">Background GC</div>
+    <div class="kv-v">
+      {{if .GC.Enabled}}
+        Every {{.GC.Interval}} <span style="font-size:0.8rem;font-weight:400;color:var(--muted);">(grace {{.GC.GracePeriod}})</span>
+        {{if .GC.HasLast}}
+          <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">
+            {{if .GC.Last.Err}}Last error: {{.GC.Last.Err}}{{else}}Last sweep: {{.GC.Last.ManifestsDeleted}}m / {{.GC.Last.BlobsDeleted}}b ({{.GCBytesFreed}} freed){{end}}
+          </div>
+        {{end}}
+      {{else}}
+        <span style="color:var(--muted);">Disabled</span>
+      {{end}}
+    </div>
+  </div>
 </div>
 
 <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
@@ -891,6 +915,40 @@ const statusContentHTML = `
     </tbody>
   </table>
 </div>
+
+{{if .Mirrors}}
+  <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>OCI Mirror</th>
+          <th>Source</th>
+          <th>Repos</th>
+          <th>Interval</th>
+          <th>Last Sync</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Mirrors}}
+          <tr>
+            <td class="mono" style="font-weight:600;">{{.Name}}</td>
+            <td class="mono">{{.Host}}</td>
+            <td>{{.RepoCount}}</td>
+            <td class="mono">{{.Interval}}</td>
+            <td class="mono" style="font-size:0.82rem;">
+              {{if .HasLast}}
+                {{.TagsSynced}} synced, {{.TagsSkipped}} unchanged{{if .TagsPruned}}, {{.TagsPruned}} pruned{{end}}
+                {{if .Errors}}<span class="badge badge-warn" style="margin-left:6px;">{{len .Errors}} err</span>{{end}}
+              {{else}}
+                <span style="color:var(--muted);">Scheduled</span>
+              {{end}}
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
 
 <div class="card">
   <div class="snippet-label">Operational Probes</div>

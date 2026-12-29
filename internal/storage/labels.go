@@ -17,8 +17,9 @@ const (
 	LabelUpstreamID = "upstream_id"
 	LabelVisibility = "visibility"
 
-	OriginCached = "cached"
-	OriginHosted = "hosted"
+	OriginCached   = "cached"
+	OriginMirrored = "mirrored"
+	OriginHosted   = "hosted"
 
 	// InternalRepoPrefix marks Cairn-owned metadata repositories (such as
 	// cairn-internal/labels on S3/memory backends) that must not be exposed
@@ -197,6 +198,18 @@ func (c *CachedLabelStore) IsCached(repo string) bool {
 	cached := c.snapshot[repo][LabelOrigin] == OriginCached
 	c.mu.RUnlock()
 	return cached
+}
+
+// IsMirrored reports whether repo is currently labeled origin=mirrored.
+func (c *CachedLabelStore) IsMirrored(repo string) bool {
+	if c == nil {
+		return false
+	}
+	c.maybeRefresh()
+	c.mu.RLock()
+	mirrored := c.snapshot[repo][LabelOrigin] == OriginMirrored
+	c.mu.RUnlock()
+	return mirrored
 }
 
 // GetLabels implements [LabelStore].

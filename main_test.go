@@ -162,14 +162,14 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 		t.Fatalf("unexpected resolved S3 options: %+v", got.S3)
 	}
 
-	reg, _, _, _, _, _, closeBackends, err := openRegistry(got, cfg)
+	st, err := openRegistry(got, cfg)
 	if err != nil {
 		t.Fatalf("openRegistry(s3): %v", err)
 	}
-	if reg == nil {
+	if st.registry == nil {
 		t.Fatal("expected non-nil registry")
 	}
-	rd, ok := reg.(ociserver.Redirecter)
+	rd, ok := st.registry.(ociserver.Redirecter)
 	if !ok {
 		t.Fatal("expected wrapped S3 registry with upstreams to implement ociserver.Redirecter")
 	}
@@ -181,7 +181,7 @@ func TestResolveRuntimeSettingsS3(t *testing.T) {
 	if !redirected || !strings.Contains(target, "/cairn-blobs/registry/v1/blobs/sha256/") || !strings.Contains(target, "X-Amz-Signature=") {
 		t.Fatalf("unexpected local redirect: ok=%t target=%q", redirected, target)
 	}
-	if err := closeBackends(); err != nil {
+	if err := st.closeBackends(); err != nil {
 		t.Fatalf("closeBackends: %v", err)
 	}
 
@@ -277,16 +277,19 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		ExternalURL: "https://cairn.example.com",
 	}
 	cfg := config.Config{Version: 1}
-	reg, cat, man, labels, newCache, readyCheck, closeBackends, err := openRegistry(rt, cfg)
+	st, err := openRegistry(rt, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = closeBackends() }()
-	if readyCheck == nil || readyCheck(t.Context()) != nil {
+	defer func() { _ = st.closeBackends() }()
+	if st.readyCheck == nil || st.readyCheck(t.Context()) != nil {
 		t.Fatalf("expected working SQLite readyCheck")
 	}
+	if st.gc == nil {
+		t.Fatalf("expected SQLite backend to implement storage.GarbageCollector")
+	}
 
-	router, err := buildPackageRouter(cfg, rt, reg, cat, man, labels, newCache, nil)
+	router, err := buildPackageRouter(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, st.newCache, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +321,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		}
 	}
 
-	uiHandler, err := buildUIHandler(cfg, rt, reg, cat, man, labels, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}

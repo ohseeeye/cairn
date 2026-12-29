@@ -293,22 +293,26 @@ func (h *hostedRegistry) ResolveTag(ctx context.Context, repo, tag string) (oci.
 	return h.Registry.ResolveTag(ctx, repo, tag)
 }
 
+func (h *hostedRegistry) isWriteProtected(repo string) bool {
+	return IsInternalRepo(repo) || (h.labels != nil && h.labels.IsMirrored(repo))
+}
+
 func (h *hostedRegistry) PushBlob(ctx context.Context, repo string, desc oci.Descriptor, r io.Reader) (oci.Descriptor, error) {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return oci.Descriptor{}, oci.ErrDenied
 	}
 	return h.Registry.PushBlob(ctx, repo, desc, r)
 }
 
 func (h *hostedRegistry) PushBlobChunked(ctx context.Context, repo string, chunkSize int) (oci.BlobWriter, error) {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return nil, oci.ErrDenied
 	}
 	return h.Registry.PushBlobChunked(ctx, repo, chunkSize)
 }
 
 func (h *hostedRegistry) PushManifest(ctx context.Context, repo string, contents []byte, mediaType string, params *oci.PushManifestParameters) (oci.TaggedDescriptor, error) {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return oci.TaggedDescriptor{}, oci.ErrDenied
 	}
 	td, err := h.Registry.PushManifest(ctx, repo, contents, mediaType, params)
@@ -322,21 +326,21 @@ func (h *hostedRegistry) PushManifest(ctx context.Context, repo string, contents
 }
 
 func (h *hostedRegistry) DeleteBlob(ctx context.Context, repo string, digest oci.Digest) error {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return oci.ErrDenied
 	}
 	return h.Registry.DeleteBlob(ctx, repo, digest)
 }
 
 func (h *hostedRegistry) DeleteManifest(ctx context.Context, repo string, digest oci.Digest) error {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return oci.ErrDenied
 	}
 	return h.Registry.DeleteManifest(ctx, repo, digest)
 }
 
 func (h *hostedRegistry) DeleteTag(ctx context.Context, repo, name string) error {
-	if IsInternalRepo(repo) {
+	if h.isWriteProtected(repo) {
 		return oci.ErrDenied
 	}
 	return h.Registry.DeleteTag(ctx, repo, name)

@@ -89,7 +89,18 @@ func (cfg Config) Wrap(local oci.Registry, newCache CacheFactory) (oci.Registry,
 		}
 		routes = append(routes, route{patterns: append([]string(nil), u.Match...), registry: ocimiddleware.ReadOnly(cached)})
 	}
+	mirrored := make(map[string]bool)
+	if cfg.Mirrors != nil {
+		for _, m := range cfg.Mirrors.OCI {
+			for _, r := range m.Repos {
+				mirrored[r.EffectiveDst()] = true
+			}
+		}
+	}
 	return ocimiddleware.Selector(func(repo string) oci.Registry {
+		if mirrored[repo] {
+			return local
+		}
 		for _, route := range routes {
 			for _, pattern := range route.patterns {
 				if MatchRepository(pattern, repo) {

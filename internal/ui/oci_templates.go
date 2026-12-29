@@ -47,6 +47,7 @@ const ociReposContentHTML = `
             <td class="mono" style="font-weight:600;">
               <a href="{{.TagsURL}}">{{.Repo}}</a>
               {{if .IsPublic}}<span class="badge badge-pub" style="margin-left:6px;">Public</span>{{end}}
+              {{if .IsMirrored}}<span class="badge badge-mirror" style="margin-left:6px;">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
               {{if .IsCached}}<span class="badge badge-cache" style="margin-left:6px;">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
             </td>
             <td><span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span></td>
@@ -91,6 +92,7 @@ const ociTagsContentHTML = `
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
       <span class="badge badge-tag">{{len .Tags}} {{if eq (len .Tags) 1}}tag{{else}}tags{{end}}</span>
       {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
       {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
       {{range .UserLabels}}
         <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">

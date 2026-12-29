@@ -41,6 +41,7 @@ type ociRepoListRow struct {
 	TagsURL      string
 	ForgeURL     string
 	IsCached     bool
+	IsMirrored   bool
 	Upstream     string
 	IsPublic     bool
 }
@@ -77,6 +78,7 @@ type ociTagsPageData struct {
 	CanPush       bool
 	CanDelete     bool
 	IsCached      bool
+	IsMirrored    bool
 	Upstream      string
 	IsPublic      bool
 	UserLabels    []labelPill
@@ -237,6 +239,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				TagsURL:      "/" + summary.Name + "/tags/list",
 				ForgeURL:     forgeURL,
 				IsCached:     isCached,
+				IsMirrored:   h.isMirrored(summary.Name),
 				Upstream:     upstream,
 				IsPublic:     isPublic,
 			})
@@ -270,6 +273,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				TagsURL:     "/" + repoName + "/tags/list",
 				ForgeURL:    forgeURL,
 				IsCached:    isCached,
+				IsMirrored:  h.isMirrored(repoName),
 				Upstream:    upstream,
 				IsPublic:    isPublic,
 			})
@@ -443,6 +447,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 	}
 
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
+	isMirrored := h.isMirrored(repo)
 	data := ociTagsPageData{
 		basePageData:  h.baseData(r, p, repo+" · OCI", "oci"),
 		Repo:          repo,
@@ -452,9 +457,10 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		PullSnippet:   pullSnippet,
 		Tags:          userTags,
 		InternalTags:  internalTags,
-		CanPush:       h.opts.AllowManage && !isCached && p.Can(repo, auth.ActionPush),
-		CanDelete:     h.opts.AllowManage && !isCached && p.Can(repo, auth.ActionDelete),
+		CanPush:       h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionPush),
+		CanDelete:     h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionDelete),
 		IsCached:      isCached,
+		IsMirrored:    isMirrored,
 		Upstream:      upstream,
 		IsPublic:      isPublic,
 		UserLabels:    userLabels,

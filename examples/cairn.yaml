@@ -7,6 +7,12 @@ version: 1
 storage:
   sqlite:
     dir: /data
+  # Optional background garbage collection (enabled by default on SQLite).
+  # Reclaims unreachable/superseded manifests, unreferenced blobs, and stale uploads.
+  gc:
+    enabled: true
+    interval: 1h
+    grace_period: 1h
   # memory: {}
   # s3:
   #   bucket: my-cairn-registry
@@ -99,6 +105,23 @@ upstreams:
 
   # Unmatched repositories stay in local storage. Use match: ["**"] as a
   # final entry to cache all remaining repository names from one upstream.
+
+# Optional proactive scheduled OCI mirroring into local storage (independent of
+# lazy pull-through `upstreams`). Useful when you want to disable generic
+# pull-through and mirror only an explicit allowlist of upstream images/tags.
+# mirrors:
+#   oci:
+#     - name: dockerhub-bases
+#       host: registry-1.docker.io
+#       interval: 6h                 # default: 6h
+#       concurrency: 4               # default: 4
+#       include_referrers: false     # also mirror cosign signatures / SBOMs
+#       repos:
+#         - src: library/alpine
+#           dst: library/alpine      # optional rename (defaults to src)
+#           tags: ["3.21", "latest"] # exact tags or globs (empty = all tags)
+#           exclude_tags: ["*-rc*"]  # optional tag globs to skip
+#           prune: false             # delete local tags no longer matching upstream
 
 # Optional composable non-OCI package registries mounted under /pkg/<ecosystem>.
 # Hosted uploads always go to local storage; reads check local storage first

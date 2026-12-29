@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"gopkg.in/yaml.v3"
 )
 
@@ -30,6 +31,7 @@ type Config struct {
 	Auth      *AuthConfig     `yaml:"auth"`
 	UI        *UIConfig       `yaml:"ui"`
 	Upstreams []Upstream      `yaml:"upstreams"`
+	Mirrors   *MirrorsConfig  `yaml:"mirrors"`
 	Packages  *PackagesConfig `yaml:"packages"`
 }
 
@@ -39,6 +41,66 @@ type StorageConfig struct {
 	SQLite *SQLiteStorageConfig `yaml:"sqlite"`
 	Memory *MemoryStorageConfig `yaml:"memory"`
 	S3     *S3StorageConfig     `yaml:"s3"`
+	GC     *GCConfig            `yaml:"gc"`
+}
+
+// GCConfig configures background garbage collection for backends that implement
+// [storage.GarbageCollector]. Enabled by default (interval 1h, grace_period 1h).
+type GCConfig struct {
+	Enabled     *bool  `yaml:"enabled"`
+	Interval    string `yaml:"interval"`
+	GracePeriod string `yaml:"grace_period"`
+}
+
+// IsEnabled reports whether background garbage collection is enabled (default true).
+func (g *GCConfig) IsEnabled() bool {
+	if g == nil || g.Enabled == nil {
+		return true
+	}
+	return *g.Enabled
+}
+
+// ParsedInterval returns the configured GC interval, defaulting to [storage.DefaultGCInterval].
+func (g *GCConfig) ParsedInterval() (time.Duration, error) {
+	if g == nil || g.Interval == "" {
+		return storage.DefaultGCInterval, nil
+	}
+	d, err := time.ParseDuration(g.Interval)
+	if err != nil {
+		return 0, fmt.Errorf("invalid interval %q: %w", g.Interval, err)
+	}
+	if d <= 0 {
+		return 0, errors.New("interval must be positive")
+	}
+	return d, nil
+}
+
+// ParsedGracePeriod returns the configured GC grace period, defaulting to [storage.DefaultGCGracePeriod].
+func (g *GCConfig) ParsedGracePeriod() (time.Duration, error) {
+	if g == nil || g.GracePeriod == "" {
+		return storage.DefaultGCGracePeriod, nil
+	}
+	d, err := time.ParseDuration(g.GracePeriod)
+	if err != nil {
+		return 0, fmt.Errorf("invalid grace_period %q: %w", g.GracePeriod, err)
+	}
+	if d < 0 {
+		return 0, errors.New("grace_period must not be negative")
+	}
+	return d, nil
+}
+
+func (g *GCConfig) Validate() error {
+	if g == nil {
+		return nil
+	}
+	if _, err := g.ParsedInterval(); err != nil {
+		return err
+	}
+	if _, err := g.ParsedGracePeriod(); err != nil {
+		return err
+	}
+	return nil
 }
 
 type SQLiteStorageConfig struct {
@@ -118,6 +180,7 @@ func Load(filename string) (Config, error) {
 		}
 	}
 	cfg.Packages.resolvePaths(baseDir)
+	cfg.Mirrors.resolvePaths(baseDir)
 	return cfg, nil
 }
 
@@ -163,6 +226,11 @@ func (cfg Config) Validate() error {
 	if cfg.Packages != nil {
 		if err := cfg.Packages.Validate(); err != nil {
 			return fmt.Errorf("packages: %w", err)
+		}
+	}
+	if cfg.Mirrors != nil {
+		if err := cfg.Mirrors.Validate(); err != nil {
+			return fmt.Errorf("mirrors: %w", err)
 		}
 	}
 	names := make(map[string]bool)
@@ -211,6 +279,11 @@ func (s StorageConfig) Validate() error {
 	if s.S3 != nil {
 		if err := s.S3.Validate(); err != nil {
 			return fmt.Errorf("s3: %w", err)
+		}
+	}
+	if s.GC != nil {
+		if err := s.GC.Validate(); err != nil {
+			return fmt.Errorf("gc: %w", err)
 		}
 	}
 	return nil

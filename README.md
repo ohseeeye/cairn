@@ -121,6 +121,10 @@ defaults to `sqlite` at `./data`):
 storage:
   sqlite:
     dir: /data
+  gc:                    # optional; enabled by default on SQLite
+    enabled: true
+    interval: 1h         # cadence between background sweeps
+    grace_period: 1h     # protects in-flight uploads and recently pushed manifests
   # or:
   # memory: {}
   # or:
@@ -304,6 +308,38 @@ Optional per-upstream fields:
 | `insecure` | `false` | Use plain HTTP for the upstream (useful for local testing) |
 | `cache_tags` | `false` | Cache tag assignments indefinitely |
 | `fallback_tags_on_error` | `false` | Fall back to saved tag assignments on upstream network errors |
+
+### Proactive OCI Mirroring (`mirrors.oci`)
+
+When you want to **disable generic pull-through** and proactively mirror only
+specific upstream images and tags into local storage on a schedule, configure
+`mirrors.oci`:
+
+```yaml
+mirrors:
+  oci:
+    - name: dockerhub-bases
+      host: registry-1.docker.io
+      interval: 6h                 # default: 6h
+      concurrency: 4               # default: 4
+      include_referrers: false     # also mirror cosign signatures / SBOMs
+      repos:
+        - src: library/alpine
+          dst: library/alpine      # optional rename (defaults to src)
+          tags: ["3.21", "latest"] # exact tags or globs like "3.2*" (empty = all tags)
+          exclude_tags: ["*-rc*"]
+          prune: false             # remove local tags no longer matching upstream
+```
+
+Each sync checks upstream tag digests via `HEAD` first and skips unchanged tags
+with zero blob transfers. Mirrored destinations take precedence over broader
+pull-through `upstreams` rules (so `src: library/alpine` keeps its original name
+even alongside `match: ["library/**"]`). Mirrored repositories are stamped
+`origin=mirrored` and `upstream=<name>` (shown with a `mirrored` badge in the UI
+and live sync stats on `/status`), are read-only to external pushes, and refuse
+to overwrite existing hosted repositories. When a floating tag updates or
+`prune: true` removes an old tag, Cairn's background GC reclaims the superseded
+layers automatically.
 
 ### Package registries (`packages`)
 
