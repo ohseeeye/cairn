@@ -3,10 +3,6 @@ package maven
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -83,24 +79,7 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 		if existing, ok := findCachedLayer(ctx, u.Cache, repo, pp.version, pp.filename); ok {
 			return existing, nil
 		}
-		targetURL := u.URL + "/" + pp.rawRel
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		resp, err := u.Client.Do(req)
-		if err != nil {
-			return oci.Descriptor{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return oci.Descriptor{}, packages.ErrUpstreamNotFound
-		}
-		if resp.StatusCode != http.StatusOK {
-			return oci.Descriptor{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-		}
-
-		streamed, err := packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
+		streamed, err := packages.StreamUpstreamBlob(ctx, u, u.URL+"/"+pp.rawRel, repo, packages.StreamOptions{
 			MaxBytes:      maxArtifactBytes,
 			MediaType:     layerMediaType(pp.filename),
 			ComputeMD5:    true,
@@ -134,17 +113,8 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 }
 
 func findCachedLayer(ctx context.Context, reg oci.Registry, repo, version, filename string) (oci.Descriptor, bool) {
-	mr, err := reg.GetTag(ctx, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeTag(version))
 	if err != nil {
-		return oci.Descriptor{}, false
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, false
-	}
-	var m oci.IndexOrManifest
-	if json.Unmarshal(raw, &m) != nil {
 		return oci.Descriptor{}, false
 	}
 	for _, l := range m.Layers {
@@ -174,36 +144,9 @@ func checksumForDescriptor(desc oci.Descriptor, algo string) string {
 }
 
 func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return nil, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("upstream response from %s exceeds %d bytes", targetURL, maxBytes)
-	}
-	return data, nil
+	return packages.FetchUpstreamBytes(ctx, u, targetURL, maxBytes, "")
 }
 
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, kind, subject string, err error) {
-	if errors.Is(err, packages.ErrUpstreamNotFound) {
-		http.NotFound(w, r)
-		return
-	}
-	h.deps.Logger.WarnContext(r.Context(), "maven: upstream fetch failed", "upstream", upstreamName, "kind", kind, "subject", subject, "error", err)
-	http.Error(w, "upstream repository error", http.StatusBadGateway)
+	packages.WriteUpstreamError(w, r, h.deps.Logger, "maven", upstreamName, kind, subject, err, nil)
 }

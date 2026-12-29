@@ -189,12 +189,11 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	renderTemplate(w, r, packageDetailTmpl, detail)
 }
 
-func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseURL string) (packageDetailData, error) {
-	_, ecoLabel, displayName := classifyRepository(repo, nil, nil)
+func (h *handler) listCachedVersionTags(ctx context.Context, repo string) ([]string, error) {
 	var tags []string
 	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
 		if err != nil {
-			return packageDetailData{}, err
+			return nil, err
 		}
 		if tag == "_index" || tag == "_refs" {
 			continue
@@ -202,9 +201,18 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 		tags = append(tags, tag)
 	}
 	if len(tags) == 0 {
-		return packageDetailData{}, oci.ErrNameUnknown
+		return nil, oci.ErrNameUnknown
 	}
 	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
+	return tags, nil
+}
+
+func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseURL string) (packageDetailData, error) {
+	_, ecoLabel, displayName := classifyRepository(repo, nil, nil)
+	tags, err := h.listCachedVersionTags(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
 
 	rows := make([]versionRow, 0, len(tags))
 	latest := packages.DecodeTag(tags[0])
@@ -261,17 +269,11 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 }
 
 func (h *handler) readIndexConfig(ctx context.Context, repo string) ([]byte, error) {
-	mr, err := h.scopedReg.GetTag(ctx, repo, "_index")
+	m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.DefaultIndexTag)
 	if err != nil {
 		return nil, err
 	}
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &m); err != nil || m.Config == nil {
+	if m.Config == nil {
 		return nil, oci.ErrManifestInvalid
 	}
 	br, err := h.scopedReg.GetBlob(ctx, repo, m.Config.Digest)
@@ -301,13 +303,8 @@ func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packa
 	latest := versions[0]
 
 	// Read latest manifest annotations for exact module path (handles uppercase paths).
-	if mr, err := h.scopedReg.GetTag(ctx, repo, packages.EncodeTag(latest)); err == nil {
-		raw, _ := io.ReadAll(mr)
-		_ = mr.Close()
-		var m oci.IndexOrManifest
-		if json.Unmarshal(raw, &m) == nil && m.Annotations[gomod.AnnotationModule] != "" {
-			modPath = m.Annotations[gomod.AnnotationModule]
-		}
+	if m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.EncodeTag(latest)); err == nil && m.Annotations[gomod.AnnotationModule] != "" {
+		modPath = m.Annotations[gomod.AnnotationModule]
 	}
 
 	escMod, err := module.EscapePath(modPath)
@@ -855,20 +852,10 @@ func (h *handler) loadMavenDetail(ctx context.Context, repo, baseURL string) (pa
 
 func (h *handler) loadCachedMavenDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
 	groupID, artifactID, _ := maven.CoordinateFromRepo(repo)
-	var tags []string
-	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
-		if err != nil {
-			return packageDetailData{}, err
-		}
-		if tag == "_index" || tag == "_refs" {
-			continue
-		}
-		tags = append(tags, tag)
+	tags, err := h.listCachedVersionTags(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
 	}
-	if len(tags) == 0 {
-		return packageDetailData{}, oci.ErrNameUnknown
-	}
-	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
 
 	latest := packages.DecodeTag(tags[0])
 	var (
@@ -879,17 +866,8 @@ func (h *handler) loadCachedMavenDetail(ctx context.Context, repo, baseURL strin
 	)
 	for ti, tag := range tags {
 		ver := packages.DecodeTag(tag)
-		mr, err := h.scopedReg.GetTag(ctx, repo, tag)
+		m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, tag)
 		if err != nil {
-			continue
-		}
-		mRaw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-		_ = mr.Close()
-		if readErr != nil {
-			continue
-		}
-		var m oci.IndexOrManifest
-		if json.Unmarshal(mRaw, &m) != nil {
 			continue
 		}
 		if g := m.Annotations[maven.AnnotationGroupID]; g != "" {
@@ -1054,20 +1032,10 @@ func (h *handler) loadRubyGemsDetail(ctx context.Context, repo, baseURL string) 
 
 func (h *handler) loadCachedRubyGemsDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
 	gemName, _ := rubygems.GemFromRepo(repo)
-	var tags []string
-	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
-		if err != nil {
-			return packageDetailData{}, err
-		}
-		if tag == "_index" || tag == "_refs" {
-			continue
-		}
-		tags = append(tags, tag)
+	tags, err := h.listCachedVersionTags(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
 	}
-	if len(tags) == 0 {
-		return packageDetailData{}, oci.ErrNameUnknown
-	}
-	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
 
 	latest := packages.DecodeTag(tags[0])
 	var (
@@ -1078,17 +1046,8 @@ func (h *handler) loadCachedRubyGemsDetail(ctx context.Context, repo, baseURL st
 	)
 	for ti, tag := range tags {
 		ver := packages.DecodeTag(tag)
-		mr, err := h.scopedReg.GetTag(ctx, repo, tag)
+		m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, tag)
 		if err != nil {
-			continue
-		}
-		mRaw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-		_ = mr.Close()
-		if readErr != nil {
-			continue
-		}
-		var m oci.IndexOrManifest
-		if json.Unmarshal(mRaw, &m) != nil {
 			continue
 		}
 		if n := m.Annotations[rubygems.AnnotationGem]; n != "" {

@@ -125,6 +125,36 @@ func MatchUpstream(upstreams []*Upstream, name string) *Upstream {
 	return nil
 }
 
+// MatchUpstreamFold matches name case-insensitively against upstreams (for
+// ecosystems such as NuGet where patterns like "MyCorp.*" match "mycorp.*").
+func MatchUpstreamFold(upstreams []*Upstream, name string) *Upstream {
+	lower := strings.ToLower(name)
+	for _, u := range upstreams {
+		if u == nil {
+			continue
+		}
+		excluded := false
+		for _, pat := range u.Exclude {
+			if config.MatchRepository(strings.ToLower(pat), lower) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		if len(u.Match) == 0 {
+			return u
+		}
+		for _, pat := range u.Match {
+			if config.MatchRepository(strings.ToLower(pat), lower) {
+				return u
+			}
+		}
+	}
+	return nil
+}
+
 type authTransport struct {
 	base     http.RoundTripper
 	host     string

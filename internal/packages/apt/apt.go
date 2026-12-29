@@ -27,14 +27,12 @@ import (
 	"mime"
 	"net/http"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -213,14 +211,7 @@ func (h *handler) handlePublicKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "APT signing key is not configured", http.StatusNotFound)
 		return
 	}
-	pub := h.signer.PublicKeyArmor()
-	w.Header().Set("Content-Type", "application/pgp-keys")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.Header().Set("Content-Length", strconv.Itoa(len(pub)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(pub)
-	}
+	packages.WriteBytes(w, r, "application/pgp-keys", "public, max-age=3600", h.signer.PublicKeyArmor())
 }
 
 func (h *handler) handleDists(w http.ResponseWriter, r *http.Request, sub string) {
@@ -255,25 +246,22 @@ func (h *handler) handleDists(w http.ResponseWriter, r *http.Request, sub string
 		return
 	}
 
-	br, err := h.deps.Registry.GetBlob(r.Context(), distRepo, entry.Digest)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer br.Close()
-
 	ct := "text/plain; charset=utf-8"
 	if strings.HasSuffix(relFile, ".gz") {
 		ct = "application/gzip"
 	} else if strings.HasSuffix(relFile, ".gpg") {
 		ct = "application/pgp-signature"
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, br)
+	served, err := packages.ServeBlob(w, r, h.deps.Registry, distRepo, oci.Descriptor{
+		Digest: entry.Digest,
+		Size:   entry.Size,
+	}, packages.ServeBlobOptions{
+		ContentType:  ct,
+		CacheControl: "no-cache",
+		SkipRedirect: true,
+	})
+	if err != nil || !served {
+		http.NotFound(w, r)
 	}
 }
 
@@ -429,23 +417,6 @@ func (h *handler) handlePoolDownload(w http.ResponseWriter, r *http.Request, pkg
 		return
 	}
 
-	if rd, ok := h.deps.Registry.(ociserver.Redirecter); ok {
-		desc := oci.Descriptor{MediaType: mediaType, Digest: digest, Size: size}
-		if redirected, target, err := rd.Redirect(r, desc, pkgRepo); err == nil && redirected && target != "" {
-			w.Header().Set("Location", target)
-			w.Header().Set("Cache-Control", "private, max-age=60")
-			w.WriteHeader(http.StatusTemporaryRedirect)
-			return
-		}
-	}
-
-	br, err := h.deps.Registry.GetBlob(r.Context(), pkgRepo, digest)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer br.Close()
-
 	ct := "application/octet-stream"
 	switch {
 	case strings.HasSuffix(filename, ".deb"):
@@ -453,12 +424,17 @@ func (h *handler) handlePoolDownload(w http.ResponseWriter, r *http.Request, pkg
 	case strings.HasSuffix(filename, ".dsc"):
 		ct = "text/plain; charset=utf-8"
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, br)
+	served, err := packages.ServeBlob(w, r, h.deps.Registry, pkgRepo, oci.Descriptor{
+		MediaType: mediaType,
+		Digest:    digest,
+		Size:      size,
+	}, packages.ServeBlobOptions{
+		ContentType:          ct,
+		CacheControl:         "public, max-age=31536000, immutable",
+		RedirectCacheControl: "private, max-age=60",
+	})
+	if err != nil || !served {
+		http.NotFound(w, r)
 	}
 }
 
@@ -559,30 +535,17 @@ func (h *handler) handleDebUpload(w http.ResponseWriter, r *http.Request, dist, 
 		http.Error(w, "failed to store package metadata", http.StatusInternalServerError)
 		return
 	}
-	relManifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{debDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":       ctrl.Package,
-			"org.opencontainers.image.version":     ctrl.Version,
-			"org.opencontainers.image.description": firstLine(ctrl.Description),
-			AnnotationPackage:                      ctrl.Package,
-			AnnotationVersion:                      ctrl.Version,
-			AnnotationArch:                         ctrl.Architecture,
-			AnnotationDist:                         dist,
-			AnnotationComponent:                    comp,
-		},
-	}
-	relBytes, err := json.Marshal(relManifest)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
 	tag := EncodeAPTTag(ctrl.Version + "-" + ctrl.Architecture)
-	if _, err := h.deps.Registry.PushManifest(r.Context(), pkgRepo, relBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{tag}}); err != nil {
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, pkgRepo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{debDesc}, map[string]string{
+		"org.opencontainers.image.title":       ctrl.Package,
+		"org.opencontainers.image.version":     ctrl.Version,
+		"org.opencontainers.image.description": firstLine(ctrl.Description),
+		AnnotationPackage:                      ctrl.Package,
+		AnnotationVersion:                      ctrl.Version,
+		AnnotationArch:                         ctrl.Architecture,
+		AnnotationDist:                         dist,
+		AnnotationComponent:                    comp,
+	}, ""); err != nil {
 		http.Error(w, "failed to store package manifest", http.StatusInternalServerError)
 		return
 	}
@@ -1119,28 +1082,16 @@ func (h *handler) publishSourceRelease(
 			},
 		})
 	}
-	relManifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        layers,
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   dsc.Source,
-			"org.opencontainers.image.version": dsc.Version,
-			AnnotationPackage:                  dsc.Source,
-			AnnotationVersion:                  dsc.Version,
-			AnnotationArch:                     "source",
-			AnnotationDist:                     dist,
-			AnnotationComponent:                comp,
-		},
-	}
-	relBytes, err := json.Marshal(relManifest)
-	if err != nil {
-		return err
-	}
 	tag := EncodeAPTTag(dsc.Version + "-source")
-	if _, err := h.deps.Registry.PushManifest(ctx, pkgRepo, relBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{tag}}); err != nil {
+	if _, err := packages.PushImageManifest(ctx, h.deps.Registry, pkgRepo, tag, ArtifactType, &cfgDesc, layers, map[string]string{
+		"org.opencontainers.image.title":   dsc.Source,
+		"org.opencontainers.image.version": dsc.Version,
+		AnnotationPackage:                  dsc.Source,
+		AnnotationVersion:                  dsc.Version,
+		AnnotationArch:                     "source",
+		AnnotationDist:                     dist,
+		AnnotationComponent:                comp,
+	}, ""); err != nil {
 		return err
 	}
 
@@ -1264,129 +1215,42 @@ func (h *handler) handleSourceDelete(w http.ResponseWriter, r *http.Request, dis
 }
 
 func (h *handler) loadPackageIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", errors.New("corrupt apt package _index manifest")
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	raw, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx PackageIndex
-	if err := json.Unmarshal(raw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updatePackageIndex(ctx context.Context, repo, pkgName string, mutate func(*PackageIndex) error) error {
-	for range maxCASRetries {
-		idx, curDigest, err := h.loadPackageIndex(ctx, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &PackageIndex{Name: pkgName}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		raw, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, raw)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationPackage:                idx.Name,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if idx.Latest != "" {
-			ann["org.opencontainers.image.version"] = idx.Latest
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if curDigest != "" {
-			params.IfMatch = strconv.Quote(curDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if curDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to apt package index")
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[PackageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *PackageIndex { return &PackageIndex{Name: pkgName} },
+		Annotate: func(idx *PackageIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationPackage:                idx.Name,
+			}
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if idx.Latest != "" {
+				ann["org.opencontainers.image.version"] = idx.Latest
+			}
+			return ann
+		},
+	}, mutate)
 }
 
 func (h *handler) loadDistIndex(ctx context.Context, distRepo string) (*DistIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, distRepo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[DistIndex](ctx, h.deps.Registry, distRepo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", errors.New("corrupt apt dist _index manifest")
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, distRepo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	raw, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx DistIndex
-	if err := json.Unmarshal(raw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateDistIndex(ctx context.Context, dist string, mutate func(*DistIndex) error) error {
@@ -1399,105 +1263,73 @@ func (h *handler) updateDistIndexNoRebuild(ctx context.Context, dist string, mut
 
 func (h *handler) updateDistIndexInternal(ctx context.Context, dist string, rebuild bool, mutate func(*DistIndex) error) error {
 	distRepo := RepoForDist(dist)
-	for range maxCASRetries {
-		idx, curDigest, err := h.loadDistIndex(ctx, distRepo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &DistIndex{Dist: dist}
-		}
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[DistIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *DistIndex { return &DistIndex{Dist: dist} },
+		Layers: func(idx *DistIndex) []oci.Descriptor {
+			seenLayer := make(map[oci.Digest]bool)
+			layers := make([]oci.Descriptor, 0, len(idx.Files)+len(idx.StagedSourceFiles))
+			for _, f := range idx.Files {
+				if !seenLayer[f.Digest] {
+					seenLayer[f.Digest] = true
+					layers = append(layers, oci.Descriptor{
+						MediaType:   MediaTypeIndexFile,
+						Digest:      f.Digest,
+						Size:        f.Size,
+						Annotations: map[string]string{"org.opencontainers.image.title": f.Path},
+					})
+				}
+			}
+			for _, sf := range idx.StagedSourceFiles {
+				if !seenLayer[sf.Digest] {
+					seenLayer[sf.Digest] = true
+					layers = append(layers, oci.Descriptor{
+						MediaType: MediaTypeSourceFile,
+						Digest:    sf.Digest,
+						Size:      sf.Size,
+					})
+				}
+			}
+			return layers
+		},
+		Annotate: func(*DistIndex) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+			}
+		},
+	}, func(idx *DistIndex) error {
 		if err := mutate(idx); err != nil {
 			return err
 		}
-
-		if rebuild {
-			rendered, err := renderDistIndexes(idx, h.origin, h.label, h.signer)
+		if !rebuild {
+			return nil
+		}
+		rendered, err := renderDistIndexes(idx, h.origin, h.label, h.signer)
+		if err != nil {
+			return err
+		}
+		filesMap := make(map[string]GeneratedIndexFile, len(rendered))
+		for _, rf := range rendered {
+			desc, err := packages.PushBytesBlob(ctx, h.deps.Registry, distRepo, MediaTypeIndexFile, rf.Data)
 			if err != nil {
 				return err
 			}
-			filesMap := make(map[string]GeneratedIndexFile, len(rendered))
-			for _, rf := range rendered {
-				desc, err := packages.PushBytesBlob(ctx, h.deps.Registry, distRepo, MediaTypeIndexFile, rf.Data)
-				if err != nil {
-					return err
-				}
-				filesMap[rf.RelPath] = GeneratedIndexFile{
-					Path:   rf.RelPath,
-					Digest: desc.Digest,
-					Size:   int64(len(rf.Data)),
-					SHA256: rf.SHA256,
-					SHA1:   rf.SHA1,
-					MD5:    rf.MD5,
-				}
-			}
-			idx.Files = filesMap
-		}
-
-		cfgBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, distRepo, MediaTypeIndex, cfgBytes)
-		if err != nil {
-			return err
-		}
-
-		seenLayer := make(map[oci.Digest]bool)
-		layers := make([]oci.Descriptor, 0, len(idx.Files)+len(idx.StagedSourceFiles))
-		for _, f := range idx.Files {
-			if !seenLayer[f.Digest] {
-				seenLayer[f.Digest] = true
-				layers = append(layers, oci.Descriptor{
-					MediaType: MediaTypeIndexFile,
-					Digest:    f.Digest,
-					Size:      f.Size,
-					Annotations: map[string]string{
-						"org.opencontainers.image.title": f.Path,
-					},
-				})
+			filesMap[rf.RelPath] = GeneratedIndexFile{
+				Path:   rf.RelPath,
+				Digest: desc.Digest,
+				Size:   int64(len(rf.Data)),
+				SHA256: rf.SHA256,
+				SHA1:   rf.SHA1,
+				MD5:    rf.MD5,
 			}
 		}
-		for _, sf := range idx.StagedSourceFiles {
-			if !seenLayer[sf.Digest] {
-				seenLayer[sf.Digest] = true
-				layers = append(layers, oci.Descriptor{
-					MediaType: MediaTypeSourceFile,
-					Digest:    sf.Digest,
-					Size:      sf.Size,
-				})
-			}
-		}
-
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactTypeDist,
-			Config:        &cfgDesc,
-			Layers:        layers,
-			Annotations: map[string]string{
-				"org.opencontainers.image.title": dist,
-				AnnotationDist:                   dist,
-			},
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if curDigest != "" {
-			params.IfMatch = strconv.Quote(curDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, distRepo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if curDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to apt distribution index")
+		idx.Files = filesMap
+		return nil
+	})
 }
 
 func firstLine(s string) string {

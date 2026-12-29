@@ -30,7 +30,7 @@ type Options struct {
 	GitHandler http.Handler
 
 	// UIHandler, when non-nil, serves remaining non-/v2, non-/pkg HTTP requests
-	// (for example Cairn's web UI and ociui).
+	// (Cairn's unified forge web UI and OCI explorer).
 	UIHandler http.Handler
 
 	// ReadyCheck, when non-nil, is invoked by GET/HEAD /readyz to verify storage

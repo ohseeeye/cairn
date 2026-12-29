@@ -135,7 +135,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bo
 	fs.StringVar(&f.dataDir, "data", config.DefaultDataDir, "SQLite metadata and blob storage directory")
 	fs.StringVar(&f.listen, "listen", config.DefaultHTTPListen, "listen address (host:port)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", config.DefaultShutdownTimeout, "time to let active requests finish")
-	fs.BoolVar(&f.uiEnabled, "ui", true, "serve the embedded ociui web interface alongside /v2")
+	fs.BoolVar(&f.uiEnabled, "ui", true, "serve Cairn's web UI alongside /v2")
 	fs.BoolVar(&f.uiAllowManage, "ui-allow-manage", true, "enable tag/manifest management actions in the web UI")
 	if err := fs.Parse(args); err != nil {
 		return serveFlags{}, nil, err
@@ -370,93 +370,45 @@ func buildPackageRouter(
 		genericCfg = cfg.Packages.Generic
 		aptCfg = cfg.Packages.APT
 	}
-	if goCfg.IsEnabled() {
-		var goUpstreams []*packages.Upstream
-		if goCfg != nil && len(goCfg.Upstreams) > 0 {
-			var err error
-			goUpstreams, err = packages.OpenUpstreams(gomod.ModuleName, goCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, gomod.NewWithOptions(&gomod.Options{Upstreams: goUpstreams}))
+	ecoSpecs := []struct {
+		name  string
+		cfg   *config.PackageEcosystemConfig
+		build func([]*packages.Upstream) packages.Module
+	}{
+		{gomod.ModuleName, goCfg, func(u []*packages.Upstream) packages.Module {
+			return gomod.NewWithOptions(&gomod.Options{Upstreams: u})
+		}},
+		{npm.ModuleName, npmCfg, func(u []*packages.Upstream) packages.Module { return npm.NewWithOptions(&npm.Options{Upstreams: u}) }},
+		{pypi.ModuleName, pypiCfg, func(u []*packages.Upstream) packages.Module { return pypi.NewWithOptions(&pypi.Options{Upstreams: u}) }},
+		{cargo.ModuleName, cargoCfg, func(u []*packages.Upstream) packages.Module {
+			return cargo.NewWithOptions(&cargo.Options{Upstreams: u})
+		}},
+		{nuget.ModuleName, nugetCfg, func(u []*packages.Upstream) packages.Module {
+			return nuget.NewWithOptions(&nuget.Options{Upstreams: u})
+		}},
+		{composer.ModuleName, composerCfg, func(u []*packages.Upstream) packages.Module {
+			return composer.NewWithOptions(&composer.Options{Upstreams: u})
+		}},
+		{maven.ModuleName, mavenCfg, func(u []*packages.Upstream) packages.Module {
+			return maven.NewWithOptions(&maven.Options{Upstreams: u})
+		}},
+		{rubygems.ModuleName, rubygemsCfg, func(u []*packages.Upstream) packages.Module {
+			return rubygems.NewWithOptions(&rubygems.Options{Upstreams: u})
+		}},
 	}
-	if npmCfg.IsEnabled() {
-		var npmUpstreams []*packages.Upstream
-		if npmCfg != nil && len(npmCfg.Upstreams) > 0 {
+	for _, spec := range ecoSpecs {
+		if !spec.cfg.IsEnabled() {
+			continue
+		}
+		var upstreams []*packages.Upstream
+		if spec.cfg != nil && len(spec.cfg.Upstreams) > 0 {
 			var err error
-			npmUpstreams, err = packages.OpenUpstreams(npm.ModuleName, npmCfg.Upstreams, newCache)
+			upstreams, err = packages.OpenUpstreams(spec.name, spec.cfg.Upstreams, newCache)
 			if err != nil {
 				return nil, err
 			}
 		}
-		modules = append(modules, npm.NewWithOptions(&npm.Options{Upstreams: npmUpstreams}))
-	}
-	if pypiCfg.IsEnabled() {
-		var pypiUpstreams []*packages.Upstream
-		if pypiCfg != nil && len(pypiCfg.Upstreams) > 0 {
-			var err error
-			pypiUpstreams, err = packages.OpenUpstreams(pypi.ModuleName, pypiCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, pypi.NewWithOptions(&pypi.Options{Upstreams: pypiUpstreams}))
-	}
-	if cargoCfg.IsEnabled() {
-		var cargoUpstreams []*packages.Upstream
-		if cargoCfg != nil && len(cargoCfg.Upstreams) > 0 {
-			var err error
-			cargoUpstreams, err = packages.OpenUpstreams(cargo.ModuleName, cargoCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, cargo.NewWithOptions(&cargo.Options{Upstreams: cargoUpstreams}))
-	}
-	if nugetCfg.IsEnabled() {
-		var nugetUpstreams []*packages.Upstream
-		if nugetCfg != nil && len(nugetCfg.Upstreams) > 0 {
-			var err error
-			nugetUpstreams, err = packages.OpenUpstreams(nuget.ModuleName, nugetCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, nuget.NewWithOptions(&nuget.Options{Upstreams: nugetUpstreams}))
-	}
-	if composerCfg.IsEnabled() {
-		var composerUpstreams []*packages.Upstream
-		if composerCfg != nil && len(composerCfg.Upstreams) > 0 {
-			var err error
-			composerUpstreams, err = packages.OpenUpstreams(composer.ModuleName, composerCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, composer.NewWithOptions(&composer.Options{Upstreams: composerUpstreams}))
-	}
-	if mavenCfg.IsEnabled() {
-		var mavenUpstreams []*packages.Upstream
-		if mavenCfg != nil && len(mavenCfg.Upstreams) > 0 {
-			var err error
-			mavenUpstreams, err = packages.OpenUpstreams(maven.ModuleName, mavenCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, maven.NewWithOptions(&maven.Options{Upstreams: mavenUpstreams}))
-	}
-	if rubygemsCfg.IsEnabled() {
-		var rubygemsUpstreams []*packages.Upstream
-		if rubygemsCfg != nil && len(rubygemsCfg.Upstreams) > 0 {
-			var err error
-			rubygemsUpstreams, err = packages.OpenUpstreams(rubygems.ModuleName, rubygemsCfg.Upstreams, newCache)
-			if err != nil {
-				return nil, err
-			}
-		}
-		modules = append(modules, rubygems.NewWithOptions(&rubygems.Options{Upstreams: rubygemsUpstreams}))
+		modules = append(modules, spec.build(upstreams))
 	}
 	if genericCfg.IsEnabled() {
 		modules = append(modules, generic.New())

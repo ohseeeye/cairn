@@ -34,7 +34,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -425,19 +424,7 @@ func (h *handler) handleConfigJSON(w http.ResponseWriter, r *http.Request) {
 		"api":           baseURL + h.deps.MountPrefix,
 		"auth-required": authRequired,
 	}
-	body, err := json.Marshal(doc)
-	if err != nil {
-		writeCargoError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteJSON(w, r, doc, "no-cache")
 }
 
 func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
@@ -567,22 +554,7 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		ann["org.opencontainers.image.description"] = meta.Description
 	}
 
-	verManifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{crateDesc},
-		Annotations:   ann,
-	}
-	verManifestBytes, err := json.Marshal(verManifest)
-	if err != nil {
-		writeCargoError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	if _, err := h.deps.Registry.PushManifest(r.Context(), repo, verManifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	}); err != nil {
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{crateDesc}, ann, ""); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "cargo: push version manifest", "repo", repo, "version", meta.Vers, "error", err)
 		writeCargoError(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -739,19 +711,14 @@ func (h *handler) handleSparseIndex(w http.ResponseWriter, r *http.Request, idxR
 func writeSparseIndexBody(w http.ResponseWriter, r *http.Request, body []byte) {
 	sum := sha256.Sum256(body)
 	etag := strconv.Quote(hex.EncodeToString(sum[:]))
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("ETag", etag)
 	if r.Header.Get("If-None-Match") == etag {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(body)
+	packages.WriteBytes(w, r, "text/plain; charset=utf-8", "no-cache", body)
 }
 
 func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateName, version string) {
@@ -794,40 +761,19 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 }
 
 func (h *handler) serveCrateBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, cksum string) {
-	w.Header().Set("Cache-Control", "public, immutable, max-age=31536000")
-	if cksum != "" {
-		w.Header().Set("ETag", strconv.Quote(cksum))
-	}
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		redirected, location, err := rd.Redirect(r, desc, repo)
-		if err == nil && redirected && location != "" {
-			http.Redirect(w, r, location, http.StatusTemporaryRedirect)
-			return
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
+	served, err := packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  "application/octet-stream",
+		CacheControl: "public, immutable, max-age=31536000",
+		ETag:         cksum,
+	})
 	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			writeCargoError(w, http.StatusNotFound, "crate not found")
-			return
-		}
 		h.deps.Logger.ErrorContext(r.Context(), "cargo: get crate blob", "repo", repo, "digest", desc.Digest, "error", err)
 		writeCargoError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	if size := br.Descriptor().Size; size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	} else if desc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+	if !served {
+		writeCargoError(w, http.StatusNotFound, "crate not found")
 	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.Copy(w, br)
 }
 
 func (h *handler) handleYank(w http.ResponseWriter, r *http.Request, crateName, version string, yanked bool) {
@@ -960,93 +906,32 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*crateIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[crateIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt cargo _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx crateIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, crateName string, mutate func(*crateIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &crateIndex{Name: crateName}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationCrate:                  idx.Name,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if idx.MaxVersion != "" {
-			ann["org.opencontainers.image.version"] = idx.MaxVersion
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to cargo crate index")
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[crateIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *crateIndex { return &crateIndex{Name: crateName} },
+		Annotate: func(idx *crateIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationCrate:                  idx.Name,
+			}
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if idx.MaxVersion != "" {
+				ann["org.opencontainers.image.version"] = idx.MaxVersion
+			}
+			return ann
+		},
+	}, mutate)
 }

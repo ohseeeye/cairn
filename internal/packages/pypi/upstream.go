@@ -2,8 +2,6 @@ package pypi
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +16,6 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 const upstreamAcceptHeader = simpleJSONMediaType + ", " + simpleHTMLMediaType + ";q=0.9, text/html;q=0.8"
@@ -28,12 +25,7 @@ func fileCacheMapKey(upstreamName, norm, filename string) string {
 }
 
 func fileCacheTag(filename string) string {
-	encoded := packages.EncodeTag(filename)
-	if ociref.IsValidTag(encoded) && len(encoded) <= 128 {
-		return encoded
-	}
-	sum := sha256.Sum256([]byte(filename))
-	return "pkg-" + hex.EncodeToString(sum[:16])
+	return packages.EncodeCacheTag("pkg", filename)
 }
 
 func (h *handler) fetchUpstreamSimpleProject(ctx context.Context, u *packages.Upstream, norm string) (*simpleProject, error) {
@@ -136,21 +128,12 @@ func (h *handler) handleUpstreamDownload(w http.ResponseWriter, r *http.Request,
 }
 
 func loadCachedFileDesc(ctx context.Context, reg oci.Registry, repo, tag string) (oci.Descriptor, string, bool, error) {
-	mr, err := reg.GetTag(ctx, repo, tag)
+	m, _, err := packages.ReadManifest(ctx, reg, repo, tag)
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return oci.Descriptor{}, "", false, nil
 		}
 		return oci.Descriptor{}, "", false, err
-	}
-	data, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, "", false, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return oci.Descriptor{}, "", false, nil
 	}
 	for _, layer := range m.Layers {
 		if (layer.MediaType == MediaTypeWheel || layer.MediaType == MediaTypeSDist) && layer.Digest != "" {
@@ -189,7 +172,11 @@ func (h *handler) fillFileFromUpstream(ctx context.Context, u *packages.Upstream
 	}
 
 	mediaType := mediaTypeForFilename(filename)
-	streamed, err := streamUpstreamFile(ctx, u, ref.URL, repo, mediaType, ref.SHA256, maxFileBytes)
+	streamed, err := packages.StreamUpstreamBlob(ctx, u, ref.URL, repo, packages.StreamOptions{
+		MaxBytes:       maxFileBytes,
+		MediaType:      mediaType,
+		ExpectedSHA256: ref.SHA256,
+	})
 	if err != nil {
 		return err
 	}
@@ -206,27 +193,13 @@ func (h *handler) fillFileFromUpstream(ctx context.Context, u *packages.Upstream
 		AnnotationSHA256:                 shaHex,
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{layerDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   norm,
-			"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
-			AnnotationProject:                  norm,
-			AnnotationFilename:                 filename,
-			AnnotationSHA256:                   shaHex,
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	_, err = u.Cache.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	})
+	_, err = packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{layerDesc}, map[string]string{
+		"org.opencontainers.image.title":   norm,
+		"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
+		AnnotationProject:                  norm,
+		AnnotationFilename:                 filename,
+		AnnotationSHA256:                   shaHex,
+	}, "")
 	return err
 }
 
@@ -398,37 +371,6 @@ func resolveUpstreamFileURL(baseURL *url.URL, rawHref string) (string, map[strin
 	return parsed.String(), hashes, nil
 }
 
-func streamUpstreamFile(ctx context.Context, u *packages.Upstream, targetURL, repo, mediaType, expectedSHA256 string, maxBytes int64) (packages.StreamedBlob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
-		MaxBytes:       maxBytes,
-		MediaType:      mediaType,
-		ExpectedSHA256: expectedSHA256,
-	})
-}
-
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {
-	if errors.Is(err, packages.ErrUpstreamNotFound) {
-		http.NotFound(w, r)
-		return
-	}
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	h.deps.Logger.WarnContext(r.Context(), "pypi: upstream request failed", "upstream", upstreamName, "op", op, "target", target, "error", err)
-	http.Error(w, "bad gateway", http.StatusBadGateway)
+	packages.WriteUpstreamError(w, r, h.deps.Logger, "pypi", upstreamName, op, target, err, nil)
 }

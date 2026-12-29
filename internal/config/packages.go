@@ -147,18 +147,31 @@ func ReadSecretFile(path string) (string, error) {
 	return val, nil
 }
 
+type namedEcosystemConfig struct {
+	name string
+	cfg  *PackageEcosystemConfig
+}
+
+func (p *PackagesConfig) ecosystems() []namedEcosystemConfig {
+	return []namedEcosystemConfig{
+		{"go", p.Go},
+		{"npm", p.NPM},
+		{"pypi", p.PyPI},
+		{"cargo", p.Cargo},
+		{"nuget", p.NuGet},
+		{"composer", p.Composer},
+		{"maven", p.Maven},
+		{"rubygems", p.RubyGems},
+	}
+}
+
 func (p *PackagesConfig) resolvePaths(baseDir string) {
 	if p == nil {
 		return
 	}
-	p.Go.resolvePaths(baseDir)
-	p.NPM.resolvePaths(baseDir)
-	p.PyPI.resolvePaths(baseDir)
-	p.Cargo.resolvePaths(baseDir)
-	p.NuGet.resolvePaths(baseDir)
-	p.Composer.resolvePaths(baseDir)
-	p.Maven.resolvePaths(baseDir)
-	p.RubyGems.resolvePaths(baseDir)
+	for _, eco := range p.ecosystems() {
+		eco.cfg.resolvePaths(baseDir)
+	}
 	if p.APT != nil && p.APT.SigningKeyFile != "" && !filepath.IsAbs(p.APT.SigningKeyFile) {
 		p.APT.SigningKeyFile = filepath.Join(baseDir, p.APT.SigningKeyFile)
 	}
@@ -181,44 +194,11 @@ func (e *PackageEcosystemConfig) resolvePaths(baseDir string) {
 
 // Validate checks all configured package ecosystems.
 func (p PackagesConfig) Validate() error {
-	if p.Go != nil {
-		if err := p.Go.Validate(); err != nil {
-			return fmt.Errorf("go: %w", err)
-		}
-	}
-	if p.NPM != nil {
-		if err := p.NPM.Validate(); err != nil {
-			return fmt.Errorf("npm: %w", err)
-		}
-	}
-	if p.PyPI != nil {
-		if err := p.PyPI.Validate(); err != nil {
-			return fmt.Errorf("pypi: %w", err)
-		}
-	}
-	if p.Cargo != nil {
-		if err := p.Cargo.Validate(); err != nil {
-			return fmt.Errorf("cargo: %w", err)
-		}
-	}
-	if p.NuGet != nil {
-		if err := p.NuGet.Validate(); err != nil {
-			return fmt.Errorf("nuget: %w", err)
-		}
-	}
-	if p.Composer != nil {
-		if err := p.Composer.Validate(); err != nil {
-			return fmt.Errorf("composer: %w", err)
-		}
-	}
-	if p.Maven != nil {
-		if err := p.Maven.Validate(); err != nil {
-			return fmt.Errorf("maven: %w", err)
-		}
-	}
-	if p.RubyGems != nil {
-		if err := p.RubyGems.Validate(); err != nil {
-			return fmt.Errorf("rubygems: %w", err)
+	for _, eco := range p.ecosystems() {
+		if eco.cfg != nil {
+			if err := eco.cfg.Validate(); err != nil {
+				return fmt.Errorf("%s: %w", eco.name, err)
+			}
 		}
 	}
 	if p.APT != nil && p.APT.SigningKeyFile != "" && strings.TrimSpace(p.APT.SigningKeyFile) == "" {

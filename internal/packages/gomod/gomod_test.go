@@ -21,7 +21,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociui"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/mod/module"
 )
@@ -257,13 +256,8 @@ func TestAuthAndValidationAndServerCoexistence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mount /v2, /pkg/go, and / (ociui) together via server.Serve / RunWithOptions handler behavior.
-	ui := ociui.NewWithOptions(store, &ociui.Options{
-		Authenticate: authenticator.VerifyCredentials,
-	})
-	mux := http.NewServeMux()
-	_ = ui
-	_ = mux
+	// Mount /v2, /pkg/go, and UI handler together via server.Options.
+	ui := http.NotFoundHandler()
 
 	// Verify unauthorized upload returns 401 Basic challenge.
 	z := buildModuleZip(t, "example.com/team/pkg", "v0.1.0", map[string]string{

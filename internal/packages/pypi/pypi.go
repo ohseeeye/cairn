@@ -30,9 +30,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
-	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -654,51 +652,38 @@ func fileLayerDescriptor(f indexedFile) oci.Descriptor {
 	}
 }
 
-func (h *handler) loadRelease(ctx context.Context, reg oci.Registry, repo, tag string) (*releaseConfig, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, tag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
-	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt pypi release manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	cfgBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var cfg releaseConfig
-	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
-		return nil, "", err
-	}
-	return &cfg, manifestDigest, nil
-}
-
 func (h *handler) updateReleaseManifest(ctx context.Context, repo, tag string, meta releaseConfig, entry indexedFile, now time.Time) error {
-	for range maxCASRetries {
-		existing, currentDigest, err := h.loadRelease(ctx, h.deps.Registry, repo, tag)
-		if err != nil {
-			return err
-		}
-		rel := existing
-		if rel == nil {
-			c := meta
-			rel = &c
-		} else {
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[releaseConfig]{
+		Tag:             tag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeRelease,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *releaseConfig { c := meta; return &c },
+		Layers: func(rel *releaseConfig) []oci.Descriptor {
+			layers := make([]oci.Descriptor, 0, len(rel.Files))
+			for _, f := range rel.Files {
+				layers = append(layers, fileLayerDescriptor(f))
+			}
+			return layers
+		},
+		Annotate: func(rel *releaseConfig) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title":   rel.Name,
+				"org.opencontainers.image.version": rel.Version,
+				"org.opencontainers.image.created": now.Format(time.RFC3339),
+				AnnotationProject:                  rel.Normalized,
+				AnnotationVersion:                  rel.Version,
+			}
+			if rel.Summary != "" {
+				ann["org.opencontainers.image.description"] = rel.Summary
+			}
+			if rel.RequiresPython != "" {
+				ann[AnnotationRequiresPython] = rel.RequiresPython
+			}
+			return ann
+		},
+	}, func(rel *releaseConfig) error {
+		if len(rel.Files) > 0 {
 			for _, f := range rel.Files {
 				if f.Filename == entry.Filename {
 					return errFileExists
@@ -730,155 +715,39 @@ func (h *handler) updateReleaseManifest(ctx context.Context, repo, tag string, m
 			}
 		}
 		rel.Files = append(rel.Files, entry)
-
-		cfgBytes, err := json.Marshal(rel)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeRelease, cfgBytes)
-		if err != nil {
-			return err
-		}
-
-		layers := make([]oci.Descriptor, 0, len(rel.Files))
-		for _, f := range rel.Files {
-			layers = append(layers, fileLayerDescriptor(f))
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title":   rel.Name,
-			"org.opencontainers.image.version": rel.Version,
-			"org.opencontainers.image.created": now.Format(time.RFC3339),
-			AnnotationProject:                  rel.Normalized,
-			AnnotationVersion:                  rel.Version,
-		}
-		if rel.Summary != "" {
-			ann["org.opencontainers.image.description"] = rel.Summary
-		}
-		if rel.RequiresPython != "" {
-			ann[AnnotationRequiresPython] = rel.RequiresPython
-		}
-
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        layers,
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{tag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh release manifest
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to pypi release manifest")
+		return nil
+	})
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*projectIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[projectIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt pypi _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx projectIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, displayName, norm string, mutate func(*projectIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &projectIndex{
-				Name:       displayName,
-				Normalized: norm,
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[projectIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *projectIndex { return &projectIndex{Name: displayName, Normalized: norm} },
+		Annotate: func(idx *projectIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.Name,
+				AnnotationProject:                norm,
 			}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.Name,
-			AnnotationProject:                norm,
-		}
-		if idx.Summary != "" {
-			ann["org.opencontainers.image.description"] = idx.Summary
-		}
-		if idx.LatestVersion != "" {
-			ann["org.opencontainers.image.version"] = idx.LatestVersion
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to pypi project index")
+			if idx.Summary != "" {
+				ann["org.opencontainers.image.description"] = idx.Summary
+			}
+			if idx.LatestVersion != "" {
+				ann["org.opencontainers.image.version"] = idx.LatestVersion
+			}
+			return ann
+		},
+	}, mutate)
 }
 
 func (h *handler) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {
@@ -945,37 +814,15 @@ func (h *handler) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) listHostedProjects(ctx context.Context, principal auth.Principal) ([]string, error) {
-	seen := make(map[string]struct{})
-	if h.deps.Catalog != nil {
-		for summary, err := range h.deps.Catalog.Catalog(ctx, &storage.CatalogParameters{
-			ArtifactTypes: []string{ArtifactType},
-		}) {
-			if err != nil {
-				return nil, err
-			}
-			if !principal.Can(summary.Name, auth.ActionPull) {
-				continue
-			}
-			if proj, ok := ProjectFromRepo(summary.Name); ok {
-				seen[proj] = struct{}{}
-			}
-		}
-	} else {
-		for name, err := range h.deps.Registry.Repositories(ctx, "") {
-			if err != nil {
-				return nil, err
-			}
-			if !principal.Can(name, auth.ActionPull) {
-				continue
-			}
-			if proj, ok := ProjectFromRepo(name); ok {
-				seen[proj] = struct{}{}
-			}
-		}
+	repos, err := packages.ListRepos(ctx, h.deps, principal, ModuleName, ArtifactType, "", false)
+	if err != nil {
+		return nil, err
 	}
-	projects := make([]string, 0, len(seen))
-	for p := range seen {
-		projects = append(projects, p)
+	projects := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		if proj, ok := ProjectFromRepo(repo); ok {
+			projects = append(projects, proj)
+		}
 	}
 	slices.Sort(projects)
 	return projects, nil
@@ -1216,38 +1063,17 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 }
 
 func (h *handler) serveFileBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, shaHex string) {
-	w.Header().Set("Cache-Control", "public, immutable, max-age=31536000")
-	if shaHex != "" {
-		w.Header().Set("ETag", strconv.Quote(shaHex))
-	}
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		redirected, location, err := rd.Redirect(r, desc, repo)
-		if err == nil && redirected && location != "" {
-			http.Redirect(w, r, location, http.StatusTemporaryRedirect)
-			return
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
+	served, err := packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  "application/octet-stream",
+		CacheControl: "public, immutable, max-age=31536000",
+		ETag:         shaHex,
+	})
 	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			http.NotFound(w, r)
-			return
-		}
 		h.deps.Logger.ErrorContext(r.Context(), "pypi: get distribution blob", "repo", repo, "digest", desc.Digest, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	if size := br.Descriptor().Size; size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	} else if desc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+	if !served {
+		http.NotFound(w, r)
 	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.Copy(w, br)
 }

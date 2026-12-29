@@ -12,7 +12,6 @@
 package maven
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -36,7 +35,6 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -66,7 +64,6 @@ const (
 	maxPOMBytes          = 4 << 20   // 4 MiB
 	maxMetadataBytes     = 8 << 20   // 8 MiB
 	maxChecksumBytes     = 1024
-	maxCASRetries        = 10
 	annotationFileMD5    = "org.ohseeeye.maven.md5"
 	annotationFileSHA1   = "org.ohseeeye.maven.sha1"
 	annotationFileSHA512 = "org.ohseeeye.maven.sha512"
@@ -661,223 +658,56 @@ func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rel strin
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func removeVersionLayer(ctx context.Context, reg oci.Registry, repo, groupID, artifactID, version, filename string) error {
-	tag := packages.EncodeTag(version)
-	for range maxCASRetries {
-		mr, err := reg.GetTag(ctx, repo, tag)
-		if err != nil {
-			return err
-		}
-		prevDigest := mr.Descriptor().Digest
-		raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-		_ = mr.Close()
-		if readErr != nil {
-			return readErr
-		}
-		var cur oci.IndexOrManifest
-		if err := json.Unmarshal(raw, &cur); err != nil {
-			return err
-		}
-		kept := make([]oci.Descriptor, 0, len(cur.Layers))
-		for _, l := range cur.Layers {
-			if l.Annotations["org.opencontainers.image.title"] == filename {
-				continue
-			}
-			kept = append(kept, l)
-		}
-		if len(kept) == len(cur.Layers) {
-			return nil
-		}
-		cur.Layers = kept
-		mBytes, err := json.Marshal(cur)
-		if err != nil {
-			return err
-		}
-		_, err = reg.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-			Tags:    []string{tag},
-			IfMatch: `"` + string(prevDigest) + `"`,
-		})
-		if errors.Is(err, oci.ErrManifestInvalid) {
-			continue
-		}
-		return err
-	}
-	return nil
+func removeVersionLayer(ctx context.Context, reg oci.Registry, repo, _, _, version, filename string) error {
+	return packages.RemoveVersionLayer(ctx, reg, repo, packages.EncodeTag(version), filename)
 }
 
 func upsertVersionLayer(ctx context.Context, reg oci.Registry, repo, groupID, artifactID, version string, layer oci.Descriptor) error {
-	tag := packages.EncodeTag(version)
-	filename := layer.Annotations["org.opencontainers.image.title"]
-	var lastErr error
-	for range maxCASRetries {
-		var (
-			layers     []oci.Descriptor
-			prevDigest oci.Digest
-		)
-		if mr, err := reg.GetTag(ctx, repo, tag); err == nil {
-			prevDigest = mr.Descriptor().Digest
-			raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-			_ = mr.Close()
-			if readErr == nil {
-				var cur oci.IndexOrManifest
-				if json.Unmarshal(raw, &cur) == nil {
-					layers = cur.Layers
-				}
-			}
-		}
-		replaced := false
-		for i := range layers {
-			if layers[i].Annotations["org.opencontainers.image.title"] == filename {
-				layers[i] = layer
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			layers = append(layers, layer)
-		}
-
-		cfgBytes, err := json.Marshal(map[string]any{
-			"group_id":    groupID,
-			"artifact_id": artifactID,
-			"version":     version,
-			"files":       len(layers),
-		})
-		if err != nil {
-			return err
-		}
-		cfgSum := sha256.Sum256(cfgBytes)
-		cfgDesc := oci.Descriptor{
-			MediaType: MediaTypeVersion,
-			Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
-			Size:      int64(len(cfgBytes)),
-		}
-		if _, err := reg.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
-			return err
-		}
-
-		m := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        layers,
-			Annotations: map[string]string{
-				AnnotationGroupID:                  groupID,
-				AnnotationArtifactID:               artifactID,
-				AnnotationVersion:                  version,
-				"org.opencontainers.image.title":   groupID + ":" + artifactID,
-				"org.opencontainers.image.version": version,
-			},
-		}
-		mBytes, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{tag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := reg.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
-				lastErr = err
-				continue
-			}
-			return err
-		}
-		return nil
-	}
-	return fmt.Errorf("version manifest CAS conflict after %d retries: %w", maxCASRetries, lastErr)
+	return packages.UpsertVersionLayer(ctx, reg, repo, packages.UpsertLayerSpec{
+		Tag:             packages.EncodeTag(version),
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeVersion,
+		BuildConfig: func(layers []oci.Descriptor) ([]byte, error) {
+			return json.Marshal(map[string]any{
+				"group_id":    groupID,
+				"artifact_id": artifactID,
+				"version":     version,
+				"files":       len(layers),
+			})
+		},
+		Annotations: map[string]string{
+			AnnotationGroupID:                  groupID,
+			AnnotationArtifactID:               artifactID,
+			AnnotationVersion:                  version,
+			"org.opencontainers.image.title":   groupID + ":" + artifactID,
+			"org.opencontainers.image.version": version,
+		},
+	}, layer)
 }
 
 func (h *handler) readIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
-	mr, err := h.deps.Registry.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		return nil, "", err
-	}
-	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(raw, &m); err != nil || m.Config == nil {
-		return nil, "", oci.ErrManifestInvalid
-	}
-	br, err := h.deps.Registry.GetBlob(ctx, repo, m.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, 16<<20))
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx PackageIndex
-	if err := json.Unmarshal(cfgRaw, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, desc.Digest, nil
+	return packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, groupID, artifactID string, mutate func(*PackageIndex)) error {
-	var lastErr error
-	for range maxCASRetries {
-		idx, prevDigest, err := h.readIndex(ctx, repo)
-		if err != nil {
-			if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-				idx = &PackageIndex{GroupID: groupID, ArtifactID: artifactID}
-				prevDigest = ""
-			} else {
-				return err
-			}
-		}
-		mutate(idx)
-		cfgBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgSum := sha256.Sum256(cfgBytes)
-		cfgDesc := oci.Descriptor{
-			MediaType: MediaTypeIndex,
-			Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
-			Size:      int64(len(cfgBytes)),
-		}
-		if _, err := h.deps.Registry.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
-			return err
-		}
-		m := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Annotations: map[string]string{
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[PackageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		Init:            func() *PackageIndex { return &PackageIndex{GroupID: groupID, ArtifactID: artifactID} },
+		Annotate: func(idx *PackageIndex) map[string]string {
+			return map[string]string{
 				AnnotationGroupID:                      idx.GroupID,
 				AnnotationArtifactID:                   idx.ArtifactID,
 				"org.opencontainers.image.title":       idx.GroupID + ":" + idx.ArtifactID,
 				"org.opencontainers.image.version":     idx.Latest,
 				"org.opencontainers.image.description": idx.Description,
-			},
-		}
-		mBytes, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := h.deps.Registry.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
-				lastErr = err
-				continue
 			}
-			return err
-		}
+		},
+	}, func(idx *PackageIndex) error {
+		mutate(idx)
 		return nil
-	}
-	return fmt.Errorf("index CAS conflict after %d retries: %w", maxCASRetries, lastErr)
+	})
 }
 
 func findVersion(idx *PackageIndex, ver string) *VersionEntry {
@@ -961,62 +791,25 @@ func computeChecksum(data []byte, algo string) string {
 
 func writeBytesOrChecksum(w http.ResponseWriter, r *http.Request, data []byte, contentType, algo, cacheControl string) {
 	if algo != "" {
-		writeText(w, r, computeChecksum(data, algo), cacheControl)
+		packages.WriteText(w, r, computeChecksum(data, algo), cacheControl)
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(data)
+	packages.WriteBytes(w, r, contentType, cacheControl, data)
 }
 
 func writeText(w http.ResponseWriter, r *http.Request, body, cacheControl string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.WriteString(w, body)
+	packages.WriteText(w, r, body, cacheControl)
 }
 
 func serveBlobFile(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, filename string, immutable bool) (bool, error) {
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		if redirected, target, err := rd.Redirect(r, desc, repo); err == nil && redirected && target != "" {
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-			return true, nil
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
-	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer br.Close()
-
-	ct := contentTypeForFilename(filename)
-	w.Header().Set("Content-Type", ct)
+	cc := "no-cache"
 	if immutable {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		w.Header().Set("Cache-Control", "no-cache")
+		cc = "public, max-age=31536000, immutable"
 	}
-	if desc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
-	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return true, nil
-	}
-	_, _ = io.Copy(w, br)
-	return true, nil
+	return packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  contentTypeForFilename(filename),
+		CacheControl: cc,
+	})
 }
 
 func layerMediaType(filename string) string {

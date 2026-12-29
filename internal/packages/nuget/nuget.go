@@ -29,16 +29,13 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
-	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
@@ -358,22 +355,8 @@ func (h *handler) handleServiceIndex(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, doc, "no-cache")
 }
 
-func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any, cacheControl string) {
-	body, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if cacheControl != "" {
-		w.Header().Set("Cache-Control", cacheControl)
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(status)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(body)
+func writeJSON(w http.ResponseWriter, r *http.Request, _ int, v any, cacheControl string) {
+	packages.WriteJSON(w, r, v, cacheControl)
 }
 
 func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
@@ -532,22 +515,7 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		ann["org.opencontainers.image.description"] = sv.Description
 	}
 
-	verManifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{nupkgDesc, nuspecDesc},
-		Annotations:   ann,
-	}
-	verManifestBytes, err := json.Marshal(verManifest)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if _, err := h.deps.Registry.PushManifest(r.Context(), repo, verManifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	}); err != nil {
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{nupkgDesc, nuspecDesc}, ann, ""); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "nuget: push version manifest", "repo", repo, "version", version, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
@@ -826,40 +794,19 @@ func (h *handler) handleFlatArtifact(w http.ResponseWriter, r *http.Request, low
 }
 
 func (h *handler) serveBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo string, desc oci.Descriptor, contentType, etag string) {
-	w.Header().Set("Cache-Control", "public, immutable, max-age=31536000")
-	if etag != "" {
-		w.Header().Set("ETag", strconv.Quote(etag))
-	}
-	if rd, ok := reg.(ociserver.Redirecter); ok {
-		redirected, location, err := rd.Redirect(r, desc, repo)
-		if err == nil && redirected && location != "" {
-			http.Redirect(w, r, location, http.StatusTemporaryRedirect)
-			return
-		}
-	}
-	br, err := reg.GetBlob(r.Context(), repo, desc.Digest)
+	served, err := packages.ServeBlob(w, r, reg, repo, desc, packages.ServeBlobOptions{
+		ContentType:  contentType,
+		CacheControl: "public, immutable, max-age=31536000",
+		ETag:         etag,
+	})
 	if err != nil {
-		if errors.Is(err, oci.ErrBlobUnknown) || errors.Is(err, oci.ErrNameUnknown) {
-			http.NotFound(w, r)
-			return
-		}
 		h.deps.Logger.ErrorContext(r.Context(), "nuget: get blob", "repo", repo, "digest", desc.Digest, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	defer br.Close()
-
-	w.Header().Set("Content-Type", contentType)
-	if size := br.Descriptor().Size; size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	} else if desc.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+	if !served {
+		http.NotFound(w, r)
 	}
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = io.Copy(w, br)
 }
 
 func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest string) {
@@ -1030,32 +977,11 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	prerelease := strings.EqualFold(r.URL.Query().Get("prerelease"), "true")
 
-	repoNames := make([]string, 0)
-	if h.deps.Catalog != nil {
-		for summary, err := range h.deps.Catalog.Catalog(r.Context(), &storage.CatalogParameters{
-			ArtifactTypes: []string{ArtifactType},
-			Query:         q,
-		}) {
-			if err != nil {
-				h.deps.Logger.ErrorContext(r.Context(), "nuget: catalog search", "error", err)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
-				return
-			}
-			if _, ok := PackageFromRepo(summary.Name); ok && principal.Can(summary.Name, auth.ActionPull) {
-				repoNames = append(repoNames, summary.Name)
-			}
-		}
-	} else {
-		for repoName, err := range h.deps.Registry.Repositories(r.Context(), "") {
-			if err != nil {
-				http.Error(w, "internal server error", http.StatusInternalServerError)
-				return
-			}
-			if _, ok := PackageFromRepo(repoName); ok && principal.Can(repoName, auth.ActionPull) {
-				repoNames = append(repoNames, repoName)
-			}
-		}
-		slices.Sort(repoNames)
+	repoNames, err := packages.ListRepos(r.Context(), h.deps, principal, ModuleName, ArtifactType, q, false)
+	if err != nil {
+		h.deps.Logger.ErrorContext(r.Context(), "nuget: list repositories", "error", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
 
 	base := packages.ExternalBaseURL(r, h.deps.ExternalURL) + h.deps.MountPrefix
@@ -1140,96 +1066,32 @@ func splitAuthors(raw string) []string {
 }
 
 func (h *handler) loadIndex(ctx context.Context, reg oci.Registry, repo string) (*packageIndex, oci.Digest, error) {
-	mr, err := reg.GetTag(ctx, repo, indexTag)
-	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
-			return nil, "", nil
-		}
-		return nil, "", err
+	idx, d, err := packages.ReadJSONIndex[packageIndex](ctx, reg, repo, indexTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, "", nil
 	}
-	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var manifest oci.IndexOrManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.Config == nil {
-		return nil, "", fmt.Errorf("corrupt nuget _index manifest")
-	}
-	br, err := reg.GetBlob(ctx, repo, manifest.Config.Digest)
-	if err != nil {
-		return nil, "", err
-	}
-	indexBytes, readErr := io.ReadAll(br)
-	_ = br.Close()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	var idx packageIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, "", err
-	}
-	return &idx, manifestDigest, nil
+	return idx, d, err
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, id, lowerID string, mutate func(*packageIndex) error) error {
-	for range maxCASRetries {
-		idx, currentDigest, err := h.loadIndex(ctx, h.deps.Registry, repo)
-		if err != nil {
-			return err
-		}
-		if idx == nil {
-			idx = &packageIndex{
-				ID:      id,
-				LowerID: lowerID,
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, repo, packages.JSONIndexSpec[packageIndex]{
+		Tag:             indexTag,
+		ArtifactType:    ArtifactType,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *packageIndex { return &packageIndex{ID: id, LowerID: lowerID} },
+		Annotate: func(idx *packageIndex) map[string]string {
+			ann := map[string]string{
+				"org.opencontainers.image.title": idx.ID,
+				AnnotationID:                     idx.ID,
 			}
-		}
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		idxBytes, err := json.Marshal(idx)
-		if err != nil {
-			return err
-		}
-		cfgDesc, err := packages.PushBytesBlob(ctx, h.deps.Registry, repo, MediaTypeIndex, idxBytes)
-		if err != nil {
-			return err
-		}
-		ann := map[string]string{
-			"org.opencontainers.image.title": idx.ID,
-			AnnotationID:                     idx.ID,
-		}
-		if idx.Description != "" {
-			ann["org.opencontainers.image.description"] = idx.Description
-		}
-		if idx.Latest != "" {
-			ann["org.opencontainers.image.version"] = idx.Latest
-		}
-		manifest := oci.IndexOrManifest{
-			SchemaVersion: 2,
-			MediaType:     oci.MediaTypeImageManifest,
-			ArtifactType:  ArtifactType,
-			Config:        &cfgDesc,
-			Layers:        []oci.Descriptor{},
-			Annotations:   ann,
-		}
-		manifestBytes, err := json.Marshal(manifest)
-		if err != nil {
-			return err
-		}
-		params := &oci.PushManifestParameters{Tags: []string{indexTag}}
-		if currentDigest != "" {
-			params.IfMatch = strconv.Quote(currentDigest.String())
-		}
-		_, err = h.deps.Registry.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, params)
-		if err == nil {
-			return nil
-		}
-		if currentDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-			continue // CAS conflict; retry with fresh index
-		}
-		return err
-	}
-	return errors.New("too many concurrent updates to nuget package index")
+			if idx.Description != "" {
+				ann["org.opencontainers.image.description"] = idx.Description
+			}
+			if idx.Latest != "" {
+				ann["org.opencontainers.image.version"] = idx.Latest
+			}
+			return ann
+		},
+	}, mutate)
 }

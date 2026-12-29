@@ -2,29 +2,24 @@ package npm
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
-	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 func (h *handler) handleUpstreamPackument(w http.ResponseWriter, r *http.Request, u *packages.Upstream, pkgName string) {
 	key := u.Name + "\x00pack\x00" + pkgName
 	raw, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		targetURL := fmt.Sprintf("%s/%s", u.URL, escapeUpstreamPkg(pkgName))
-		return fetchUpstreamBytes(ctx, u, targetURL, maxPackumentBytes)
+		return packages.FetchUpstreamBytes(ctx, u, targetURL, maxPackumentBytes, "application/json")
 	})
 	if err != nil {
 		h.writeUpstreamError(w, r, u.Name, "packument", pkgName, err)
@@ -41,14 +36,7 @@ func (h *handler) handleUpstreamPackument(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(rewritten)
+	packages.WriteBytes(w, r, "application/json", "no-cache", rewritten)
 }
 
 func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
@@ -100,12 +88,7 @@ func tarballCacheMapKey(upstreamName, pkgName, filename string) string {
 }
 
 func tarballCacheTag(filename string) string {
-	encoded := packages.EncodeTag(filename)
-	if ociref.IsValidTag(encoded) && len(encoded) <= 128 {
-		return encoded
-	}
-	sum := sha256.Sum256([]byte(filename))
-	return "tgz-" + hex.EncodeToString(sum[:16])
+	return packages.EncodeCacheTag("tgz", filename)
 }
 
 func (h *handler) handleUpstreamTarball(w http.ResponseWriter, r *http.Request, u *packages.Upstream, pkgName, repo, filename string) {
@@ -145,21 +128,12 @@ func (h *handler) handleUpstreamTarball(w http.ResponseWriter, r *http.Request, 
 }
 
 func loadCachedTarballDesc(ctx context.Context, reg oci.Registry, repo, tag string) (oci.Descriptor, bool, error) {
-	mr, err := reg.GetTag(ctx, repo, tag)
+	m, _, err := packages.ReadManifest(ctx, reg, repo, tag)
 	if err != nil {
-		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return oci.Descriptor{}, false, nil
 		}
 		return oci.Descriptor{}, false, err
-	}
-	data, readErr := io.ReadAll(mr)
-	_ = mr.Close()
-	if readErr != nil {
-		return oci.Descriptor{}, false, readErr
-	}
-	var m oci.IndexOrManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return oci.Descriptor{}, false, nil
 	}
 	for _, layer := range m.Layers {
 		if layer.MediaType == MediaTypeTarball && layer.Digest != "" {
@@ -181,7 +155,10 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 		targetURL = fmt.Sprintf("%s/%s/-/%s", u.URL, pkgName, url.PathEscape(filename))
 	}
 
-	streamed, err := streamUpstreamTarball(ctx, u, targetURL, repo, maxTarballBytes)
+	streamed, err := packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
+		MaxBytes:  maxTarballBytes,
+		MediaType: MediaTypeTarball,
+	})
 	if err != nil {
 		return err
 	}
@@ -195,26 +172,12 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 		"org.opencontainers.image.title": filename,
 	}
 
-	manifest := oci.IndexOrManifest{
-		SchemaVersion: 2,
-		MediaType:     oci.MediaTypeImageManifest,
-		ArtifactType:  ArtifactType,
-		Config:        &cfgDesc,
-		Layers:        []oci.Descriptor{tarDesc},
-		Annotations: map[string]string{
-			"org.opencontainers.image.title":   pkgName,
-			"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
-			AnnotationPackage:                  pkgName,
-			AnnotationTarball:                  filename,
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	_, err = u.Cache.PushManifest(ctx, repo, manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-		Tags: []string{tag},
-	})
+	_, err = packages.PushImageManifest(ctx, u.Cache, repo, tag, ArtifactType, &cfgDesc, []oci.Descriptor{tarDesc}, map[string]string{
+		"org.opencontainers.image.title":   pkgName,
+		"org.opencontainers.image.created": time.Now().UTC().Format(time.RFC3339),
+		AnnotationPackage:                  pkgName,
+		AnnotationTarball:                  filename,
+	}, "")
 	return err
 }
 
@@ -225,63 +188,6 @@ func escapeUpstreamPkg(pkgName string) string {
 	return url.PathEscape(pkgName)
 }
 
-func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return nil, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("upstream response from %s exceeds %d bytes", targetURL, maxBytes)
-	}
-	return data, nil
-}
-
-func streamUpstreamTarball(ctx context.Context, u *packages.Upstream, targetURL, repo string, maxBytes int64) (packages.StreamedBlob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	resp, err := u.Client.Do(req)
-	if err != nil {
-		return packages.StreamedBlob{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return packages.StreamedBlob{}, packages.ErrUpstreamNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return packages.StreamedBlob{}, &packages.UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
-	}
-	return packages.StreamBlob(ctx, u.Cache, repo, resp.Body, packages.StreamOptions{
-		MaxBytes:  maxBytes,
-		MediaType: MediaTypeTarball,
-	})
-}
-
 func (h *handler) writeUpstreamError(w http.ResponseWriter, r *http.Request, upstreamName, op, target string, err error) {
-	if errors.Is(err, packages.ErrUpstreamNotFound) {
-		writeNPMError(w, http.StatusNotFound, "not found")
-		return
-	}
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	h.deps.Logger.WarnContext(r.Context(), "npm: upstream request failed", "upstream", upstreamName, "op", op, "target", target, "error", err)
-	writeNPMError(w, http.StatusBadGateway, "bad gateway")
+	packages.WriteUpstreamError(w, r, h.deps.Logger, "npm", upstreamName, op, target, err, writeNPMError)
 }
