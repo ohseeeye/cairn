@@ -1,10 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/pkg/ocidigest"
 )
 
 func TestLoadMirrorsOCIConfig(t *testing.T) {
@@ -103,5 +110,57 @@ func TestLoadMirrorsOCIValidationErrors(t *testing.T) {
 				t.Fatalf("Load() err = %v; want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestWrapRoutesMirroredRepoToLocalBeforeUpstreams(t *testing.T) {
+	local := ocimem.New()
+	ctx := context.Background()
+	cfgBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
+	cfgDesc := oci.Descriptor{MediaType: oci.MediaTypeImageConfig, Digest: ocidigest.FromBytes(cfgBytes), Size: int64(len(cfgBytes))}
+	if _, err := local.PushBlob(ctx, "library/alpine", cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
+		t.Fatal(err)
+	}
+	mBytes, _ := json.Marshal(oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		Config:        &cfgDesc,
+	})
+	want, err := local.PushManifest(ctx, "library/alpine", mBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{"3.21"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Version: 1,
+		Upstreams: []Upstream{
+			{
+				Name:     "dead-upstream",
+				Host:     "127.0.0.1:1",
+				Insecure: true,
+				Match:    []string{"library/**"},
+			},
+		},
+		Mirrors: &MirrorsConfig{
+			OCI: []OCIMirrorConfig{
+				{
+					Name: "bases",
+					Host: "registry-1.docker.io",
+					Repos: []OCIMirrorRepoEntry{
+						{Src: "library/alpine", Tags: []string{"3.21"}},
+					},
+				},
+			},
+		},
+	}
+
+	wrapped, err := cfg.Wrap(local, func(string) (oci.Registry, error) { return ocimem.New(), nil })
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
+	// library/alpine must route straight to local (never touching dead-upstream).
+	got, err := wrapped.ResolveTag(ctx, "library/alpine", "3.21")
+	if err != nil || got.Digest != want.Digest {
+		t.Fatalf("ResolveTag(library/alpine:3.21) = (%+v, %v); want %s", got, err, want.Digest)
 	}
 }

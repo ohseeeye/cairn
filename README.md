@@ -332,11 +332,14 @@ mirrors:
 ```
 
 Each sync checks upstream tag digests via `HEAD` first and skips unchanged tags
-with zero blob transfers. Mirrored repositories are stamped `origin=mirrored` and
-`upstream=<name>` (shown with a `mirrored` badge in the UI and live sync stats
-on `/status`), are read-only to external pushes, and refuse to overwrite existing
-hosted repositories. When a floating tag updates or `prune: true` removes an old
-tag, Cairn's background GC reclaims the superseded layers automatically.
+with zero blob transfers. Mirrored destinations take precedence over broader
+pull-through `upstreams` rules (so `src: library/alpine` keeps its original name
+even alongside `match: ["library/**"]`). Mirrored repositories are stamped
+`origin=mirrored` and `upstream=<name>` (shown with a `mirrored` badge in the UI
+and live sync stats on `/status`), are read-only to external pushes, and refuse
+to overwrite existing hosted repositories. When a floating tag updates or
+`prune: true` removes an old tag, Cairn's background GC reclaims the superseded
+layers automatically.
 
 ### Package registries (`packages`)
 
