@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd`), `auth.tokens` (Bearer / Cargo / NuGet `X-NuGet-ApiKey` / PyPI `__token__`), and optional repository-scoped `permissions` (`pull`/`push`/`delete`) + `auth.anonymous` rules shared across `/v2/` and `/pkg/*`
-- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
+- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), **Composer v2** (`/pkg/composer`), **Maven 2** (`/pkg/maven`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and Cairn's package-aware web UI layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) (enabled with management actions by default)
 
 ### Need something else?
@@ -257,7 +257,7 @@ on by default:
 
 - **`/`** — Unified catalog across OCI images, Git repositories, and Go, npm, PyPI, Cargo, NuGet, and APT packages with search and ecosystem filter pills
 - **`/git/<repo>`** — Full OCI-backed Git code browser (`/-/tree`, `/-/blob` with pure-Go Chroma syntax highlighting & linkable line numbers, safe GFM Markdown + Mermaid rendering, sandboxed `/-/raw`, commit history, unified commit diffs, branch/tag switcher, `.tar.gz`/`.zip` source archives, and **"Inspect OCI Artifact →"**)
-- **`/packages/<ecosystem>/<repo>`** — Package detail pages with `go.mod` dependency summaries for Go modules, version tables (dist-tags, yanked/unlisted badges, wheels/sdists), interactive archive file browser (`/-/files/<version>/...` with Chroma syntax highlighting across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, NuGet `.nupkg`, and Composer `.zip`), copyable client snippets, and rendered READMEs
+- **`/packages/<ecosystem>/<repo>`** — Package detail pages with `go.mod` and Maven POM dependency summaries, version tables (dist-tags, yanked/unlisted/snapshot badges, wheels/sdists), interactive archive file browser (`/-/files/<version>/...` with Chroma syntax highlighting across Go `.zip`, npm `.tgz`, PyPI `.whl`/sdist, Cargo `.crate`, NuGet `.nupkg`, Composer `.zip`, and Maven `.jar`/`.war`/`.aar`), copyable client snippets, and rendered READMEs
 - **`/_oci`, `/<repo>/tags/list`, `/<repo>:<tag>`, `/<repo>@<digest>`** — Native Cairn-styled OCI Explorer for inspecting container images, multi-arch indexes, image configs, annotations, referrers, and tar/gzip/zstd layer filesystems (`/-/layer/<digest>`), with inline CSRF-protected Manage actions (`+ Add Tag`, `Delete Tag`, `Delete Manifest`)
 - **`/status`** — Read-only overview of storage backend, auth mode, enabled ecosystems, configured upstreams, and operational probes (`/healthz`, `/readyz`)
 
@@ -369,6 +369,26 @@ packages:
         exclude: ["MyCorp.*"]
         index_ttl: 5m                       # TTL for version listings
         fallback_on_error: true
+
+  composer:
+    enabled: true
+    upstreams:
+      - name: packagist
+        url: https://repo.packagist.org
+        match: ["**"]
+        exclude: ["mycorp/**"]
+        index_ttl: 5m                       # TTL for p2 metadata
+        fallback_on_error: true
+
+  maven:
+    enabled: true
+    upstreams:
+      - name: central
+        url: https://repo1.maven.org/maven2
+        match: ["**"]
+        exclude: ["com.mycorp/**"]
+        index_ttl: 5m                       # TTL for maven-metadata.xml
+        fallback_on_error: true
 ```
 
 Reads are **local-first**: locally published packages always take precedence
@@ -451,6 +471,27 @@ cargo search --registry cairn acme
 dotnet nuget add source http://127.0.0.1:5000/pkg/nuget/v3/index.json --name cairn
 dotnet nuget push Acme.Sdk.1.0.0.nupkg --source cairn
 dotnet add package Acme.Sdk --source cairn
+```
+
+#### Maven 2 (`/pkg/maven`)
+
+- **Endpoints:** `GET`/`HEAD`/`PUT /pkg/maven/<group>/<artifact>/<ver>/<file>[.md5|.sha1|.sha256|.sha512]`, `GET`/`HEAD`/`PUT /pkg/maven/<group>/<artifact>/maven-metadata.xml[.<algo>]`, `GET`/`HEAD`/`PUT /pkg/maven/<group>/<artifact>/<ver>-SNAPSHOT/maven-metadata.xml[.<algo>]`, `DELETE /pkg/maven/<group>/<artifact>/<ver>[/<file>]`
+- **OCI layout:** `<groupId>/<artifactId>/maven:<version>` stores all uploaded/cached files (`.jar`, `.pom`, `-sources.jar`, `.war`, `.aar`, `.module`, `.asc`) as OCI layers; `_index` maintains versions, hashes, and parsed `.pom` metadata while MD5/SHA-1/SHA-256/SHA-512 checksums and `maven-metadata.xml` are verified and served dynamically without sidecar blobs.
+- **Client usage:**
+
+```xml
+<!-- pom.xml -->
+<repository>
+  <id>cairn</id>
+  <url>http://127.0.0.1:5000/pkg/maven</url>
+</repository>
+```
+
+```kotlin
+// build.gradle.kts
+repositories {
+    maven { url = uri("http://127.0.0.1:5000/pkg/maven") }
+}
 ```
 
 #### Debian / Ubuntu APT (`/pkg/apt`)

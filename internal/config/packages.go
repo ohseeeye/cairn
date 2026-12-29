@@ -20,6 +20,7 @@ type PackagesConfig struct {
 	Cargo    *PackageEcosystemConfig `yaml:"cargo"`
 	NuGet    *PackageEcosystemConfig `yaml:"nuget"`
 	Composer *PackageEcosystemConfig `yaml:"composer"`
+	Maven    *PackageEcosystemConfig `yaml:"maven"`
 	APT      *APTConfig              `yaml:"apt"`
 	Git      *GitConfig              `yaml:"git"`
 }
@@ -141,6 +142,7 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	p.Cargo.resolvePaths(baseDir)
 	p.NuGet.resolvePaths(baseDir)
 	p.Composer.resolvePaths(baseDir)
+	p.Maven.resolvePaths(baseDir)
 	if p.APT != nil && p.APT.SigningKeyFile != "" && !filepath.IsAbs(p.APT.SigningKeyFile) {
 		p.APT.SigningKeyFile = filepath.Join(baseDir, p.APT.SigningKeyFile)
 	}
@@ -191,6 +193,11 @@ func (p PackagesConfig) Validate() error {
 	if p.Composer != nil {
 		if err := p.Composer.Validate(); err != nil {
 			return fmt.Errorf("composer: %w", err)
+		}
+	}
+	if p.Maven != nil {
+		if err := p.Maven.Validate(); err != nil {
+			return fmt.Errorf("maven: %w", err)
 		}
 	}
 	if p.APT != nil && p.APT.SigningKeyFile != "" && strings.TrimSpace(p.APT.SigningKeyFile) == "" {

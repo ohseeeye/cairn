@@ -24,6 +24,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/maven"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
@@ -300,7 +301,7 @@ func buildPackageRouter(
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
 	var modules []packages.Module
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
@@ -309,6 +310,7 @@ func buildPackageRouter(
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
 		composerCfg = cfg.Packages.Composer
+		mavenCfg = cfg.Packages.Maven
 		aptCfg = cfg.Packages.APT
 	}
 	if goCfg.IsEnabled() {
@@ -376,6 +378,17 @@ func buildPackageRouter(
 			}
 		}
 		modules = append(modules, composer.NewWithOptions(&composer.Options{Upstreams: composerUpstreams}))
+	}
+	if mavenCfg.IsEnabled() {
+		var mavenUpstreams []*packages.Upstream
+		if mavenCfg != nil && len(mavenCfg.Upstreams) > 0 {
+			var err error
+			mavenUpstreams, err = packages.OpenUpstreams(maven.ModuleName, mavenCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, maven.NewWithOptions(&maven.Options{Upstreams: mavenUpstreams}))
 	}
 	if aptCfg.IsEnabled() {
 		aptSigner, err := resolveAPTSigner(aptCfg, rt)
@@ -517,7 +530,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		})
 	}
 
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
@@ -527,6 +540,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
 		composerCfg = cfg.Packages.Composer
+		mavenCfg = cfg.Packages.Maven
 		aptCfg = cfg.Packages.APT
 		gitCfg = cfg.Packages.Git
 	}
@@ -568,6 +582,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 			toEco("cargo", "Cargo", "/pkg/cargo", cargoCfg),
 			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
 			toEco("composer", "Composer", "/pkg/composer", composerCfg),
+			toEco("maven", "Maven", "/pkg/maven", mavenCfg),
 			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
 		},
 	}

@@ -158,3 +158,12 @@ upstreams:
 #         exclude: ["mycorp/**"]
 #         index_ttl: 5m                       # cache p2 metadata for 5m
 #         fallback_on_error: true             # serve stale metadata on upstream network errors
+#   maven:
+#     enabled: true # default: true (mounted at /pkg/maven)
+#     upstreams:
+#       - name: central
+#         url: https://repo1.maven.org/maven2
+#         match: ["**"]
+#         exclude: ["com.mycorp/**"]
+#         index_ttl: 5m                       # cache maven-metadata.xml for 5m
+#         fallback_on_error: true             # serve stale metadata on upstream network errors

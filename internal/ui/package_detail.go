@@ -21,6 +21,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/maven"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
@@ -60,6 +61,8 @@ type packageDetailData struct {
 	FilesURL      string
 	GitURL        string
 	GoMod         *goModInfo
+	POMLicense    string
+	POMDeps       []maven.POMDependency
 	RootFiles     []gitTreeEntry
 	Snippets      []snippet
 	DistTags      map[string]string
@@ -119,6 +122,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail, err = h.loadNuGetDetail(r.Context(), repo, baseURL)
 	case "composer":
 		detail, err = h.loadComposerDetail(r.Context(), repo, baseURL)
+	case "maven":
+		detail, err = h.loadMavenDetail(r.Context(), repo, baseURL)
 	case "apt":
 		detail, err = h.loadAPTDetail(r.Context(), repo, baseURL)
 	default:
@@ -228,6 +233,9 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 			{Label: "Configure Composer repo", Code: fmt.Sprintf("composer config repositories.cairn composer %s/pkg/composer", baseURL)},
 			{Label: "Require package", Code: fmt.Sprintf("composer require %s", displayName)},
 		}
+	case "maven":
+		g, a, _ := maven.CoordinateFromRepo(repo)
+		snippets = mavenSnippets(baseURL, g, a, latest)
 	}
 
 	return packageDetailData{
@@ -724,6 +732,217 @@ func (h *handler) loadComposerDetail(ctx context.Context, repo, baseURL string) 
 			{Label: "Publish zip archive", Code: fmt.Sprintf("curl -X PUT --data-binary @pkg.zip %s/pkg/composer/upload?version=%s", baseURL, idx.Latest)},
 		},
 		Versions: rows,
+	}, nil
+}
+
+func mavenSnippets(baseURL, groupID, artifactID, version string) []snippet {
+	if version == "" {
+		version = "1.0.0"
+	}
+	return []snippet{
+		{
+			Label: "Maven pom.xml",
+			Code: fmt.Sprintf(`<repository>
+  <id>cairn</id>
+  <url>%s/pkg/maven</url>
+</repository>
+
+<dependency>
+  <groupId>%s</groupId>
+  <artifactId>%s</artifactId>
+  <version>%s</version>
+</dependency>`, baseURL, groupID, artifactID, version),
+		},
+		{
+			Label: "Gradle (build.gradle.kts)",
+			Code: fmt.Sprintf(`repositories {
+    maven { url = uri("%s/pkg/maven") }
+}
+
+dependencies {
+    implementation("%s:%s:%s")
+}`, baseURL, groupID, artifactID, version),
+		},
+	}
+}
+
+func isMavenArchiveFile(filename string) bool {
+	lower := strings.ToLower(filename)
+	return strings.HasSuffix(lower, ".jar") || strings.HasSuffix(lower, ".war") || strings.HasSuffix(lower, ".aar") || strings.HasSuffix(lower, ".zip")
+}
+
+func (h *handler) loadMavenDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
+			h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			return h.loadCachedMavenDetail(ctx, repo, baseURL)
+		}
+		return packageDetailData{}, err
+	}
+	var idx maven.PackageIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	groupID, artifactID := idx.GroupID, idx.ArtifactID
+	if groupID == "" || artifactID == "" {
+		g, a, _ := maven.CoordinateFromRepo(repo)
+		if groupID == "" {
+			groupID = g
+		}
+		if artifactID == "" {
+			artifactID = a
+		}
+	}
+	groupPath := strings.ReplaceAll(groupID, ".", "/")
+
+	var rows []versionRow
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		for _, f := range v.Files {
+			var badges []string
+			if strings.HasSuffix(v.Version, "-SNAPSHOT") {
+				badges = append(badges, "snapshot")
+			}
+			meta := ""
+			if len(f.SHA256) >= 12 {
+				meta = "sha256:" + f.SHA256[:12]
+			}
+			filesURL := ""
+			if isMavenArchiveFile(f.Filename) {
+				filesURL = "/packages/maven/" + repo + "/-/files/" + url.PathEscape(v.Version) + "?file=" + url.QueryEscape(f.Filename)
+			}
+			rows = append(rows, versionRow{
+				Version:     v.Version,
+				Filename:    f.Filename,
+				Badges:      badges,
+				Meta:        meta,
+				Size:        formatBytes(f.Size),
+				DownloadURL: fmt.Sprintf("%s/pkg/maven/%s/%s/%s/%s", baseURL, groupPath, url.PathEscape(artifactID), url.PathEscape(v.Version), url.PathEscape(f.Filename)),
+				FilesURL:    filesURL,
+				OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+			})
+		}
+	}
+
+	desc := idx.Description
+	if desc == "" && idx.Name != "" && idx.Name != groupID+":"+artifactID {
+		desc = idx.Name
+	}
+	return packageDetailData{
+		Ecosystem:     "maven",
+		EcoLabel:      "Maven",
+		Repo:          repo,
+		DisplayName:   groupID + ":" + artifactID,
+		LatestVersion: idx.Latest,
+		Description:   desc,
+		POMLicense:    idx.License,
+		POMDeps:       idx.Dependencies,
+		Snippets:      mavenSnippets(baseURL, groupID, artifactID, idx.Latest),
+		Versions:      rows,
+	}, nil
+}
+
+func (h *handler) loadCachedMavenDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	groupID, artifactID, _ := maven.CoordinateFromRepo(repo)
+	var tags []string
+	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
+		if err != nil {
+			return packageDetailData{}, err
+		}
+		if tag == "_index" || tag == "_refs" {
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	if len(tags) == 0 {
+		return packageDetailData{}, oci.ErrNameUnknown
+	}
+	slices.SortFunc(tags, func(a, b string) int { return strings.Compare(b, a) })
+
+	latest := packages.DecodeTag(tags[0])
+	var (
+		rows       []versionRow
+		desc       string
+		pomLicense string
+		pomDeps    []maven.POMDependency
+	)
+	for ti, tag := range tags {
+		ver := packages.DecodeTag(tag)
+		mr, err := h.scopedReg.GetTag(ctx, repo, tag)
+		if err != nil {
+			continue
+		}
+		mRaw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
+		_ = mr.Close()
+		if readErr != nil {
+			continue
+		}
+		var m oci.IndexOrManifest
+		if json.Unmarshal(mRaw, &m) != nil {
+			continue
+		}
+		if g := m.Annotations[maven.AnnotationGroupID]; g != "" {
+			groupID = g
+		}
+		if a := m.Annotations[maven.AnnotationArtifactID]; a != "" {
+			artifactID = a
+		}
+		groupPath := strings.ReplaceAll(groupID, ".", "/")
+		for _, l := range m.Layers {
+			fname := l.Annotations["org.opencontainers.image.title"]
+			if fname == "" {
+				continue
+			}
+			if ti == 0 && strings.HasSuffix(strings.ToLower(fname), ".pom") && l.Size <= 4<<20 {
+				if br, err := h.scopedReg.GetBlob(ctx, repo, l.Digest); err == nil {
+					if pomRaw, err := io.ReadAll(io.LimitReader(br, 4<<20)); err == nil {
+						if info := maven.ParsePOM(pomRaw); info != nil {
+							if info.Description != "" {
+								desc = info.Description
+							} else if info.Name != "" {
+								desc = info.Name
+							}
+							pomLicense = info.License
+							pomDeps = info.Dependencies
+						}
+					}
+					_ = br.Close()
+				}
+			}
+			meta := ""
+			if hStr, ok := strings.CutPrefix(string(l.Digest), "sha256:"); ok && len(hStr) >= 12 {
+				meta = "sha256:" + hStr[:12]
+			}
+			filesURL := ""
+			if isMavenArchiveFile(fname) {
+				filesURL = "/packages/maven/" + repo + "/-/files/" + url.PathEscape(ver) + "?file=" + url.QueryEscape(fname)
+			}
+			rows = append(rows, versionRow{
+				Version:     ver,
+				Filename:    fname,
+				Meta:        meta,
+				Size:        formatBytes(l.Size),
+				DownloadURL: fmt.Sprintf("%s/pkg/maven/%s/%s/%s/%s", baseURL, groupPath, url.PathEscape(artifactID), url.PathEscape(ver), url.PathEscape(fname)),
+				FilesURL:    filesURL,
+				OCIURL:      "/" + repo + ":" + url.PathEscape(tag),
+			})
+		}
+	}
+	if desc == "" {
+		desc = "Cached pull-through Maven artifact"
+	}
+	return packageDetailData{
+		Ecosystem:     "maven",
+		EcoLabel:      "Maven",
+		Repo:          repo,
+		DisplayName:   groupID + ":" + artifactID,
+		LatestVersion: latest,
+		Description:   desc,
+		POMLicense:    pomLicense,
+		POMDeps:       pomDeps,
+		Snippets:      mavenSnippets(baseURL, groupID, artifactID, latest),
+		Versions:      rows,
 	}, nil
 }
 

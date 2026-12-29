@@ -141,10 +141,10 @@ func selectArchiveLayer(eco string, layers []oci.Descriptor, requestedFile strin
 	for _, l := range layers {
 		mt := strings.ToLower(l.MediaType)
 		title := strings.ToLower(l.Annotations["org.opencontainers.image.title"])
-		if strings.Contains(mt, "zip") || strings.Contains(mt, "gzip") || strings.Contains(mt, "tar") || strings.Contains(mt, "crate") || strings.Contains(mt, "nupkg") || strings.Contains(mt, "wheel") {
+		if strings.Contains(mt, "zip") || strings.Contains(mt, "gzip") || strings.Contains(mt, "tar") || strings.Contains(mt, "crate") || strings.Contains(mt, "nupkg") || strings.Contains(mt, "wheel") || strings.Contains(mt, "java-archive") {
 			return l, true
 		}
-		if strings.HasSuffix(title, ".zip") || strings.HasSuffix(title, ".tgz") || strings.HasSuffix(title, ".tar.gz") || strings.HasSuffix(title, ".whl") || strings.HasSuffix(title, ".crate") || strings.HasSuffix(title, ".nupkg") {
+		if strings.HasSuffix(title, ".zip") || strings.HasSuffix(title, ".tgz") || strings.HasSuffix(title, ".tar.gz") || strings.HasSuffix(title, ".whl") || strings.HasSuffix(title, ".crate") || strings.HasSuffix(title, ".nupkg") || strings.HasSuffix(title, ".jar") || strings.HasSuffix(title, ".war") || strings.HasSuffix(title, ".aar") {
 			return l, true
 		}
 	}

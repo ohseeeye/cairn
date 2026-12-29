@@ -14,6 +14,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
+	"github.com/ohseeeye/cairn/internal/packages/maven"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
@@ -35,6 +36,7 @@ var allEcosystems = []ecosystemMeta{
 	{Key: "cargo", Label: "Cargo", ArtifactType: cargo.ArtifactType},
 	{Key: "nuget", Label: "NuGet", ArtifactType: nuget.ArtifactType},
 	{Key: "composer", Label: "Composer", ArtifactType: composer.ArtifactType},
+	{Key: "maven", Label: "Maven", ArtifactType: maven.ArtifactType},
 	{Key: "apt", Label: "APT", ArtifactType: apt.ArtifactType},
 }
 
@@ -107,6 +109,16 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 				}
 			}
 			return "composer", "Composer", name
+		case maven.ArtifactType:
+			g := annotations[maven.AnnotationGroupID]
+			a := annotations[maven.AnnotationArtifactID]
+			if g != "" && a != "" {
+				return "maven", "Maven", g + ":" + a
+			}
+			if g, a, ok := maven.CoordinateFromRepo(repo); ok {
+				return "maven", "Maven", g + ":" + a
+			}
+			return "maven", "Maven", repo
 		case apt.ArtifactType:
 			name := annotations[apt.AnnotationPackage]
 			if name == "" {
@@ -148,6 +160,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	case strings.HasSuffix(repo, "/"+composer.ModuleName):
 		if p, ok := composer.PackageFromRepo(repo); ok {
 			return "composer", "Composer", p
+		}
+	case strings.HasSuffix(repo, "/"+maven.ModuleName):
+		if g, a, ok := maven.CoordinateFromRepo(repo); ok {
+			return "maven", "Maven", g + ":" + a
 		}
 	case strings.HasSuffix(repo, "/"+apt.ModuleName):
 		if p, ok := apt.PackageFromRepo(repo); ok {
