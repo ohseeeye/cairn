@@ -14,13 +14,14 @@ import (
 // PackagesConfig configures Cairn's composable non-OCI package ecosystems
 // mounted under /pkg/<ecosystem> and Git hosting under /git/.
 type PackagesConfig struct {
-	Go    *PackageEcosystemConfig `yaml:"go"`
-	NPM   *PackageEcosystemConfig `yaml:"npm"`
-	PyPI  *PackageEcosystemConfig `yaml:"pypi"`
-	Cargo *PackageEcosystemConfig `yaml:"cargo"`
-	NuGet *PackageEcosystemConfig `yaml:"nuget"`
-	APT   *APTConfig              `yaml:"apt"`
-	Git   *GitConfig              `yaml:"git"`
+	Go       *PackageEcosystemConfig `yaml:"go"`
+	NPM      *PackageEcosystemConfig `yaml:"npm"`
+	PyPI     *PackageEcosystemConfig `yaml:"pypi"`
+	Cargo    *PackageEcosystemConfig `yaml:"cargo"`
+	NuGet    *PackageEcosystemConfig `yaml:"nuget"`
+	Composer *PackageEcosystemConfig `yaml:"composer"`
+	APT      *APTConfig              `yaml:"apt"`
+	Git      *GitConfig              `yaml:"git"`
 }
 
 // APTConfig configures Debian/Ubuntu APT repository hosting under /pkg/apt.
@@ -139,6 +140,7 @@ func (p *PackagesConfig) resolvePaths(baseDir string) {
 	p.PyPI.resolvePaths(baseDir)
 	p.Cargo.resolvePaths(baseDir)
 	p.NuGet.resolvePaths(baseDir)
+	p.Composer.resolvePaths(baseDir)
 	if p.APT != nil && p.APT.SigningKeyFile != "" && !filepath.IsAbs(p.APT.SigningKeyFile) {
 		p.APT.SigningKeyFile = filepath.Join(baseDir, p.APT.SigningKeyFile)
 	}
@@ -184,6 +186,11 @@ func (p PackagesConfig) Validate() error {
 	if p.NuGet != nil {
 		if err := p.NuGet.Validate(); err != nil {
 			return fmt.Errorf("nuget: %w", err)
+		}
+	}
+	if p.Composer != nil {
+		if err := p.Composer.Validate(); err != nil {
+			return fmt.Errorf("composer: %w", err)
 		}
 	}
 	if p.APT != nil && p.APT.SigningKeyFile != "" && strings.TrimSpace(p.APT.SigningKeyFile) == "" {

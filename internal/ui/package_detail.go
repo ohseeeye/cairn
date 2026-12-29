@@ -19,6 +19,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
+	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
@@ -116,6 +117,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail, err = h.loadCargoDetail(r.Context(), repo, baseURL)
 	case "nuget":
 		detail, err = h.loadNuGetDetail(r.Context(), repo, baseURL)
+	case "composer":
+		detail, err = h.loadComposerDetail(r.Context(), repo, baseURL)
 	case "apt":
 		detail, err = h.loadAPTDetail(r.Context(), repo, baseURL)
 	default:
@@ -219,6 +222,11 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 	case "nuget":
 		snippets = []snippet{
 			{Label: "Add NuGet source", Code: fmt.Sprintf("dotnet nuget add source %s/pkg/nuget/v3/index.json --name cairn", baseURL)},
+		}
+	case "composer":
+		snippets = []snippet{
+			{Label: "Configure Composer repo", Code: fmt.Sprintf("composer config repositories.cairn composer %s/pkg/composer", baseURL)},
+			{Label: "Require package", Code: fmt.Sprintf("composer require %s", displayName)},
 		}
 	}
 
@@ -657,6 +665,63 @@ func (h *handler) loadNuGetDetail(ctx context.Context, repo, baseURL string) (pa
 		Snippets: []snippet{
 			{Label: "Add NuGet source", Code: fmt.Sprintf("dotnet nuget add source %s/pkg/nuget/v3/index.json --name cairn", baseURL)},
 			{Label: "Add package", Code: fmt.Sprintf("dotnet add package %s --version %s --source cairn", pkgID, idx.Latest)},
+		},
+		Versions: rows,
+	}, nil
+}
+
+func (h *handler) loadComposerDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx composer.PackageIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	pkgName := idx.Name
+	if pkgName == "" {
+		if p, ok := composer.PackageFromRepo(repo); ok {
+			pkgName = p
+		} else {
+			pkgName = repo
+		}
+	}
+
+	rows := make([]versionRow, 0, len(idx.Versions))
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		var badges []string
+		if v.Type != "" && v.Type != "library" {
+			badges = append(badges, v.Type)
+		}
+		meta := ""
+		if len(v.SHA256) >= 12 {
+			meta = "sha256:" + v.SHA256[:12]
+		}
+		rows = append(rows, versionRow{
+			Version:     v.Version,
+			Filename:    strings.ReplaceAll(pkgName, "/", "-") + "-" + v.Version + ".zip",
+			Badges:      badges,
+			Meta:        meta,
+			Size:        formatBytes(v.Size),
+			DownloadURL: fmt.Sprintf("%s/pkg/composer/dist/%s/%s.zip", baseURL, pkgName, url.PathEscape(v.Version)),
+			FilesURL:    "/packages/composer/" + repo + "/-/files/" + url.PathEscape(v.Version),
+			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+		})
+	}
+
+	return packageDetailData{
+		Ecosystem:     "composer",
+		EcoLabel:      "Composer",
+		Repo:          repo,
+		DisplayName:   pkgName,
+		LatestVersion: idx.Latest,
+		Description:   idx.Description,
+		Snippets: []snippet{
+			{Label: "Configure Composer repository", Code: fmt.Sprintf("composer config repositories.cairn composer %s/pkg/composer", baseURL)},
+			{Label: "Require package", Code: fmt.Sprintf("composer require %s", pkgName)},
+			{Label: "Publish zip archive", Code: fmt.Sprintf("curl -X PUT --data-binary @pkg.zip %s/pkg/composer/upload?version=%s", baseURL, idx.Latest)},
 		},
 		Versions: rows,
 	}, nil

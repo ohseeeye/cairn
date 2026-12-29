@@ -12,6 +12,7 @@ import (
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
+	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
@@ -33,6 +34,7 @@ var allEcosystems = []ecosystemMeta{
 	{Key: "pypi", Label: "PyPI", ArtifactType: pypi.ArtifactType},
 	{Key: "cargo", Label: "Cargo", ArtifactType: cargo.ArtifactType},
 	{Key: "nuget", Label: "NuGet", ArtifactType: nuget.ArtifactType},
+	{Key: "composer", Label: "Composer", ArtifactType: composer.ArtifactType},
 	{Key: "apt", Label: "APT", ArtifactType: apt.ArtifactType},
 }
 
@@ -95,6 +97,16 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 				}
 			}
 			return "nuget", "NuGet", name
+		case composer.ArtifactType:
+			name := annotations[composer.AnnotationPackage]
+			if name == "" {
+				if p, ok := composer.PackageFromRepo(repo); ok {
+					name = p
+				} else {
+					name = repo
+				}
+			}
+			return "composer", "Composer", name
 		case apt.ArtifactType:
 			name := annotations[apt.AnnotationPackage]
 			if name == "" {
@@ -132,6 +144,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 	case strings.HasSuffix(repo, "/"+nuget.ModuleName):
 		if p, ok := nuget.PackageFromRepo(repo); ok {
 			return "nuget", "NuGet", p
+		}
+	case strings.HasSuffix(repo, "/"+composer.ModuleName):
+		if p, ok := composer.PackageFromRepo(repo); ok {
+			return "composer", "Composer", p
 		}
 	case strings.HasSuffix(repo, "/"+apt.ModuleName):
 		if p, ok := apt.PackageFromRepo(repo); ok {

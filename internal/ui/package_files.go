@@ -353,7 +353,7 @@ func detectCommonArchivePrefix(eco string, paths []string) string {
 		}
 	}
 	// Only strip if the ecosystem normally wraps everything in one root folder.
-	if eco == "npm" || eco == "cargo" || eco == "pypi" {
+	if eco == "npm" || eco == "cargo" || eco == "pypi" || eco == "composer" {
 		return candidate
 	}
 	return ""

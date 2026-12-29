@@ -46,7 +46,7 @@ func (c *cacheRedirectRegistry) Redirect(r *http.Request, desc oci.Descriptor, r
 
 // ParseUpstreamCacheNamespace extracts the logical upstream name and identity
 // hash from Cairn's cache namespace format (e.g. "dockerhub-<sha256>" or
-// "npm-npmjs-<sha256>").
+// "pkg-npm-npmjs-<sha256>").
 func ParseUpstreamCacheNamespace(namespace string) (name, id string) {
 	if i := strings.LastIndexByte(namespace, '-'); i > 0 && len(namespace)-i-1 >= 16 {
 		prefix := namespace[:i]
@@ -54,9 +54,11 @@ func ParseUpstreamCacheNamespace(namespace string) (name, id string) {
 		if len(hash) > 16 {
 			hash = hash[:16]
 		}
-		// Strip ecosystem prefix ("npm-npmjs" -> "npmjs") when present.
-		if _, rest, ok := strings.Cut(prefix, "-"); ok && rest != "" {
-			prefix = rest
+		// Strip "pkg-<ecosystem>-" prefix (e.g. "pkg-npm-npmjs" -> "npmjs").
+		if rest, ok := strings.CutPrefix(prefix, "pkg-"); ok {
+			if _, afterEco, ok := strings.Cut(rest, "-"); ok && afterEco != "" {
+				prefix = afterEco
+			}
 		}
 		return prefix, hash
 	}

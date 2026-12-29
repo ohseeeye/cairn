@@ -149,3 +149,12 @@ upstreams:
 #         exclude: ["MyCorp.*"]
 #         index_ttl: 5m                       # cache version lists for 5m
 #         fallback_on_error: true             # serve stale version lists on upstream network errors
+#   composer:
+#     enabled: true # default: true (mounted at /pkg/composer)
+#     upstreams:
+#       - name: packagist
+#         url: https://repo.packagist.org
+#         match: ["**"]
+#         exclude: ["mycorp/**"]
+#         index_ttl: 5m                       # cache p2 metadata for 5m
+#         fallback_on_error: true             # serve stale metadata on upstream network errors

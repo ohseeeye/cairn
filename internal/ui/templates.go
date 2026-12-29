@@ -201,8 +201,9 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-npm   { background: rgba(203,56,55,0.16);   color: #dc2626; }
     .badge-pypi  { background: rgba(55,118,171,0.18);  color: #2563eb; }
     .badge-cargo { background: rgba(217,119,6,0.18);   color: #d97706; }
-    .badge-nuget { background: rgba(99,102,241,0.18);  color: #4f46e5; }
-    .badge-apt   { background: rgba(190,18,60,0.16);   color: #be123c; }
+    .badge-nuget    { background: rgba(99,102,241,0.18);  color: #4f46e5; }
+    .badge-composer { background: rgba(139,92,246,0.18);  color: #7c3aed; }
+    .badge-apt      { background: rgba(190,18,60,0.16);   color: #be123c; }
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
     .badge-pub   { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
@@ -214,8 +215,9 @@ const layoutHTML = `<!DOCTYPE html>
       .badge-npm   { color: #f87171; }
       .badge-pypi  { color: #60a5fa; }
       .badge-cargo { color: #fbbf24; }
-      .badge-nuget { color: #818cf8; }
-      .badge-apt   { color: #fb7185; }
+      .badge-nuget    { color: #818cf8; }
+      .badge-composer { color: #a78bfa; }
+      .badge-apt      { color: #fb7185; }
     }
     .repo-list { display: flex; flex-direction: column; gap: 10px; }
     .repo-row {
@@ -429,7 +431,7 @@ const catalogContentHTML = `
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, APT)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, APT)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
 </form>

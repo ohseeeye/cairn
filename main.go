@@ -22,6 +22,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
+	"github.com/ohseeeye/cairn/internal/packages/composer"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
 	"github.com/ohseeeye/cairn/internal/packages/nuget"
@@ -299,7 +300,7 @@ func buildPackageRouter(
 	basicAuth *auth.BasicAuthenticator,
 ) (*packages.Router, error) {
 	var modules []packages.Module
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
@@ -307,6 +308,7 @@ func buildPackageRouter(
 		pypiCfg = cfg.Packages.PyPI
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
+		composerCfg = cfg.Packages.Composer
 		aptCfg = cfg.Packages.APT
 	}
 	if goCfg.IsEnabled() {
@@ -363,6 +365,17 @@ func buildPackageRouter(
 			}
 		}
 		modules = append(modules, nuget.NewWithOptions(&nuget.Options{Upstreams: nugetUpstreams}))
+	}
+	if composerCfg.IsEnabled() {
+		var composerUpstreams []*packages.Upstream
+		if composerCfg != nil && len(composerCfg.Upstreams) > 0 {
+			var err error
+			composerUpstreams, err = packages.OpenUpstreams(composer.ModuleName, composerCfg.Upstreams, newCache)
+			if err != nil {
+				return nil, err
+			}
+		}
+		modules = append(modules, composer.NewWithOptions(&composer.Options{Upstreams: composerUpstreams}))
 	}
 	if aptCfg.IsEnabled() {
 		aptSigner, err := resolveAPTSigner(aptCfg, rt)
@@ -504,7 +517,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		})
 	}
 
-	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg *config.PackageEcosystemConfig
+	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg *config.PackageEcosystemConfig
 	var aptCfg *config.APTConfig
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
@@ -513,6 +526,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		pypiCfg = cfg.Packages.PyPI
 		cargoCfg = cfg.Packages.Cargo
 		nugetCfg = cfg.Packages.NuGet
+		composerCfg = cfg.Packages.Composer
 		aptCfg = cfg.Packages.APT
 		gitCfg = cfg.Packages.Git
 	}
@@ -553,6 +567,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 			toEco("pypi", "PyPI", "/pkg/pypi", pypiCfg),
 			toEco("cargo", "Cargo", "/pkg/cargo", cargoCfg),
 			toEco("nuget", "NuGet", "/pkg/nuget", nugetCfg),
+			toEco("composer", "Composer", "/pkg/composer", composerCfg),
 			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
 		},
 	}
