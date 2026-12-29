@@ -205,6 +205,7 @@ const layoutHTML = `<!DOCTYPE html>
     .badge-composer { background: rgba(139,92,246,0.18);  color: #7c3aed; }
     .badge-maven    { background: rgba(13,148,136,0.16);  color: #0f766e; }
     .badge-rubygems { background: rgba(190,24,93,0.16);   color: #be185d; }
+    .badge-generic  { background: rgba(5,150,105,0.16);   color: #047857; }
     .badge-apt      { background: rgba(190,18,60,0.16);   color: #be123c; }
     .badge-tag   { background: var(--surface-2); color: var(--muted); text-transform: none; font-family: ui-monospace, monospace; }
     .badge-warn  { background: rgba(220,38,38,0.16); color: var(--danger); text-transform: none; }
@@ -221,6 +222,7 @@ const layoutHTML = `<!DOCTYPE html>
       .badge-composer { color: #a78bfa; }
       .badge-maven    { color: #2dd4bf; }
       .badge-rubygems { color: #f472b6; }
+      .badge-generic  { color: #34d399; }
       .badge-apt      { color: #fb7185; }
     }
     .repo-list { display: flex; flex-direction: column; gap: 10px; }
@@ -435,7 +437,7 @@ const catalogContentHTML = `
   {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, APT)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, Generic, APT)..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{if .SelectedType}}/?type={{.SelectedType}}{{else}}/{{end}}">Clear</a>{{end}}
 </form>
@@ -722,12 +724,12 @@ const packageDetailContentHTML = `
 
 {{if .ReadmeHTML}}
   <div class="card">
-    <div class="snippet-label" style="margin-bottom:14px;">README</div>
+    <div class="snippet-label" style="margin-bottom:14px;">{{if eq .Ecosystem "generic"}}Release Notes{{else}}README{{end}}</div>
     <article class="markdown-body">{{.ReadmeHTML}}</article>
   </div>
 {{else if .Readme}}
   <div class="card">
-    <div class="snippet-label">README</div>
+    <div class="snippet-label">{{if eq .Ecosystem "generic"}}Release Notes{{else}}README{{end}}</div>
     <pre class="readme">{{.Readme}}</pre>
   </div>
 {{end}}

@@ -176,3 +176,5 @@ upstreams:
 #         exclude: ["mycorp-*"]
 #         index_ttl: 5m                       # cache Compact Index /info and /versions for 5m
 #         fallback_on_error: true             # serve stale indexes on upstream network errors
+#   generic:
+#     enabled: true # default: true (mounted at /pkg/generic)

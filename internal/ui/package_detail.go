@@ -20,6 +20,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/composer"
+	"github.com/ohseeeye/cairn/internal/packages/generic"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/maven"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -129,6 +130,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		detail, err = h.loadMavenDetail(r.Context(), repo, baseURL)
 	case "rubygems":
 		detail, err = h.loadRubyGemsDetail(r.Context(), repo, baseURL)
+	case "generic":
+		detail, err = h.loadGenericDetail(r.Context(), repo, baseURL)
 	case "apt":
 		detail, err = h.loadAPTDetail(r.Context(), repo, baseURL)
 	default:
@@ -151,7 +154,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	// Enrich with README / Files link from latest archive when applicable.
-	if detail.LatestVersion != "" && eco != "git" && eco != "apt" {
+	if detail.LatestVersion != "" && eco != "git" && eco != "apt" && eco != "generic" {
 		detail.FilesURL = "/packages/" + eco + "/" + repo + "/-/files/" + url.PathEscape(detail.LatestVersion)
 		if detail.ReadmeHTML == "" && detail.Readme == "" {
 			if arch, err := h.loadPackageArchive(r.Context(), eco, repo, detail.LatestVersion, ""); err == nil {
@@ -1145,6 +1148,122 @@ func (h *handler) loadCachedRubyGemsDetail(ctx context.Context, repo, baseURL st
 		Snippets:      rubygemsSnippets(baseURL, gemName, latest),
 		Versions:      rows,
 	}, nil
+}
+
+func isGenericArchiveFile(filename string) bool {
+	lower := strings.ToLower(filename)
+	return strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".zip")
+}
+
+func (h *handler) loadGenericDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {
+	raw, err := h.readIndexConfig(ctx, repo)
+	if err != nil {
+		return packageDetailData{}, err
+	}
+	var idx generic.PackageIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return packageDetailData{}, err
+	}
+	pkgName := idx.Name
+	if pkgName == "" {
+		if p, ok := generic.PackageFromRepo(repo); ok {
+			pkgName = p
+		} else {
+			pkgName = repo
+		}
+	}
+
+	var (
+		rows        []versionRow
+		latestNotes string
+		sampleFile  string
+		latestFiles string
+	)
+	for i := len(idx.Versions) - 1; i >= 0; i-- {
+		v := idx.Versions[i]
+		if v.Version == idx.Latest && v.Notes != "" {
+			latestNotes = v.Notes
+		}
+		for _, f := range v.Files {
+			if sampleFile == "" {
+				sampleFile = f.Filename
+			}
+			var badges []string
+			if v.Version == idx.Latest {
+				badges = append(badges, "latest")
+			}
+			meta := ""
+			if len(f.SHA256) >= 12 {
+				meta = "sha256:" + f.SHA256[:12]
+			}
+			filesURL := ""
+			if isGenericArchiveFile(f.Filename) {
+				filesURL = "/packages/generic/" + repo + "/-/files/" + url.PathEscape(v.Version) + "?file=" + url.QueryEscape(f.Filename)
+				if v.Version == idx.Latest && latestFiles == "" {
+					latestFiles = filesURL
+				}
+			}
+			rows = append(rows, versionRow{
+				Version:     v.Version,
+				Filename:    f.Filename,
+				Badges:      badges,
+				Meta:        meta,
+				Size:        formatBytes(f.Size),
+				DownloadURL: fmt.Sprintf("%s/pkg/generic/%s/%s/%s", baseURL, pkgName, url.PathEscape(v.Version), url.PathEscape(f.Filename)),
+				FilesURL:    filesURL,
+				OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+			})
+		}
+	}
+	if sampleFile == "" {
+		sampleFile = "artifact.tar.gz"
+	}
+	latestVer := idx.Latest
+	if latestVer == "" {
+		latestVer = "v1.0.0"
+	}
+
+	var readmeHTML template.HTML
+	var hasMermaid bool
+	if strings.TrimSpace(latestNotes) != "" {
+		if res, err := renderMarkdown([]byte(latestNotes), "", "", ""); err == nil {
+			readmeHTML = res.HTML
+			hasMermaid = res.HasMermaid
+		}
+	}
+
+	detail := packageDetailData{
+		Ecosystem:     "generic",
+		EcoLabel:      "Generic",
+		Repo:          repo,
+		DisplayName:   pkgName,
+		LatestVersion: idx.Latest,
+		Description:   idx.Description,
+		ReadmeHTML:    readmeHTML,
+		FilesURL:      latestFiles,
+		Snippets: []snippet{
+			{
+				Label: "Download latest asset",
+				Code:  fmt.Sprintf("curl -fSLO %s/pkg/generic/%s/latest/%s\ncurl -fsSL %s/pkg/generic/%s/latest/SHA256SUMS", baseURL, pkgName, sampleFile, baseURL, pkgName),
+			},
+			{
+				Label: "Upload release asset",
+				Code:  fmt.Sprintf("curl -T ./%s %s/pkg/generic/%s/%s/%s", sampleFile, baseURL, pkgName, latestVer, sampleFile),
+			},
+		},
+		Versions: rows,
+	}
+	if hasMermaid {
+		detail.basePageData.HasMermaid = true
+	}
+
+	// Link to companion Cairn Git repository if one exists for this package name.
+	if cleanGit, gitRepo, err := gitpkg.RepoForGit(pkgName); err == nil {
+		if _, err := h.scopedReg.ResolveTag(ctx, gitRepo, "_refs"); err == nil {
+			detail.GitURL = "/git/" + cleanGit
+		}
+	}
+	return detail, nil
 }
 
 func (h *handler) loadGitDetail(ctx context.Context, repo, baseURL string) (packageDetailData, error) {

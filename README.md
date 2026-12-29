@@ -16,7 +16,7 @@ small-team registries — with a small, strictly validated YAML configuration:
 - **Storage**: `sqlite` (persistent single directory with indexed catalog/manifest discovery, default), `s3` (stateless S3-compatible object store via `ocis3` / `pail-go`), or `memory` (ephemeral)
 - **Transport**: plain `http` (default `127.0.0.1:5000`; put a reverse proxy such as Caddy or Tailscale Serve in front for TLS, custom domains, or tailnet access)
 - **Auth**: none (default), `auth.basic` (`argon2id` / `bcrypt` hashes or `htpasswd`), `auth.tokens` (Bearer / Cargo / NuGet `X-NuGet-ApiKey` / PyPI `__token__`), and optional repository-scoped `permissions` (`pull`/`push`/`delete`) + `auth.anonymous` rules shared across `/v2/` and `/pkg/*`
-- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), **Composer v2** (`/pkg/composer`), **Maven 2** (`/pkg/maven`), **RubyGems** (`/pkg/rubygems`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
+- **Packages & Git**: OCI containers/artifacts at `/v2/` plus composable registries backed directly by OCI storage — **Git Smart HTTP** (`/git`), **Go modules** (`/pkg/go`), **npm** (`/pkg/npm`), **PyPI** (`/pkg/pypi`), **Cargo** (`/pkg/cargo`), **NuGet v3** (`/pkg/nuget`), **Composer v2** (`/pkg/composer`), **Maven 2** (`/pkg/maven`), **RubyGems** (`/pkg/rubygems`), **Generic binary releases** (`/pkg/generic`), and **Debian/Ubuntu APT** (`/pkg/apt`, binary `.deb` + `deb-src` source packages with pure-Go OpenPGP signing), with local hosting and optional pull-through caching
 - **Batteries included**: OCI pull-through caches (`upstreams`) and Cairn's package-aware web UI layered seamlessly in front of [`ociui`](https://github.com/ohseeeye/oci) (enabled with management actions by default)
 
 ### Need something else?
@@ -516,6 +516,24 @@ GEM_HOST_API_KEY="$TOKEN" gem push --host http://127.0.0.1:5000/pkg/rubygems acm
 
 # Use as a Bundler mirror or Gemfile source
 bundle config mirror.https://rubygems.org http://127.0.0.1:5000/pkg/rubygems
+```
+
+#### Generic Packages / Binary Releases (`/pkg/generic`)
+
+- **Endpoints:** `PUT /pkg/generic/<pkg...>/<ver>/<filename>` (streaming upload up to 2 GiB with `X-Cairn-Description`), `PUT /pkg/generic/<pkg...>/<ver>/_notes` (Markdown release notes), `GET`/`HEAD /pkg/generic/<pkg...>/<ver|latest>/<filename>` (with S3 presigned redirects), dynamic `<filename>.sha256` / `<filename>.sha512` / `SHA256SUMS`, `GET /pkg/generic/<pkg...>/versions.json`, and `DELETE /pkg/generic/<pkg...>/<ver>[/<filename>]`
+- **OCI layout:** `<pkg...>/generic:<ver>` stores all uploaded binaries/assets as OCI layers; `_index` maintains versions, SHA-256/SHA-512 checksums, and release notes. Auto-links to companion `/git/<pkg...>` repos when present.
+- **Client usage:**
+
+```sh
+# Upload binaries and optional Markdown release notes
+curl -H "Authorization: Bearer $TOKEN" -T dist/cairn-linux-amd64 \
+  http://127.0.0.1:5000/pkg/generic/ohseeeye/cairn/v1.0.0/cairn-linux-amd64
+curl -H "Authorization: Bearer $TOKEN" -X PUT --data-binary @RELEASE_NOTES.md \
+  http://127.0.0.1:5000/pkg/generic/ohseeeye/cairn/v1.0.0/_notes
+
+# Download latest binary + verify SHA256SUMS
+curl -fSLO http://127.0.0.1:5000/pkg/generic/ohseeeye/cairn/latest/cairn-linux-amd64
+curl -fsSL http://127.0.0.1:5000/pkg/generic/ohseeeye/cairn/latest/SHA256SUMS | sha256sum -c -
 ```
 
 #### Debian / Ubuntu APT (`/pkg/apt`)

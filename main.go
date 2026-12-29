@@ -23,6 +23,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/composer"
+	"github.com/ohseeeye/cairn/internal/packages/generic"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
 	"github.com/ohseeeye/cairn/internal/packages/maven"
 	"github.com/ohseeeye/cairn/internal/packages/npm"
@@ -303,6 +304,7 @@ func buildPackageRouter(
 ) (*packages.Router, error) {
 	var modules []packages.Module
 	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
+	var genericCfg *config.GenericConfig
 	var aptCfg *config.APTConfig
 	if cfg.Packages != nil {
 		goCfg = cfg.Packages.Go
@@ -313,6 +315,7 @@ func buildPackageRouter(
 		composerCfg = cfg.Packages.Composer
 		mavenCfg = cfg.Packages.Maven
 		rubygemsCfg = cfg.Packages.RubyGems
+		genericCfg = cfg.Packages.Generic
 		aptCfg = cfg.Packages.APT
 	}
 	if goCfg.IsEnabled() {
@@ -402,6 +405,9 @@ func buildPackageRouter(
 			}
 		}
 		modules = append(modules, rubygems.NewWithOptions(&rubygems.Options{Upstreams: rubygemsUpstreams}))
+	}
+	if genericCfg.IsEnabled() {
+		modules = append(modules, generic.New())
 	}
 	if aptCfg.IsEnabled() {
 		aptSigner, err := resolveAPTSigner(aptCfg, rt)
@@ -544,6 +550,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 	}
 
 	var goCfg, npmCfg, pypiCfg, cargoCfg, nugetCfg, composerCfg, mavenCfg, rubygemsCfg *config.PackageEcosystemConfig
+	var genericCfg *config.GenericConfig
 	var aptCfg *config.APTConfig
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
@@ -555,6 +562,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		composerCfg = cfg.Packages.Composer
 		mavenCfg = cfg.Packages.Maven
 		rubygemsCfg = cfg.Packages.RubyGems
+		genericCfg = cfg.Packages.Generic
 		aptCfg = cfg.Packages.APT
 		gitCfg = cfg.Packages.Git
 	}
@@ -598,6 +606,7 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 			toEco("composer", "Composer", "/pkg/composer", composerCfg),
 			toEco("maven", "Maven", "/pkg/maven", mavenCfg),
 			toEco("rubygems", "RubyGems", "/pkg/rubygems", rubygemsCfg),
+			{Name: "generic", DisplayName: "Generic", MountPath: "/pkg/generic", Enabled: genericCfg.IsEnabled()},
 			{Name: "apt", DisplayName: "APT", MountPath: "/pkg/apt", Enabled: aptCfg.IsEnabled()},
 		},
 	}

@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"html/template"
@@ -25,6 +26,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/packages/generic"
 )
 
 const (
@@ -90,6 +92,7 @@ type gitRepoHeader struct {
 	BasePath      string // "/git/<displayName>"
 	CloneURL      string
 	OCIURL        string
+	ReleasesURL   string
 	ActiveTab     string // "code", "commits", "refs"
 	CurrentRef    string
 	DefaultBranch string
@@ -372,7 +375,7 @@ func resolveCommitForRef(st *gitpkg.RepoState, objStore *gitpkg.ObjectStore, ref
 	return nil, plumbing.ErrObjectNotFound
 }
 
-func buildRepoHeader(st *gitpkg.RepoState, ociRepo, displayName, baseURL, currentRef, activeTab string) gitRepoHeader {
+func (h *handler) buildRepoHeader(ctx context.Context, st *gitpkg.RepoState, ociRepo, displayName, baseURL, currentRef, activeTab string) gitRepoHeader {
 	basePath := "/git/" + displayName
 	opts := make([]gitRefOption, 0, len(st.Refs))
 	for _, full := range gitpkg.SortedRefNames(st.Refs) {
@@ -396,12 +399,19 @@ func buildRepoHeader(st *gitpkg.RepoState, ociRepo, displayName, baseURL, curren
 		}
 	}
 	escRef := escapePathSegments(currentRef)
+	releasesURL := ""
+	if genRepo, err := generic.RepoForPackage(displayName); err == nil {
+		if _, err := h.scopedReg.ResolveTag(ctx, genRepo, "_index"); err == nil {
+			releasesURL = "/packages/generic/" + genRepo
+		}
+	}
 	return gitRepoHeader{
 		DisplayName:   displayName,
 		OCIRepo:       ociRepo,
 		BasePath:      basePath,
 		CloneURL:      fmt.Sprintf("%s/git/%s.git", baseURL, displayName),
 		OCIURL:        "/" + ociRepo + "/tags/list",
+		ReleasesURL:   releasesURL,
 		ActiveTab:     activeTab,
 		CurrentRef:    currentRef,
 		DefaultBranch: defaultRefName(st),
@@ -466,7 +476,7 @@ func (h *handler) renderGitTree(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL, ref, subPath string,
 ) {
-	header := buildRepoHeader(st, ociRepo, displayName, baseURL, ref, "code")
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
 
 	if len(st.Refs) == 0 {
 		data := gitTreePageData{
@@ -629,7 +639,7 @@ func (h *handler) renderGitBlob(
 		return
 	}
 
-	header := buildRepoHeader(st, ociRepo, displayName, baseURL, ref, "code")
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "code")
 	escRef := escapePathSegments(ref)
 	escPath := escapePathSegments(subPath)
 	rawURL := header.BasePath + "/-/raw/" + escRef + "/" + escPath
@@ -777,7 +787,7 @@ func (h *handler) renderGitCommits(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL, ref string,
 ) {
-	header := buildRepoHeader(st, ociRepo, displayName, baseURL, ref, "commits")
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, ref, "commits")
 
 	startRef := ref
 	if after := strings.TrimSpace(r.URL.Query().Get("after")); len(after) == 40 && isHexString(after) {
@@ -932,7 +942,7 @@ func (h *handler) renderGitCommitDetail(
 		files = append(files, df)
 	}
 
-	header := buildRepoHeader(st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
 	sum := commitSummaryFrom(commit, header.BasePath)
 	data := gitCommitDetailPageData{
 		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
@@ -954,7 +964,7 @@ func (h *handler) renderGitRefs(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL string,
 ) {
-	header := buildRepoHeader(st, ociRepo, displayName, baseURL, defaultRefName(st), "refs")
+	header := h.buildRepoHeader(r.Context(), st, ociRepo, displayName, baseURL, defaultRefName(st), "refs")
 	var branches, tags []gitRefRow
 
 	for _, full := range gitpkg.SortedRefNames(st.Refs) {

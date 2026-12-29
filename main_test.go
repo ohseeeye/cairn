@@ -304,6 +304,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		{"/pkg/composer/packages.json", http.StatusOK, `"/pkg/composer/p2/%package%.json"`},
 		{"/pkg/maven/", http.StatusOK, "Cairn Maven 2 repository"},
 		{"/pkg/rubygems/", http.StatusOK, "Cairn RubyGems repository"},
+		{"/pkg/generic/", http.StatusOK, "Cairn Generic Package repository"},
 		{"/pkg/apt/key.gpg", http.StatusOK, "BEGIN PGP PUBLIC KEY BLOCK"},
 	}
 	for _, tc := range checks {

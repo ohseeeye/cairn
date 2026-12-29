@@ -26,6 +26,7 @@ const gitRepoHeaderHTML = `
     <h1><a href="{{.Repo.BasePath}}" style="color:var(--text);">{{.Repo.DisplayName}}</a></h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .Repo.ReleasesURL}}<a class="btn" href="{{.Repo.ReleasesURL}}">Releases &rarr;</a>{{end}}
     <a class="btn" href="{{.Repo.TarGzURL}}">.tar.gz</a>
     <a class="btn" href="{{.Repo.ZipURL}}">.zip</a>
     <a class="btn" href="{{.Repo.OCIURL}}">Inspect OCI Artifact &rarr;</a>

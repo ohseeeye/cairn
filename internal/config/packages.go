@@ -22,6 +22,7 @@ type PackagesConfig struct {
 	Composer *PackageEcosystemConfig `yaml:"composer"`
 	Maven    *PackageEcosystemConfig `yaml:"maven"`
 	RubyGems *PackageEcosystemConfig `yaml:"rubygems"`
+	Generic  *GenericConfig          `yaml:"generic"`
 	APT      *APTConfig              `yaml:"apt"`
 	Git      *GitConfig              `yaml:"git"`
 }
@@ -49,6 +50,19 @@ type GitConfig struct {
 
 // IsEnabled reports whether Git hosting is enabled (defaults to true).
 func (g *GitConfig) IsEnabled() bool {
+	if g == nil || g.Enabled == nil {
+		return true
+	}
+	return *g.Enabled
+}
+
+// GenericConfig configures generic binary/release artifact hosting under /pkg/generic.
+type GenericConfig struct {
+	Enabled *bool `yaml:"enabled"`
+}
+
+// IsEnabled reports whether Generic package hosting is enabled (defaults to true).
+func (g *GenericConfig) IsEnabled() bool {
 	if g == nil || g.Enabled == nil {
 		return true
 	}
