@@ -175,7 +175,9 @@ func Load(filename string) (Config, error) {
 			u.PasswordFile = filepath.Join(baseDir, u.PasswordFile)
 		}
 	}
-	cfg.Auth.resolvePaths(baseDir)
+	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
+		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
+	}
 	if cfg.Server != nil && cfg.Server.SSH != nil && cfg.Server.SSH.HostKeyFile != "" && !filepath.IsAbs(cfg.Server.SSH.HostKeyFile) {
 		cfg.Server.SSH.HostKeyFile = filepath.Join(baseDir, cfg.Server.SSH.HostKeyFile)
 	}

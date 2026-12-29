@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
@@ -321,11 +322,12 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		}
 	}
 
-	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, nil, nil)
+	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
+	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, keyStore, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}
-	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci"} {
+	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci", "/keys"} {
 		rec := httptest.NewRecorder()
 		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+p, nil))
 		if rec.Code != http.StatusOK {

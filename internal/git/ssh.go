@@ -66,9 +66,6 @@ func NewSSHServer(opts SSHOptions) (*SSHServer, error) {
 		svc.RequireSignedPushes = opts.RequireSignedPushes
 	}
 	ks := opts.KeyStore
-	if ks == nil && opts.Auth != nil {
-		ks = opts.Auth
-	}
 	if svc.KeyStore == nil {
 		svc.KeyStore = ks
 	}
@@ -88,14 +85,25 @@ func NewSSHServer(opts SSHOptions) (*SSHServer, error) {
 	cfg := &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-Cairn",
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if s.keyStore == nil {
-				// Open mode (no auth configured): accept any valid SSH public key.
+			if s.auth == nil {
+				// Open mode (no auth configured): accept any valid SSH public key,
+				// resolving the registered owner name if present in KeyStore.
+				user := "git"
+				if s.keyStore != nil {
+					if owner, ok := s.keyStore.LookupSSHSigner(context.Background(), key); ok && owner != "" {
+						user = owner
+					}
+				}
 				return &ssh.Permissions{
 					Extensions: map[string]string{
 						"open": "1",
+						"user": user,
 						"fp":   ssh.FingerprintSHA256(key),
 					},
 				}, nil
+			}
+			if s.keyStore == nil {
+				return nil, errors.New("no SSH key store configured")
 			}
 			p, ok := s.keyStore.AuthenticateSSHKey(context.Background(), key)
 			if !ok {
@@ -263,7 +271,11 @@ func (s *SSHServer) resolvePrincipal(ctx context.Context, perms *ssh.Permissions
 		return auth.Principal{}, false
 	}
 	if perms.Extensions["open"] == "1" {
-		return auth.Principal{Username: "git", FullAccess: true}, true
+		user := perms.Extensions["user"]
+		if user == "" {
+			user = "git"
+		}
+		return auth.Principal{Username: user, FullAccess: true}, true
 	}
 	if s.keyStore == nil {
 		return auth.Principal{}, false

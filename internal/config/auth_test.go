@@ -1,19 +1,15 @@
 package config
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"golang.org/x/crypto/bcrypt"
-	"golang.org/x/crypto/ssh"
 )
 
 func TestAuthorizerDisabledWhenOmitted(t *testing.T) {
@@ -374,19 +370,8 @@ auth:
 	}
 }
 
-func TestSSHServerAndUserKeysConfigYAML(t *testing.T) {
-	pubRaw, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := ssh.NewPublicKey(pubRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " alice@laptop"
-
+func TestSSHServerConfigYAML(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "alice.pub"), pubLine+"\n")
 	cfgPath := filepath.Join(dir, "cairn.yaml")
 	writeFile(t, cfgPath, `version: 1
 server:
@@ -403,8 +388,6 @@ auth:
     trusted_cidrs: ["127.0.0.1/32"]
     users:
       - username: alice@example.com
-        ssh_keys:
-          - "alice.pub"
 `)
 
 	cfg, err := Load(cfgPath)
@@ -425,12 +408,8 @@ auth:
 	if err != nil {
 		t.Fatalf("BasicAuthenticator: %v", err)
 	}
-	p, ok := a.AuthenticateSSHKey(t.Context(), pub)
+	p, ok := a.PrincipalForUser("alice@example.com")
 	if !ok || p.Username != "alice@example.com" || !p.FullAccess {
-		t.Fatalf("AuthenticateSSHKey = (%+v, %v); want alice@example.com full access", p, ok)
-	}
-	owner, ok := a.LookupSSHSigner(t.Context(), pub)
-	if !ok || owner != "alice@example.com" {
-		t.Fatalf("LookupSSHSigner = (%q, %v); want alice@example.com", owner, ok)
+		t.Fatalf("PrincipalForUser = (%+v, %v); want alice@example.com full access", p, ok)
 	}
 }

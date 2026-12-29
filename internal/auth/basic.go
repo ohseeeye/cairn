@@ -15,7 +15,6 @@ import (
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociauth"
 	"golang.org/x/crypto/bcrypt"
-	"golang.org/x/crypto/ssh"
 )
 
 const defaultRealm = "cairn"
@@ -46,14 +45,11 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 }
 
 // User pairs a username with a supported password hash string and optional
-// repository permissions and SSH/GPG public keys. Omitting Permissions grants
-// full access.
+// repository permissions. Omitting Permissions grants full access.
 type User struct {
 	Username     string
 	PasswordHash string
 	Permissions  []Permission
-	SSHKeys      []string
-	GPGKeys      []string
 }
 
 // Token pairs a logical token name with a token hash string and optional
@@ -66,12 +62,10 @@ type Token struct {
 
 // ProxyUser pairs an identity value delivered by a trusted reverse proxy
 // header (for example "alice@example.com") with optional repository
-// permissions and SSH/GPG public keys. Omitting Permissions grants full access.
+// permissions. Omitting Permissions grants full access.
 type ProxyUser struct {
 	Username    string
 	Permissions []Permission
-	SSHKeys     []string
-	GPGKeys     []string
 }
 
 // ProxyAuthOptions configures trusted reverse-proxy header authentication.
@@ -200,32 +194,21 @@ type compiledProxy struct {
 	defaultPerms []Permission
 }
 
-type compiledSSHKey struct {
-	username    string
-	fullAccess  bool
-	permissions []Permission
-}
-
 // BasicAuthenticator verifies HTTP Basic users, API tokens, and optional
 // trusted reverse-proxy identity headers against a static configuration and
 // enforces repository-scoped permissions across /v2, /git, /pkg, and the UI.
-// It implements ociserver.Authorizer and [KeyStore].
+// It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
 	challenge   string
 	users       map[string]compiledUser
 	tokens      []compiledToken
 	proxy       *compiledProxy
-	sshKeys     map[string]compiledSSHKey
-	pgpKeys     []OwnedPGPKey
 	anonymous   *Principal
 	dummy       Verifier
 	labelLookup func(repo string) map[string]string
 }
 
-var (
-	_ ociserver.Authorizer = (*BasicAuthenticator)(nil)
-	_ KeyStore             = (*BasicAuthenticator)(nil)
-)
+var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
 
 // NewBasicAuthenticator validates realm and users and builds an authenticator
 // where every user has full repository access.
@@ -255,38 +238,6 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		return nil, errors.New("at least one of users, tokens, or proxy auth is required")
 	}
 
-	sshKeys := make(map[string]compiledSSHKey)
-	var pgpKeys []OwnedPGPKey
-	registerUserKeys := func(username string, fullAccess bool, perms []Permission, rawSSH, rawGPG []string) error {
-		for _, raw := range rawSSH {
-			pubs, err := ParseAuthorizedKeys(raw)
-			if err != nil {
-				return fmt.Errorf("user %q ssh_keys: %w", username, err)
-			}
-			for _, pub := range pubs {
-				fp := ssh.FingerprintSHA256(pub)
-				if prev, exists := sshKeys[fp]; exists && prev.username != username {
-					return fmt.Errorf("duplicate ssh key %s assigned to both %q and %q", fp, prev.username, username)
-				}
-				sshKeys[fp] = compiledSSHKey{
-					username:    username,
-					fullAccess:  fullAccess,
-					permissions: perms,
-				}
-			}
-		}
-		for _, raw := range rawGPG {
-			entities, err := ParsePGPKeys(raw)
-			if err != nil {
-				return fmt.Errorf("user %q gpg_keys: %w", username, err)
-			}
-			for _, ent := range entities {
-				pgpKeys = append(pgpKeys, OwnedPGPKey{Owner: username, Entity: ent})
-			}
-		}
-		return nil
-	}
-
 	users := make(map[string]compiledUser, len(opts.Users))
 	for _, u := range opts.Users {
 		if err := ValidateUsername(u.Username); err != nil {
@@ -302,16 +253,11 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		if err := ValidatePermissions(u.Permissions); err != nil {
 			return nil, fmt.Errorf("user %q: %w", u.Username, err)
 		}
-		perms := clonePermissions(u.Permissions)
-		fullAccess := len(u.Permissions) == 0
 		users[u.Username] = compiledUser{
 			username:    u.Username,
 			verifier:    v,
-			fullAccess:  fullAccess,
-			permissions: perms,
-		}
-		if err := registerUserKeys(u.Username, fullAccess, perms, u.SSHKeys, u.GPGKeys); err != nil {
-			return nil, err
+			fullAccess:  len(u.Permissions) == 0,
+			permissions: clonePermissions(u.Permissions),
 		}
 	}
 
@@ -369,15 +315,10 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 			if err := ValidatePermissions(u.Permissions); err != nil {
 				return nil, fmt.Errorf("proxy user %q: %w", u.Username, err)
 			}
-			perms := clonePermissions(u.Permissions)
-			fullAccess := len(u.Permissions) == 0
 			proxyUsers[u.Username] = compiledProxyUser{
 				username:    u.Username,
-				fullAccess:  fullAccess,
-				permissions: perms,
-			}
-			if err := registerUserKeys(u.Username, fullAccess, perms, u.SSHKeys, u.GPGKeys); err != nil {
-				return nil, err
+				fullAccess:  len(u.Permissions) == 0,
+				permissions: clonePermissions(u.Permissions),
 			}
 		}
 		if err := ValidatePermissions(opts.Proxy.DefaultPermissions); err != nil {
@@ -417,51 +358,42 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		users:       users,
 		tokens:      tokens,
 		proxy:       proxy,
-		sshKeys:     sshKeys,
-		pgpKeys:     pgpKeys,
 		anonymous:   anon,
 		dummy:       dummy,
 		labelLookup: opts.LabelLookup,
 	}, nil
 }
 
-// AuthenticateSSHKey resolves pub against configured users' SSH public keys
-// and returns the matching repository-scoped Principal.
-func (a *BasicAuthenticator) AuthenticateSSHKey(_ context.Context, pub ssh.PublicKey) (Principal, bool) {
-	if a == nil || pub == nil || len(a.sshKeys) == 0 {
+// PrincipalForUser resolves a username across configured Basic users, Proxy
+// users, and Proxy default_permissions (used by storage-backed SSH key auth).
+func (a *BasicAuthenticator) PrincipalForUser(username string) (Principal, bool) {
+	if a == nil || username == "" {
 		return Principal{}, false
 	}
-	entry, ok := a.sshKeys[ssh.FingerprintSHA256(pub)]
-	if !ok {
-		return Principal{}, false
+	if u, ok := a.users[username]; ok {
+		return a.attachLabels(Principal{
+			Username:    u.username,
+			FullAccess:  u.fullAccess,
+			Permissions: u.permissions,
+		}), true
 	}
-	return a.attachLabels(Principal{
-		Username:    entry.username,
-		FullAccess:  entry.fullAccess,
-		Permissions: entry.permissions,
-	}), true
-}
-
-// LookupSSHSigner returns the username owning pub, if registered.
-func (a *BasicAuthenticator) LookupSSHSigner(_ context.Context, pub ssh.PublicKey) (string, bool) {
-	if a == nil || pub == nil || len(a.sshKeys) == 0 {
-		return "", false
+	if a.proxy != nil {
+		if u, ok := a.proxy.users[username]; ok {
+			return a.attachLabels(Principal{
+				Username:    u.username,
+				FullAccess:  u.fullAccess,
+				Permissions: u.permissions,
+			}), true
+		}
+		if len(a.proxy.defaultPerms) > 0 {
+			return a.attachLabels(Principal{
+				Username:    username,
+				FullAccess:  false,
+				Permissions: a.proxy.defaultPerms,
+			}), true
+		}
 	}
-	entry, ok := a.sshKeys[ssh.FingerprintSHA256(pub)]
-	if !ok {
-		return "", false
-	}
-	return entry.username, true
-}
-
-// PGPKeyRing returns all configured trusted OpenPGP public key entities.
-func (a *BasicAuthenticator) PGPKeyRing(_ context.Context) []OwnedPGPKey {
-	if a == nil || len(a.pgpKeys) == 0 {
-		return nil
-	}
-	out := make([]OwnedPGPKey, len(a.pgpKeys))
-	copy(out, a.pgpKeys)
-	return out
+	return Principal{}, false
 }
 
 // AllowsAnonymousAction reports whether anonymous callers are granted action on repo.

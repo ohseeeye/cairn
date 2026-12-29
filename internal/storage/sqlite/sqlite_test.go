@@ -184,8 +184,8 @@ PRAGMA user_version = 2;
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d; want 4", version)
+	if version != 5 {
+		t.Fatalf("user_version = %d; want 5", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
 		t.Fatalf("SetLabels on migrated DB: %v", err)
@@ -193,6 +193,11 @@ PRAGMA user_version = 2;
 	got, err := r.GetLabels(t.Context(), "acme/app")
 	if err != nil || got["visibility"] != "public" {
 		t.Fatalf("GetLabels = (%v, %v); want visibility=public", got, err)
+	}
+	if _, err := r.AddUserKey(t.Context(), storage.UserKey{
+		ID: "k1", Username: "alice", Kind: storage.UserKeyKindSSH, Name: "laptop", Fingerprint: "SHA256:test", PublicKey: "ssh-ed25519 AAAA",
+	}); err != nil {
+		t.Fatalf("AddUserKey on migrated DB: %v", err)
 	}
 }
 

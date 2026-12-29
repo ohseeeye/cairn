@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,7 +101,6 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 			{
 				Username:     "alice",
 				PasswordHash: passHash,
-				SSHKeys:      []string{alicePub},
 			},
 		},
 		Proxy: &auth.ProxyAuthOptions{
@@ -112,13 +112,55 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 					Permissions: []auth.Permission{
 						{Match: []string{"acme/**"}, Actions: []auth.Action{auth.ActionPull}},
 					},
-					SSHKeys: []string{bobPub},
 				},
 			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	keyStore := auth.NewStorageKeyStore(reg, authenticator.PrincipalForUser, 0)
+	uiHandler, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Auth:        authenticator,
+		KeyStore:    keyStore,
+		UserKeys:    keyStore,
+		AllowManage: true,
+		ExternalURL: "https://cairn.example.com",
+		SSHListen:   ":2222",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register Alice's SSH key via POST /keys/add (Basic auth) and Bob's via POST /keys/add (Tailscale proxy auth).
+	addAliceReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/add", strings.NewReader(url.Values{
+		"kind":       {"ssh"},
+		"name":       {"Alice Laptop"},
+		"public_key": {alicePub},
+	}.Encode()))
+	addAliceReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addAliceReq.SetBasicAuth("alice", "secret")
+	rec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(rec, addAliceReq)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("alice POST /keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	addBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/add", strings.NewReader(url.Values{
+		"kind":       {"ssh"},
+		"name":       {"Bob Key"},
+		"public_key": {bobPub},
+	}.Encode()))
+	addBobReq.RemoteAddr = "127.0.0.1:44321"
+	addBobReq.Header.Set("Tailscale-User-Login", "bob@tailnet")
+	addBobReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	uiHandler.ServeHTTP(rec, addBobReq)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("bob POST /keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 
 	hostKeyPath := filepath.Join(t.TempDir(), "ssh_host_ed25519_key")
@@ -138,6 +180,7 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 	sshSrv, err := gitpkg.NewSSHServer(gitpkg.SSHOptions{
 		Registry: reg,
 		Auth:     authenticator,
+		KeyStore: keyStore,
 		HostKey:  hostKey,
 	})
 	if err != nil {
@@ -242,17 +285,7 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		t.Fatalf("unregistered SSH key unexpectedly succeeded:\n%s", out)
 	}
 
-	// 6. Verify SSHSIG commit & tag signatures directly AND in Cairn's Web UI.
-	uiHandler, err := ui.New(ui.Options{
-		Registry:    reg,
-		Catalog:     reg,
-		Auth:        authenticator,
-		ExternalURL: "https://cairn.example.com",
-		SSHListen:   ":2222",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 6. Verify SSHSIG commit & tag signatures AND /keys UI page.
 	getAsAlice := func(p string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+p, nil)
@@ -262,7 +295,12 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		return rec
 	}
 
-	rec := getAsAlice("/git/acme/sshdemo/-/commit/" + signedSHA)
+	rec = getAsAlice("/keys")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Alice Laptop") || strings.Contains(rec.Body.String(), "Bob Key") {
+		t.Errorf("GET /keys as alice should show only Alice's key (status=%d)", rec.Code)
+	}
+
+	rec = getAsAlice("/git/acme/sshdemo/-/commit/" + signedSHA)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET signed commit = %d", rec.Code)
 	}
@@ -279,6 +317,24 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 	rec = getAsAlice("/git/acme/sshdemo/-/refs")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v1.0.0") || !strings.Contains(rec.Body.String(), "Verified") {
 		t.Errorf("signed tag v1.0.0 missing Verified badge on /-/refs (status=%d)", rec.Code)
+	}
+
+	// 7. Revoking Bob's SSH key via POST /keys/delete immediately blocks Bob over SSH.
+	bobKeys, err := keyStore.ListKeys(t.Context(), "bob@tailnet")
+	if err != nil || len(bobKeys) != 1 {
+		t.Fatalf("ListKeys(bob) = (%d, %v)", len(bobKeys), err)
+	}
+	delBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/delete", strings.NewReader(url.Values{"id": {bobKeys[0].ID}}.Encode()))
+	delBobReq.RemoteAddr = "127.0.0.1:44321"
+	delBobReq.Header.Set("Tailscale-User-Login", "bob@tailnet")
+	delBobReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	uiHandler.ServeHTTP(rec, delBobReq)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("bob POST /keys/delete = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if out, err := runGitWithEnv(t, t.TempDir(), sshCmdFor(bobPriv), "ls-remote", sshURL); err == nil {
+		t.Fatalf("revoked bob SSH key unexpectedly succeeded:\n%s", out)
 	}
 }
 
@@ -299,18 +355,15 @@ func TestPGPCommitSignatureVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	passHash, _ := auth.HashBcrypt("secret", bcrypt.MinCost)
-	authenticator, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
-		Users: []auth.User{
-			{
-				Username:     "alice",
-				PasswordHash: passHash,
-				GPGKeys:      []string{pubBuf.String()},
-			},
-		},
-	})
+	reg, err := sqlite.New(t.TempDir(), nil)
 	if err != nil {
-		t.Fatalf("NewAuthenticator with GPG key: %v", err)
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	keyStore := auth.NewStorageKeyStore(reg, nil, 0)
+	if _, err := keyStore.AddGPGKey(t.Context(), "alice", "Alice GPG", pubBuf.String()); err != nil {
+		t.Fatalf("AddGPGKey: %v", err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -332,7 +385,7 @@ func TestPGPCommitSignatureVerification(t *testing.T) {
 	_ = r.Close()
 	commit.PGPSignature = sigBuf.String()
 
-	info := gitpkg.VerifyCommitSignature(t.Context(), commit, authenticator)
+	info := gitpkg.VerifyCommitSignature(t.Context(), commit, keyStore)
 	if info.Status != gitpkg.SigStatusVerified || info.Signer != "alice" || info.Format != "gpg" || info.KeyID == "" {
 		t.Fatalf("VerifyCommitSignature(valid PGP) = %+v; want verified by alice via gpg", info)
 	}
@@ -340,7 +393,7 @@ func TestPGPCommitSignatureVerification(t *testing.T) {
 	// Tampering with commit message invalidates the PGP signature.
 	tampered := *commit
 	tampered.Message = "Tampered message\n"
-	badInfo := gitpkg.VerifyCommitSignature(t.Context(), &tampered, authenticator)
+	badInfo := gitpkg.VerifyCommitSignature(t.Context(), &tampered, keyStore)
 	if badInfo.Status != gitpkg.SigStatusInvalid {
 		t.Fatalf("VerifyCommitSignature(tampered PGP) = %+v; want invalid", badInfo)
 	}
@@ -371,17 +424,21 @@ func TestRequireSignedPushesEnforcement(t *testing.T) {
 			{
 				Username:     "alice",
 				PasswordHash: passHash,
-				SSHKeys:      []string{alicePub},
 			},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	keyStore := auth.NewStorageKeyStore(reg, authenticator.PrincipalForUser, 0)
+	if _, err := keyStore.AddSSHKey(t.Context(), "alice", "Alice Key", alicePub); err != nil {
+		t.Fatal(err)
+	}
 
 	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
 		Registry:            reg,
 		Auth:                authenticator,
+		KeyStore:            keyStore,
 		RequireSignedPushes: true,
 	})
 	srv := httptest.NewServer(gitHTTP)

@@ -50,11 +50,7 @@ func NewHTTPHandler(opts HTTPOptions) *HTTPHandler {
 		logger = slog.Default()
 	}
 	svc := NewService(store)
-	if opts.KeyStore != nil {
-		svc.KeyStore = opts.KeyStore
-	} else if opts.Auth != nil {
-		svc.KeyStore = opts.Auth
-	}
+	svc.KeyStore = opts.KeyStore
 	svc.RequireSignedPushes = opts.RequireSignedPushes
 	return &HTTPHandler{
 		service:     svc,

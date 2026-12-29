@@ -65,6 +65,21 @@ CREATE INDEX IF NOT EXISTS repo_labels_kv ON repo_labels(label_key, label_value,
 PRAGMA user_version=4;
 `
 
+const userKeysMigration = `
+CREATE TABLE IF NOT EXISTS user_keys (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ssh', 'gpg')),
+    name TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(kind, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS user_keys_username ON user_keys(username, created_at DESC);
+PRAGMA user_version=5;
+`
+
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -90,6 +105,7 @@ var (
 	_ storage.CatalogSearch    = (*Registry)(nil)
 	_ storage.ManifestSearch   = (*Registry)(nil)
 	_ storage.LabelStore       = (*Registry)(nil)
+	_ storage.UserKeyStore     = (*Registry)(nil)
 	_ storage.GarbageCollector = (*Registry)(nil)
 )
 
@@ -168,15 +184,26 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
 		case 2:
 			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
 		case 3:
-			return sqlitex.ExecuteScript(conn, labelsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
 		case 4:
+			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
+		case 5:
 			return nil
 		default:
 			return fmt.Errorf("unsupported metadata schema version %d", version)

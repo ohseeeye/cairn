@@ -289,6 +289,16 @@ func runServe(args []string, stderr io.Writer) error {
 		basicAuth.SetLabelLookup(st.labels.LookupLabels)
 	}
 
+	var resolveSSHUser func(string) (auth.Principal, bool)
+	if basicAuth != nil {
+		resolveSSHUser = basicAuth.PrincipalForUser
+	}
+	keyCacheTTL := time.Duration(0)
+	if rt.Storage == "s3" {
+		keyCacheTTL = 5 * time.Second
+	}
+	userKeyStore := auth.NewStorageKeyStore(st.userKeys, resolveSSHUser, keyCacheTTL)
+
 	pkgRouter, err := buildPackageRouter(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, st.closeBackends())
@@ -338,6 +348,7 @@ func runServe(args []string, stderr io.Writer) error {
 		gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
 			Registry:            st.registry,
 			Auth:                basicAuth,
+			KeyStore:            userKeyStore,
 			ExternalURL:         rt.ExternalURL,
 			RequireSignedPushes: requireSigned,
 			Logger:              slog.Default(),
@@ -354,6 +365,7 @@ func runServe(args []string, stderr io.Writer) error {
 			sshSrv, err := gitpkg.NewSSHServer(gitpkg.SSHOptions{
 				Service:             gitHTTP.Service(),
 				Auth:                basicAuth,
+				KeyStore:            userKeyStore,
 				HostKey:             hostKey,
 				ExternalURL:         rt.ExternalURL,
 				RequireSignedPushes: requireSigned,
@@ -387,7 +399,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			bgWG.Wait()
@@ -533,6 +545,7 @@ type openedStorage struct {
 	catalog       storage.CatalogSearch
 	manifests     storage.ManifestSearch
 	labels        *storage.CachedLabelStore
+	userKeys      storage.UserKeyStore
 	gc            storage.GarbageCollector
 	newCache      config.CacheFactory
 	readyCheck    func(context.Context) error
@@ -560,6 +573,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			registry:      registry,
 			localRaw:      raw,
 			labels:        labels,
+			userKeys:      storage.NewOCIUserKeyStore(raw),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -591,6 +605,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			registry:      registry,
 			localRaw:      rawHosted,
 			labels:        labels,
+			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -620,6 +635,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		catalog:       backend,
 		manifests:     backend,
 		labels:        labels,
+		userKeys:      backend,
 		gc:            backend,
 		newCache:      newCache,
 		readyCheck:    backend.Ping,
@@ -635,6 +651,7 @@ func buildUIHandler(
 	manifests storage.ManifestSearch,
 	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
+	userKeys *auth.StorageKeyStore,
 	gcRunner *storage.GCRunner,
 	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
@@ -644,6 +661,8 @@ func buildUIHandler(
 		Manifests:      manifests,
 		Labels:         labels,
 		Auth:           authenticator,
+		KeyStore:       userKeys,
+		UserKeys:       userKeys,
 		GCRunner:       gcRunner,
 		MirrorRunner:   mirrorRunner,
 		AllowManage:    rt.UIAllowManage,
