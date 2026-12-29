@@ -321,7 +321,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		}
 	}
 
-	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}

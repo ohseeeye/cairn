@@ -31,6 +31,7 @@ type Config struct {
 	Auth      *AuthConfig     `yaml:"auth"`
 	UI        *UIConfig       `yaml:"ui"`
 	Upstreams []Upstream      `yaml:"upstreams"`
+	Mirrors   *MirrorsConfig  `yaml:"mirrors"`
 	Packages  *PackagesConfig `yaml:"packages"`
 }
 
@@ -179,6 +180,7 @@ func Load(filename string) (Config, error) {
 		}
 	}
 	cfg.Packages.resolvePaths(baseDir)
+	cfg.Mirrors.resolvePaths(baseDir)
 	return cfg, nil
 }
 
@@ -224,6 +226,11 @@ func (cfg Config) Validate() error {
 	if cfg.Packages != nil {
 		if err := cfg.Packages.Validate(); err != nil {
 			return fmt.Errorf("packages: %w", err)
+		}
+	}
+	if cfg.Mirrors != nil {
+		if err := cfg.Mirrors.Validate(); err != nil {
+			return fmt.Errorf("mirrors: %w", err)
 		}
 	}
 	names := make(map[string]bool)

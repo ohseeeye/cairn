@@ -20,6 +20,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/mirror"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/apt"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
@@ -276,6 +277,7 @@ func runServe(args []string, stderr io.Writer) error {
 	defer stop()
 
 	var gcRunner *storage.GCRunner
+	var mirrorRunner *mirror.OCIRunner
 	var bgWG sync.WaitGroup
 	if rt.GCEnabled && st.gc != nil {
 		gcRunner = storage.NewGCRunner(st.gc, rt.GCInterval, storage.GCOptions{
@@ -285,6 +287,20 @@ func runServe(args []string, stderr io.Writer) error {
 		go func() {
 			defer bgWG.Done()
 			_ = gcRunner.Run(ctx)
+		}()
+	}
+	ociMirrors, err := cfg.BuildOCIMirrors()
+	if err != nil {
+		stop()
+		bgWG.Wait()
+		return errors.Join(err, st.closeBackends())
+	}
+	if len(ociMirrors) > 0 {
+		mirrorRunner = mirror.NewOCIRunner(st.localRaw, st.labels, ociMirrors, slog.Default())
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			_ = mirrorRunner.Run(ctx)
 		}()
 	}
 
@@ -308,7 +324,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, gcRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			bgWG.Wait()
@@ -484,6 +500,7 @@ func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer
 
 type openedStorage struct {
 	registry      oci.Registry
+	localRaw      oci.Registry
 	catalog       storage.CatalogSearch
 	manifests     storage.ManifestSearch
 	labels        *storage.CachedLabelStore
@@ -512,6 +529,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		}
 		return openedStorage{
 			registry:      registry,
+			localRaw:      raw,
 			labels:        labels,
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
@@ -542,6 +560,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		}
 		return openedStorage{
 			registry:      registry,
+			localRaw:      rawHosted,
 			labels:        labels,
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
@@ -568,6 +587,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 	}
 	return openedStorage{
 		registry:      registry,
+		localRaw:      backend,
 		catalog:       backend,
 		manifests:     backend,
 		labels:        labels,
@@ -587,19 +607,21 @@ func buildUIHandler(
 	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
 	gcRunner *storage.GCRunner,
+	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
 	return ui.New(ui.Options{
-		Registry:    registry,
-		Catalog:     catalog,
-		Manifests:   manifests,
-		Labels:      labels,
-		Auth:        authenticator,
-		GCRunner:    gcRunner,
-		AllowManage: rt.UIAllowManage,
-		SessionTTL:  rt.UISessionTTL,
-		ExternalURL: rt.ExternalURL,
-		LogoSVG:     cairnLogoSVG,
-		Status:      buildUIStatusInfo(cfg, rt, authenticator),
+		Registry:     registry,
+		Catalog:      catalog,
+		Manifests:    manifests,
+		Labels:       labels,
+		Auth:         authenticator,
+		GCRunner:     gcRunner,
+		MirrorRunner: mirrorRunner,
+		AllowManage:  rt.UIAllowManage,
+		SessionTTL:   rt.UISessionTTL,
+		ExternalURL:  rt.ExternalURL,
+		LogoSVG:      cairnLogoSVG,
+		Status:       buildUIStatusInfo(cfg, rt, authenticator),
 	})
 }
 

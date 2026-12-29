@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/mirror"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
@@ -60,17 +61,18 @@ type StatusInfo struct {
 
 // Options configures Cairn's forge web interface.
 type Options struct {
-	Registry    oci.Registry
-	Catalog     storage.CatalogSearch
-	Manifests   storage.ManifestSearch
-	Labels      *storage.CachedLabelStore
-	Auth        *auth.BasicAuthenticator
-	GCRunner    *storage.GCRunner
-	AllowManage bool
-	SessionTTL  time.Duration
-	ExternalURL string
-	LogoSVG     []byte
-	Status      StatusInfo
+	Registry     oci.Registry
+	Catalog      storage.CatalogSearch
+	Manifests    storage.ManifestSearch
+	Labels       *storage.CachedLabelStore
+	Auth         *auth.BasicAuthenticator
+	GCRunner     *storage.GCRunner
+	MirrorRunner *mirror.OCIRunner
+	AllowManage  bool
+	SessionTTL   time.Duration
+	ExternalURL  string
+	LogoSVG      []byte
+	Status       StatusInfo
 }
 
 type handler struct {
@@ -255,11 +257,16 @@ func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request, p auth.Pr
 	if h.opts.GCRunner != nil {
 		gcStatus = h.opts.GCRunner.Status()
 	}
+	var mirrors []mirror.TargetStatus
+	if h.opts.MirrorRunner != nil {
+		mirrors = h.opts.MirrorRunner.Status()
+	}
 	data := statusPageData{
 		basePageData: h.baseData(r, p, "Registry Status", "status"),
 		Status:       h.opts.Status,
 		GC:           gcStatus,
 		GCBytesFreed: formatBytes(gcStatus.Last.BytesFreed),
+		Mirrors:      mirrors,
 	}
 	renderTemplate(w, r, statusTmpl, data)
 }

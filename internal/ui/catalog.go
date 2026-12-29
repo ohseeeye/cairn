@@ -224,6 +224,7 @@ type catalogItem struct {
 	DetailURL     string
 	OCIURL        string
 	IsCached      bool
+	IsMirrored    bool
 	Upstream      string
 	IsPublic      bool
 	UserLabels    []labelPill
@@ -267,11 +268,15 @@ func (h *handler) extractLabelMeta(repo string) (isCached bool, upstream string,
 	return isCached, upstream, isPublic, userLabels
 }
 
+func (h *handler) isMirrored(repo string) bool {
+	return h.opts.Labels != nil && h.opts.Labels.IsMirrored(repo)
+}
+
 func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	selectedType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
 	selectedOrigin := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("origin")))
-	if selectedOrigin != "hosted" && selectedOrigin != "cached" {
+	if selectedOrigin != "hosted" && selectedOrigin != "cached" && selectedOrigin != "mirrored" {
 		selectedOrigin = "all"
 	}
 	labelFilter := strings.TrimSpace(r.URL.Query().Get("label"))
@@ -294,11 +299,14 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		items = matched
 	}
 
-	hostedCount, cachedCount := 0, 0
+	hostedCount, mirroredCount, cachedCount := 0, 0, 0
 	for _, it := range items {
-		if it.IsCached {
+		switch {
+		case it.IsMirrored:
+			mirroredCount++
+		case it.IsCached:
 			cachedCount++
-		} else {
+		default:
 			hostedCount++
 		}
 	}
@@ -307,7 +315,9 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 	if selectedOrigin != "all" {
 		originFiltered = make([]catalogItem, 0, len(items))
 		for _, it := range items {
-			if (selectedOrigin == "cached" && it.IsCached) || (selectedOrigin == "hosted" && !it.IsCached) {
+			if (selectedOrigin == "cached" && it.IsCached) ||
+				(selectedOrigin == "mirrored" && it.IsMirrored) ||
+				(selectedOrigin == "hosted" && !it.IsCached && !it.IsMirrored) {
 				originFiltered = append(originFiltered, it)
 			}
 		}
@@ -349,7 +359,12 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 	originTabs := []filterTab{
 		{Key: "all", Label: "All", Count: len(items), Active: selectedOrigin == "all", URL: catalogFilterURL(selectedType, "all", q, labelFilter)},
 		{Key: "hosted", Label: "Hosted", Count: hostedCount, Active: selectedOrigin == "hosted", URL: catalogFilterURL(selectedType, "hosted", q, labelFilter)},
-		{Key: "cached", Label: "Cached", Count: cachedCount, Active: selectedOrigin == "cached", URL: catalogFilterURL(selectedType, "cached", q, labelFilter)},
+	}
+	if mirroredCount > 0 || selectedOrigin == "mirrored" {
+		originTabs = append(originTabs, filterTab{Key: "mirrored", Label: "Mirrored", Count: mirroredCount, Active: selectedOrigin == "mirrored", URL: catalogFilterURL(selectedType, "mirrored", q, labelFilter)})
+	}
+	if cachedCount > 0 || selectedOrigin == "cached" {
+		originTabs = append(originTabs, filterTab{Key: "cached", Label: "Cached", Count: cachedCount, Active: selectedOrigin == "cached", URL: catalogFilterURL(selectedType, "cached", q, labelFilter)})
 	}
 
 	data := catalogPageData{
@@ -360,7 +375,7 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		LabelFilter:    labelFilter,
 		ClearLabelURL:  catalogFilterURL(selectedType, selectedOrigin, q, ""),
 		OriginTabs:     originTabs,
-		HasCached:      cachedCount > 0 || selectedOrigin != "all",
+		HasCached:      cachedCount > 0 || mirroredCount > 0 || selectedOrigin != "all",
 		Tabs:           tabs,
 		Items:          filtered,
 		TotalCount:     len(items),
@@ -429,6 +444,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				DetailURL:     detailURL,
 				OCIURL:        "/" + summary.Name + "/tags/list",
 				IsCached:      isCached,
+				IsMirrored:    h.isMirrored(summary.Name),
 				Upstream:      upstream,
 				IsPublic:      isPublic,
 				UserLabels:    userLabels,
@@ -462,6 +478,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				DetailURL:   detailURL,
 				OCIURL:      "/" + repoName + "/tags/list",
 				IsCached:    isCached,
+				IsMirrored:  h.isMirrored(repoName),
 				Upstream:    upstream,
 				IsPublic:    isPublic,
 				UserLabels:  userLabels,
