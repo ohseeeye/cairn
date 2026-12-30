@@ -136,25 +136,49 @@ func LoadHostKeyFromFile(path string) (ssh.Signer, error) {
 	return signer, nil
 }
 
+const (
+	maxConcurrentSSHConns = 128
+	maxSessionsPerConn    = 8
+	sshSessionExecTimeout = 30 * time.Second
+)
+
 // LoadOrCreateHostKey loads an existing Ed25519 host key from path, or
 // generates and persists a new 0600 OpenSSH private key if path does not exist.
 func LoadOrCreateHostKey(path string) (ssh.Signer, error) {
 	if _, err := os.Stat(path); err == nil {
 		return LoadHostKeyFromFile(path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat ssh host key: %w", err)
 	}
 	signer, pemBytes, err := GenerateHostKey()
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create ssh host key directory: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, pemBytes, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".ssh-host-key-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp ssh host key: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("chmod ssh host key: %w", err)
+	}
+	if _, err := tmpFile.Write(pemBytes); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("write ssh host key: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("close ssh host key: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("persist ssh host key: %w", err)
 	}
 	return signer, nil
@@ -196,6 +220,7 @@ func (s *SSHServer) Serve(ctx context.Context, ln net.Listener, shutdownTimeout 
 	defer cancelConns()
 
 	var wg sync.WaitGroup
+	connSem := make(chan struct{}, maxConcurrentSSHConns)
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -210,9 +235,19 @@ func (s *SSHServer) Serve(ctx context.Context, ln net.Listener, shutdownTimeout 
 			s.logger.Warn("git ssh accept error", "error", err)
 			continue
 		}
+		select {
+		case connSem <- struct{}{}:
+		default:
+			s.logger.Warn("git ssh connection limit reached; rejecting connection", "limit", maxConcurrentSSHConns)
+			_ = rawConn.Close()
+			continue
+		}
 		wg.Add(1)
 		go func(c net.Conn) {
-			defer wg.Done()
+			defer func() {
+				<-connSem
+				wg.Done()
+			}()
 			s.handleConn(connCtx, c)
 		}(rawConn)
 	}
@@ -238,6 +273,18 @@ func (s *SSHServer) Serve(ctx context.Context, ln net.Listener, shutdownTimeout 
 
 func (s *SSHServer) handleConn(ctx context.Context, rawConn net.Conn) {
 	defer rawConn.Close()
+
+	// Unblock handshake and idle connections promptly when the server shuts down.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.Close()
+		case <-stopWatch:
+		}
+	}()
+
 	_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
 	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, s.sshCfg)
 	if err != nil {
@@ -246,6 +293,17 @@ func (s *SSHServer) handleConn(ctx context.Context, rawConn net.Conn) {
 	_ = rawConn.SetDeadline(time.Time{})
 	defer sshConn.Close()
 
+	stopSSHWatch := make(chan struct{})
+	defer close(stopSSHWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = sshConn.Close()
+			_ = rawConn.Close()
+		case <-stopSSHWatch:
+		}
+	}()
+
 	go ssh.DiscardRequests(reqs)
 
 	principal, ok := s.resolvePrincipal(ctx, sshConn.Permissions)
@@ -253,16 +311,34 @@ func (s *SSHServer) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 
+	var sessWG sync.WaitGroup
+	defer sessWG.Wait()
+	sessSem := make(chan struct{}, maxSessionsPerConn)
+
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			_ = newChan.Reject(ssh.Prohibited, "only session channels are allowed")
 			continue
 		}
-		ch, chReqs, err := newChan.Accept()
-		if err != nil {
+		select {
+		case sessSem <- struct{}{}:
+		default:
+			_ = newChan.Reject(ssh.ResourceShortage, "too many concurrent sessions on connection")
 			continue
 		}
-		go s.handleSession(ctx, principal, ch, chReqs)
+		ch, chReqs, err := newChan.Accept()
+		if err != nil {
+			<-sessSem
+			continue
+		}
+		sessWG.Add(1)
+		go func() {
+			defer func() {
+				<-sessSem
+				sessWG.Done()
+			}()
+			s.handleSession(ctx, principal, ch, chReqs)
+		}()
 	}
 }
 
@@ -308,8 +384,24 @@ func (s *SSHServer) handleSession(ctx context.Context, principal auth.Principal,
 	defer ch.Close()
 
 	var gitProtocol string
+	idleTimer := time.NewTimer(sshSessionExecTimeout)
+	defer idleTimer.Stop()
 
-	for req := range reqs {
+	for {
+		var (
+			req *ssh.Request
+			ok  bool
+		)
+		select {
+		case req, ok = <-reqs:
+			if !ok {
+				return
+			}
+		case <-idleTimer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
 		switch req.Type {
 		case "env":
 			var env sshEnvPayload

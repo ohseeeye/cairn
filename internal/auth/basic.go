@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociauth"
@@ -718,6 +719,10 @@ func actionForOCIMethod(method string) Action {
 // Authorize implements ociserver.Authorizer, verifying credentials (Basic or
 // Bearer/API token) and enforcing per-repository pull/push/delete permissions.
 func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, repo, _ string, next http.Handler) {
+	if storage.IsStagingRepo(repo) || storage.IsStagingRepo(r.URL.Query().Get("from")) {
+		ociserver.DeniedError("insufficient permissions").ServeHTTP(w, r)
+		return
+	}
 	var (
 		p      Principal
 		status int

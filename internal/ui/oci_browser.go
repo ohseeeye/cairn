@@ -218,10 +218,10 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
 			}
-			if storage.IsInternalRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
+			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
+			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, true)
 			forgeURL := ""
 			if ecoKey == "git" {
 				forgeURL = "/git/" + displayName
@@ -236,7 +236,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				EcoLabel:     ecoLabel,
 				TagCount:     summary.TagCount,
 				UpdatedLabel: formatUpdatedTime(summary.UpdatedAt),
-				TagsURL:      "/" + summary.Name + "/tags/list",
+				TagsURL:      "/_oci/" + summary.Name + "/tags/list",
 				ForgeURL:     forgeURL,
 				IsCached:     isCached,
 				IsMirrored:   h.isMirrored(summary.Name),
@@ -251,13 +251,13 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
 			}
-			if storage.IsInternalRepo(repoName) {
+			if storage.IsInternalRepo(repoName) || storage.IsStagingRepo(repoName) {
 				continue
 			}
 			if qLower != "" && !strings.Contains(strings.ToLower(repoName), qLower) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil)
+			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil, false)
 			forgeURL := ""
 			if ecoKey == "git" {
 				forgeURL = "/git/" + displayName
@@ -270,7 +270,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				DisplayName: displayName,
 				Ecosystem:   ecoKey,
 				EcoLabel:    ecoLabel,
-				TagsURL:     "/" + repoName + "/tags/list",
+				TagsURL:     "/_oci/" + repoName + "/tags/list",
 				ForgeURL:    forgeURL,
 				IsCached:    isCached,
 				IsMirrored:  h.isMirrored(repoName),
@@ -315,23 +315,9 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 	renderTemplate(w, r, ociReposTmpl, data)
 }
 
-func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	rawPath := strings.TrimPrefix(r.URL.Path, "/")
+func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.Principal, rawPath string) {
 	if rawPath == "" {
 		http.NotFound(w, r)
-		return
-	}
-
-	// Manage POST routes: /_manage/<repo>/{retag,delete-tag,delete-manifest}
-	if rest, ok := strings.CutPrefix(rawPath, "_manage/"); ok {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleOCIManage(w, r, p, rest)
-		})).ServeHTTP(w, r)
 		return
 	}
 
@@ -341,7 +327,7 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	// Subroutes using /-/ delimiter: /<repo>/-/layer/<digest>[/<path>], /<repo>/-/layer-raw/<digest>/<path>, /<repo>/-/blob/<digest>
+	// Subroutes using /-/ delimiter: /_oci/<repo>/-/layer/<digest>[/<path>], /_oci/<repo>/-/layer-raw/<digest>/<path>, /_oci/<repo>/-/blob/<digest>
 	if repo, sub, hasSub := strings.Cut(rawPath, "/-/"); hasSub && repo != "" {
 		if !h.authorizeOCIPull(w, r, p, repo) {
 			return
@@ -350,7 +336,7 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	// Repository tags list: /<repo>/tags/list
+	// Repository tags list: /_oci/<repo>/tags/list
 	if repo, ok := strings.CutSuffix(rawPath, "/tags/list"); ok && repo != "" {
 		if !h.authorizeOCIPull(w, r, p, repo) {
 			return
@@ -359,7 +345,7 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	// Digest manifest view: /<repo>@<digest>
+	// Digest manifest view: /_oci/<repo>@<digest>
 	if repo, dig, ok := strings.Cut(rawPath, "@"); ok && repo != "" && dig != "" {
 		if !h.authorizeOCIPull(w, r, p, repo) {
 			return
@@ -368,7 +354,7 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	// Tag manifest view: /<repo>:<tag>
+	// Tag manifest view: /_oci/<repo>:<tag>
 	if idx := strings.LastIndex(rawPath, ":"); idx > 0 && idx < len(rawPath)-1 {
 		repo := rawPath[:idx]
 		tag := rawPath[idx+1:]
@@ -385,6 +371,10 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 }
 
 func (h *handler) authorizeOCIPull(w http.ResponseWriter, r *http.Request, p auth.Principal, repo string) bool {
+	if storage.IsInternalRepo(repo) || storage.IsStagingRepo(repo) {
+		http.NotFound(w, r)
+		return false
+	}
 	if p.Can(repo, auth.ActionPull) {
 		return true
 	}
@@ -432,11 +422,22 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		}
 	}
 
-	ecoKey, ecoLabel, displayName := classifyRepository(repo, nil, nil)
+	var artifactTypes []string
+	for _, row := range userTags {
+		if row.ArtifactType != "" {
+			artifactTypes = append(artifactTypes, row.ArtifactType)
+		}
+	}
+	for _, row := range internalTags {
+		if row.ArtifactType != "" {
+			artifactTypes = append(artifactTypes, row.ArtifactType)
+		}
+	}
+	ecoKey, ecoLabel, displayName := classifyRepository(repo, artifactTypes, nil, len(userTags)+len(internalTags) > 0)
 	forgeURL := ""
 	if ecoKey == "git" {
 		forgeURL = "/git/" + displayName
-	} else if ecoKey != "oci" && !isInternalAPTDistRepo(repo, nil) {
+	} else if ecoKey != "oci" && !isInternalAPTDistRepo(repo, artifactTypes) {
 		forgeURL = "/packages/" + ecoKey + "/" + repo
 	}
 
@@ -465,7 +466,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		IsPublic:      isPublic,
 		UserLabels:    userLabels,
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
-		CurrentURL:    "/" + repo + "/tags/list",
+		CurrentURL:    "/_oci/" + repo + "/tags/list",
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
 	}
@@ -475,7 +476,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 func (h *handler) inspectTagRow(ctx context.Context, repo, tag string) ociTagRow {
 	row := ociTagRow{
 		Tag:        tag,
-		DetailURL:  "/" + repo + ":" + url.PathEscape(tag),
+		DetailURL:  "/_oci/" + repo + ":" + url.PathEscape(tag),
 		IsInternal: tag == "_index" || tag == "_refs",
 	}
 	mr, err := h.scopedReg.GetTag(ctx, repo, tag)
@@ -579,7 +580,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 	}
 	manifestHTML, _, _ := highlightFile("manifest.json", prettyManifest.Bytes())
 
-	ecoKey, ecoLabel, displayName := classifyRepository(repo, []string{m.ArtifactType}, m.Annotations)
+	ecoKey, ecoLabel, displayName := classifyRepository(repo, []string{m.ArtifactType}, m.Annotations, true)
 	forgeURL := ""
 	if ecoKey == "git" {
 		forgeURL = "/git/" + displayName
@@ -622,7 +623,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 			ShortDigest: shortDigest(child.Digest),
 			MediaType:   shortMediaType(child.MediaType),
 			Size:        formatBytes(child.Size),
-			URL:         "/" + repo + "@" + string(child.Digest),
+			URL:         "/_oci/" + repo + "@" + string(child.Digest),
 			Extra:       extra,
 		})
 	}
@@ -640,8 +641,8 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 			Title:     title,
 			Size:      formatBytes(l.Size),
 			CanBrowse: canBrowse,
-			BrowseURL: "/" + repo + "/-/layer/" + string(l.Digest),
-			BlobURL:   "/" + repo + "/-/blob/" + string(l.Digest),
+			BrowseURL: "/_oci/" + repo + "/-/layer/" + string(l.Digest),
+			BlobURL:   "/_oci/" + repo + "/-/blob/" + string(l.Digest),
 		})
 	}
 
@@ -657,7 +658,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		totalSize += m.Config.Size
 		cfgDigest = string(m.Config.Digest)
 		cfgSize = formatBytes(m.Config.Size)
-		cfgBlobURL = "/" + repo + "/-/blob/" + cfgDigest
+		cfgBlobURL = "/_oci/" + repo + "/-/blob/" + cfgDigest
 		if m.Config.Size > 0 && m.Config.Size <= maxOCIConfigViewBytes {
 			if br, err := h.scopedReg.GetBlob(ctx, repo, m.Config.Digest); err == nil {
 				cfgBytes, err := io.ReadAll(io.LimitReader(br, maxOCIConfigViewBytes+1))
@@ -698,7 +699,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 				ArtifactType: refDesc.ArtifactType,
 				MediaType:    shortMediaType(refDesc.MediaType),
 				Size:         formatBytes(refDesc.Size),
-				URL:          "/" + repo + "@" + string(refDesc.Digest),
+				URL:          "/_oci/" + repo + "@" + string(refDesc.Digest),
 			})
 		}
 	}
@@ -720,7 +721,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		Ecosystem:     ecoKey,
 		EcoLabel:      ecoLabel,
 		ForgeURL:      forgeURL,
-		TagsURL:       "/" + repo + "/tags/list",
+		TagsURL:       "/_oci/" + repo + "/tags/list",
 		TotalSize:     formatBytes(totalSize),
 		IsIndex:       len(m.Manifests) > 0,
 		PullSnippet:   pullSnippet,
@@ -857,10 +858,10 @@ func (h *handler) handleOCILayer(w http.ResponseWriter, r *http.Request, p auth.
 		return
 	}
 
-	layerBase := "/" + repo + "/-/layer/" + string(dig)
-	rawBase := "/" + repo + "/-/layer-raw/" + string(dig)
-	tagsURL := "/" + repo + "/tags/list"
-	blobURL := "/" + repo + "/-/blob/" + string(dig)
+	layerBase := "/_oci/" + repo + "/-/layer/" + string(dig)
+	rawBase := "/_oci/" + repo + "/-/layer-raw/" + string(dig)
+	tagsURL := "/_oci/" + repo + "/tags/list"
+	blobURL := "/_oci/" + repo + "/-/blob/" + string(dig)
 
 	if subPath != "" {
 		if node, isFile := arch.Files[subPath]; isFile {
@@ -1016,12 +1017,16 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 	}
 	repo := rest[:idx]
 	action := rest[idx+1:]
+	if storage.IsInternalRepo(repo) || storage.IsStagingRepo(repo) {
+		http.NotFound(w, r)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
 
-	tagsURL := "/" + repo + "/tags/list"
+	tagsURL := "/_oci/" + repo + "/tags/list"
 	redirectWith := func(target, key, val string) {
 		sep := "?"
 		if strings.Contains(target, "?") {
@@ -1069,7 +1074,7 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 			redirectWith(tagsURL, "err", "failed to create tag: "+err.Error())
 			return
 		}
-		redirectWith("/"+repo+":"+url.PathEscape(target), "msg", fmt.Sprintf("Tagged %s", target))
+		redirectWith("/_oci/"+repo+":"+url.PathEscape(target), "msg", fmt.Sprintf("Tagged %s", target))
 
 	case "delete-tag":
 		if !p.Can(repo, auth.ActionDelete) {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -71,6 +73,10 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			return
 		}
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
+			if isBlockedV2StagingRequest(r) {
+				http.NotFound(w, r)
+				return
+			}
 			ociHandler.ServeHTTP(w, r)
 			return
 		}
@@ -78,7 +84,7 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			pkgHandler.ServeHTTP(w, r)
 			return
 		}
-		if gitHandler != nil && isGitSmartHTTPPath(r.URL.Path) {
+		if gitHandler != nil && gitpkg.IsSmartHTTPPath(r.URL.Path) {
 			gitHandler.ServeHTTP(w, r)
 			return
 		}
@@ -90,14 +96,15 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	}), nil
 }
 
-func isGitSmartHTTPPath(path string) bool {
-	if !strings.HasPrefix(path, "/git/") {
+func isBlockedV2StagingRequest(r *http.Request) bool {
+	if storage.IsStagingRepo(r.URL.Query().Get("from")) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/v2/")
+	if !ok || rest == "" {
 		return false
 	}
-	return strings.HasSuffix(path, "/info/refs") ||
-		strings.HasSuffix(path, "/git-upload-pack") ||
-		strings.HasSuffix(path, "/git-receive-pack") ||
-		strings.Contains(path, "/bundle/")
+	return storage.IsStagingRepo(rest)
 }
 
 func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {

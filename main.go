@@ -299,7 +299,7 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	userKeyStore := auth.NewStorageKeyStore(st.userKeys, resolveSSHUser, keyCacheTTL)
 
-	pkgRouter, err := buildPackageRouter(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
+	pkgRouter, err := buildPackageRouter(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, st.closeBackends())
 	}
@@ -346,7 +346,7 @@ func runServe(args []string, stderr io.Writer) error {
 	if gitCfg.IsEnabled() {
 		requireSigned := gitCfg != nil && gitCfg.RequireSignedPushes
 		gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
-			Registry:            st.registry,
+			Registry:            st.hosted,
 			Auth:                basicAuth,
 			KeyStore:            userKeyStore,
 			ExternalURL:         rt.ExternalURL,
@@ -399,7 +399,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			bgWG.Wait()
@@ -541,6 +541,7 @@ func resolveSSHHostKey(rt runtimeSettings) (ssh.Signer, error) {
 
 type openedStorage struct {
 	registry      oci.Registry
+	hosted        oci.Registry
 	localRaw      oci.Registry
 	catalog       storage.CatalogSearch
 	manifests     storage.ManifestSearch
@@ -572,6 +573,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		}
 		return openedStorage{
 			registry:      registry,
+			hosted:        hosted,
 			localRaw:      raw,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(raw),
@@ -605,6 +607,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		}
 		return openedStorage{
 			registry:      registry,
+			hosted:        hosted,
 			localRaw:      rawHosted,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
@@ -634,6 +637,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 	}
 	return openedStorage{
 		registry:      registry,
+		hosted:        hosted,
 		localRaw:      backend,
 		catalog:       backend,
 		manifests:     backend,

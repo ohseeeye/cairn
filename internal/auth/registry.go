@@ -22,8 +22,8 @@ func (a *BasicAuthenticator) ScopeRegistry(reg oci.Registry) oci.Registry {
 		Registry: reg,
 		auth:     a,
 	}
-	history, hasHistory := reg.(oci.TagHistory)
-	redirecter, hasRedirecter := reg.(ociserver.Redirecter)
+	history, hasHistory := oci.As[oci.TagHistory](reg)
+	redirecter, hasRedirecter := oci.As[ociserver.Redirecter](reg)
 	switch {
 	case hasHistory && hasRedirecter:
 		return &scopedFullRegistry{scopedRegistry: base, history: history, redirecter: redirecter}
@@ -48,7 +48,7 @@ func (s *scopedRegistry) principal(ctx context.Context) (Principal, bool) {
 		return p, true
 	}
 	if s.auth.anonymous != nil {
-		return *s.auth.anonymous, true
+		return s.auth.attachLabels(*s.auth.anonymous), true
 	}
 	return Principal{}, false
 }

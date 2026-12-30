@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 )
 
@@ -61,10 +62,6 @@ type StreamedBlob struct {
 	SHA1       string
 	SHA512     []byte
 	MD5        string
-}
-
-type emptyRepoPruner interface {
-	PruneEmptyRepository(ctx context.Context, repo string) error
 }
 
 // StreamBlob streams r directly into reg's blob store for repo using
@@ -187,7 +184,7 @@ func CleanupStagedBlob(ctx context.Context, reg oci.Registry, digest oci.Digest)
 	if digest != "" {
 		_ = reg.DeleteBlob(cleanCtx, StagingRepo, digest)
 	}
-	if pruner, ok := reg.(emptyRepoPruner); ok {
+	if pruner, ok := oci.As[storage.EmptyRepoPruner](reg); ok {
 		_ = pruner.PruneEmptyRepository(cleanCtx, StagingRepo)
 	}
 }

@@ -838,7 +838,7 @@ func pushVersionManifest(ctx context.Context, reg oci.Registry, repo string, met
 	layer.Annotations = map[string]string{
 		"org.opencontainers.image.title": filename,
 	}
-	_, err = packages.PushImageManifest(ctx, reg, repo, packages.EncodeTag(fullVer), ArtifactType, &cfgDesc, []oci.Descriptor{layer}, map[string]string{
+	_, err = packages.PushImageManifest(ctx, reg, repo, packages.EncodeCacheTag("v", fullVer), ArtifactType, &cfgDesc, []oci.Descriptor{layer}, map[string]string{
 		AnnotationGem:                          meta.Name,
 		AnnotationVersion:                      fullVer,
 		"org.opencontainers.image.title":       meta.Name,

@@ -17,8 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +30,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -254,7 +255,7 @@ func (s *Store) LoadState(ctx context.Context, ociRepo string) (*RepoState, oci.
 		return nil, "", err
 	}
 	manifestDigest := mr.Descriptor().Digest
-	manifestBytes, readErr := io.ReadAll(mr)
+	manifestBytes, readErr := storage.ReadAllBounded(mr, 4<<20)
 	_ = mr.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -267,7 +268,7 @@ func (s *Store) LoadState(ctx context.Context, ociRepo string) (*RepoState, oci.
 	if err != nil {
 		return nil, "", err
 	}
-	cfgBytes, readErr := io.ReadAll(br)
+	cfgBytes, readErr := storage.ReadAllBounded(br, 16<<20)
 	_ = br.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -306,8 +307,8 @@ func (s *Store) UpdateState(ctx context.Context, ociRepo, displayName string, mu
 			return nil, err
 		}
 		if err := s.commitState(ctx, ociRepo, next, curDigest); err != nil {
-			if curDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
-				continue // CAS conflict; retry with latest state
+			if errors.Is(err, oci.ErrPreconditionFailed) {
+				continue // CAS conflict (including concurrent initial create); retry with latest state
 			}
 			return nil, err
 		}
@@ -337,6 +338,9 @@ func (s *Store) CreateRepo(ctx context.Context, ociRepo, displayName, defaultBra
 	st := newEmptyRepoState(displayName)
 	st.Head = "refs/heads/" + branch
 	if err := s.commitState(ctx, ociRepo, st, ""); err != nil {
+		if errors.Is(err, oci.ErrPreconditionFailed) {
+			return nil, ErrRepoExists
+		}
 		return nil, err
 	}
 	return st, nil
@@ -470,11 +474,7 @@ func (s *Store) commitState(ctx context.Context, ociRepo string, st *RepoState, 
 	if err != nil {
 		return err
 	}
-	params := &oci.PushManifestParameters{Tags: []string{refsTag}}
-	if prevDigest != "" {
-		params.IfMatch = strconv.Quote(prevDigest.String())
-	}
-	_, err = s.reg.PushManifest(ctx, ociRepo, manifestBytes, oci.MediaTypeImageManifest, params)
+	_, err = storage.PushManifestCAS(ctx, s.reg, ociRepo, manifestBytes, oci.MediaTypeImageManifest, refsTag, prevDigest)
 	return err
 }
 
@@ -1103,7 +1103,10 @@ func (s *Store) compactToL1(ctx context.Context, ociRepo string, st *RepoState, 
 	return true, nil
 }
 
+var errCompactionStale = errors.New("git: concurrent ref update invalidated compaction pack")
+
 func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) (bool, error) {
+	snapRefs := maps.Clone(st.Refs)
 	oldPacks := append([]PackEntry(nil), st.Packs...)
 	oldDigests := make(map[oci.Digest]bool, len(oldPacks))
 	for _, p := range oldPacks {
@@ -1155,12 +1158,31 @@ func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) 
 				nextPacks = append(nextPacks, p)
 			}
 		}
+		if !maps.Equal(cur.Refs, snapRefs) {
+			curOIDs := make([]plumbing.Hash, 0, len(cur.Refs))
+			for _, oidHex := range cur.Refs {
+				if h := plumbing.NewHash(oidHex); !h.IsZero() {
+					curOIDs = append(curOIDs, h)
+				}
+			}
+			if len(curOIDs) > 0 {
+				checkStore := s.OpenObjectStore(ctx, ociRepo, nextPacks)
+				verifyErr := verifyConnectivity(checkStore, nil, curOIDs)
+				checkStore.Close()
+				if verifyErr != nil {
+					return errCompactionStale
+				}
+			}
+		}
 		cur.Packs = nextPacks
 		if cur.Bundle == nil || bundle.CreationToken > cur.Bundle.CreationToken {
 			cur.Bundle = bundle
 		}
 		return nil
 	})
+	if errors.Is(err, errCompactionStale) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}

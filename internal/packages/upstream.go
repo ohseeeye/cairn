@@ -58,7 +58,7 @@ func IsNetworkError(err error) bool {
 	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) || errors.As(err, &sysRoots) || errors.As(err, &recordErr) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errUpstreamIdleTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var netErr net.Error
@@ -89,6 +89,7 @@ type Upstream struct {
 	Exclude         []string
 	IndexTTL        time.Duration
 	FallbackOnError bool
+	IdleTimeout     time.Duration // optional per-read idle timeout; defaults to 30s
 	Client          *http.Client
 	Cache           oci.Registry
 }

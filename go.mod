@@ -8,8 +8,8 @@ require (
 	github.com/go-git/go-billy/v5 v5.6.2
 	github.com/go-git/go-git/v5 v5.16.0
 	github.com/klauspost/compress v1.20.3
-	github.com/ohseeeye/oci v0.2.8
-	github.com/ohseeeye/oci/ocis3 v0.0.4
+	github.com/ohseeeye/oci v0.2.11
+	github.com/ohseeeye/oci/ocis3 v0.0.5
 	github.com/ohseeeye/pail-go v0.2.0
 	github.com/ulikunitz/xz v0.5.12
 	github.com/yuin/goldmark v1.8.7

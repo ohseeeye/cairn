@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"sync"
 	"time"
@@ -102,7 +101,7 @@ func (s *OCIMergeRequestStore) load(ctx context.Context) (*ociMRDoc, oci.Digest,
 		return nil, "", err
 	}
 	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
+	raw, readErr := ReadAllBounded(mr, 4<<20)
 	_ = mr.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -115,7 +114,7 @@ func (s *OCIMergeRequestStore) load(ctx context.Context) (*ociMRDoc, oci.Digest,
 	if err != nil {
 		return nil, "", err
 	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, 16<<20))
+	cfgRaw, readErr := ReadAllBounded(br, 16<<20)
 	_ = br.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -170,12 +169,8 @@ func (s *OCIMergeRequestStore) mutate(ctx context.Context, fn func(doc *ociMRDoc
 		if err != nil {
 			return err
 		}
-		params := &oci.PushManifestParameters{Tags: []string{ociMRTag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := s.reg.PushManifest(ctx, ociMRRepo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+		if _, err := PushManifestCAS(ctx, s.reg, ociMRRepo, mBytes, oci.MediaTypeImageManifest, ociMRTag, prevDigest); err != nil {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}

@@ -68,20 +68,42 @@ func (h *HTTPHandler) Service() *Service { return h.service }
 
 // IsSmartHTTPPath reports whether path targets a Git Smart HTTP protocol
 // endpoint (including bundle-uri downloads) under /git/. Browser requests to
-// /git/<repo> return false so they can fall through to Cairn's web UI.
+// /git/<repo> and /git/<repo>/-/... return false so they fall through to
+// Cairn's web UI.
 func IsSmartHTTPPath(path string) bool {
-	if !strings.HasPrefix(path, MountPrefix+"/") {
+	rest, ok := strings.CutPrefix(path, MountPrefix+"/")
+	if !ok || rest == "" || strings.Contains(rest, "/-/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/info/refs") ||
-		strings.HasSuffix(path, "/git-upload-pack") ||
-		strings.HasSuffix(path, "/git-receive-pack") ||
-		strings.Contains(path, "/bundle/")
+	if strings.HasSuffix(rest, "/info/refs") ||
+		strings.HasSuffix(rest, "/git-upload-pack") ||
+		strings.HasSuffix(rest, "/git-receive-pack") {
+		return true
+	}
+	_, _, isBundle := splitBundlePath(rest)
+	return isBundle
+}
+
+func splitBundlePath(rest string) (rawRepo, rawDigest string, ok bool) {
+	if strings.Contains(rest, "/-/") {
+		return "", "", false
+	}
+	const marker = ".git/bundle/"
+	idx := strings.LastIndex(rest, marker)
+	if idx <= 0 {
+		return "", "", false
+	}
+	rawRepo = rest[:idx+len(".git")]
+	rawDigest = rest[idx+len(marker):]
+	if !strings.HasPrefix(rawDigest, "sha256:") || strings.Contains(rawDigest, "/") {
+		return "", "", false
+	}
+	return rawRepo, rawDigest, true
 }
 
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rest, ok := strings.CutPrefix(r.URL.Path, MountPrefix+"/")
-	if !ok || rest == "" {
+	if !ok || rest == "" || strings.Contains(rest, "/-/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -96,10 +118,11 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(rest, "/git-receive-pack"):
 		rawRepo := strings.TrimSuffix(rest, "/git-receive-pack")
 		h.handleReceivePack(w, r, rawRepo)
-	case strings.Contains(rest, "/bundle/"):
-		rawRepo, rawDigest, _ := strings.Cut(rest, "/bundle/")
-		h.handleBundleDownload(w, r, rawRepo, rawDigest)
 	default:
+		if rawRepo, rawDigest, isBundle := splitBundlePath(rest); isBundle {
+			h.handleBundleDownload(w, r, rawRepo, rawDigest)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }

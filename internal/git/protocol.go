@@ -357,6 +357,19 @@ func (s *Service) handleV2BundleURI(ctx context.Context, ociRepo string, opts *U
 	return writeFlush(w)
 }
 
+func isValidSHA1Hex(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) handleV2Fetch(ctx context.Context, ociRepo string, args []string, w io.Writer) error {
 	var (
 		wants          []plumbing.Hash
@@ -369,11 +382,23 @@ func (s *Service) handleV2Fetch(ctx context.Context, ociRepo string, args []stri
 	for _, arg := range args {
 		switch {
 		case strings.HasPrefix(arg, "want "):
-			wants = append(wants, plumbing.NewHash(strings.TrimPrefix(arg, "want ")))
+			hexOID := strings.TrimPrefix(arg, "want ")
+			if !isValidSHA1Hex(hexOID) {
+				return fmt.Errorf("invalid want OID %q", hexOID)
+			}
+			wants = append(wants, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "have "):
-			haves = append(haves, plumbing.NewHash(strings.TrimPrefix(arg, "have ")))
+			hexOID := strings.TrimPrefix(arg, "have ")
+			if !isValidSHA1Hex(hexOID) {
+				return fmt.Errorf("invalid have OID %q", hexOID)
+			}
+			haves = append(haves, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "shallow "):
-			clientShallows = append(clientShallows, plumbing.NewHash(strings.TrimPrefix(arg, "shallow ")))
+			hexOID := strings.TrimPrefix(arg, "shallow ")
+			if !isValidSHA1Hex(hexOID) {
+				return fmt.Errorf("invalid shallow OID %q", hexOID)
+			}
+			clientShallows = append(clientShallows, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "deepen "):
 			n, err := strconv.Atoi(strings.TrimPrefix(arg, "deepen "))
 			if err != nil || n < 0 {
@@ -491,14 +516,19 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 		case strings.HasPrefix(line, "want "):
 			rest := strings.TrimPrefix(line, "want ")
 			parts := strings.Fields(rest)
-			if len(parts) > 0 {
-				wants = append(wants, plumbing.NewHash(parts[0]))
-				for _, c := range parts[1:] {
-					caps[c] = true
-				}
+			if len(parts) == 0 || !isValidSHA1Hex(parts[0]) {
+				return fmt.Errorf("invalid want OID in %q", line)
+			}
+			wants = append(wants, plumbing.NewHash(parts[0]))
+			for _, c := range parts[1:] {
+				caps[c] = true
 			}
 		case strings.HasPrefix(line, "shallow "):
-			clientShallows = append(clientShallows, plumbing.NewHash(strings.TrimPrefix(line, "shallow ")))
+			hexOID := strings.TrimPrefix(line, "shallow ")
+			if !isValidSHA1Hex(hexOID) {
+				return fmt.Errorf("invalid shallow OID %q", hexOID)
+			}
+			clientShallows = append(clientShallows, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(line, "deepen "):
 			n, err := strconv.Atoi(strings.TrimPrefix(line, "deepen "))
 			if err != nil || n < 0 {
@@ -582,7 +612,11 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 			break
 		}
 		if rest, ok := strings.CutPrefix(line, "have "); ok {
-			haves = append(haves, plumbing.NewHash(strings.TrimSpace(rest)))
+			hexOID := strings.TrimSpace(rest)
+			if !isValidSHA1Hex(hexOID) {
+				return fmt.Errorf("invalid have OID %q", hexOID)
+			}
+			haves = append(haves, plumbing.NewHash(hexOID))
 		}
 	}
 
@@ -692,6 +726,9 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		parts := strings.SplitN(line, " ", 3)
 		if len(parts) != 3 {
 			return fmt.Errorf("invalid receive-pack command %q", line)
+		}
+		if !isValidSHA1Hex(parts[0]) || !isValidSHA1Hex(parts[1]) {
+			return fmt.Errorf("invalid object ID in receive-pack command %q", line)
 		}
 		cmds = append(cmds, refCommand{
 			OldOID:  parts[0],
@@ -842,6 +879,12 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 			if curOID != c.OldOID {
 				results[i].Err = "non-fast-forward or stale ref"
 				anyFailed = true
+				continue
+			}
+			if c.NewOID == zeroOIDHex && c.RefName == st.Head {
+				results[i].Err = "cannot delete default branch"
+				anyFailed = true
+				continue
 			}
 		}
 
@@ -917,12 +960,29 @@ func sanitizeStatusMsg(s string) string {
 }
 
 func validateRefName(ref string) error {
-	if !strings.HasPrefix(ref, "refs/") || len(ref) <= len("refs/") {
+	if len(ref) > 255 {
+		return fmt.Errorf("invalid ref name %q", ref)
+	}
+	var tail string
+	switch {
+	case strings.HasPrefix(ref, "refs/heads/"):
+		tail = strings.TrimPrefix(ref, "refs/heads/")
+	case strings.HasPrefix(ref, "refs/tags/"):
+		tail = strings.TrimPrefix(ref, "refs/tags/")
+	default:
+		return fmt.Errorf("invalid ref name %q", ref)
+	}
+	if tail == "" {
 		return fmt.Errorf("invalid ref name %q", ref)
 	}
 	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") ||
 		strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
 		return fmt.Errorf("invalid ref name %q", ref)
+	}
+	for _, comp := range strings.Split(tail, "/") {
+		if comp == "" || strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".lock") {
+			return fmt.Errorf("invalid ref name %q", ref)
+		}
 	}
 	for i := range len(ref) {
 		c := ref[i]
