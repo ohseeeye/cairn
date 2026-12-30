@@ -24,9 +24,12 @@ import (
 )
 
 const (
-	maxArchiveInspectBytes = 32 << 20 // 32 MiB cap for in-memory package archive inspection
-	maxArchiveEntries      = 5000
+	maxArchiveInspectBytes   = 32 << 20  // 32 MiB cap for in-memory package archive inspection
+	maxDecompressedScanBytes = 128 << 20 // 128 MiB cap on total decompressed bytes scanned
+	maxArchiveEntries        = 5000
 )
+
+var errDecompressedLimitExceeded = errors.New("decompressed archive exceeds 128 MiB scan limit")
 
 type goModDep struct {
 	Path     string
@@ -90,6 +93,10 @@ type pkgFilesPageData struct {
 }
 
 func (h *handler) loadPackageArchive(ctx context.Context, eco, repo, version, requestedFile string) (*packageArchive, error) {
+	return h.loadPackageArchiveForFile(ctx, eco, repo, version, requestedFile, "")
+}
+
+func (h *handler) loadPackageArchiveForFile(ctx context.Context, eco, repo, version, requestedFile, targetFile string) (*packageArchive, error) {
 	m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.EncodeCacheTag("v", version))
 	if err != nil {
 		return nil, err
@@ -116,7 +123,7 @@ func (h *handler) loadPackageArchive(ctx context.Context, eco, repo, version, re
 	}
 
 	filename := layer.Annotations["org.opencontainers.image.title"]
-	return parsePackageArchive(eco, filename, raw)
+	return parsePackageArchive(eco, filename, raw, targetFile)
 }
 
 func selectArchiveLayer(eco string, layers []oci.Descriptor, requestedFile string) (oci.Descriptor, bool) {
@@ -144,17 +151,17 @@ func selectArchiveLayer(eco string, layers []oci.Descriptor, requestedFile strin
 	return oci.Descriptor{}, false
 }
 
-func parsePackageArchive(eco, filename string, raw []byte) (*packageArchive, error) {
+func parsePackageArchive(eco, filename string, raw []byte, targetFile string) (*packageArchive, error) {
 	if eco == "rubygems" || strings.HasSuffix(strings.ToLower(filename), ".gem") {
 		if dataTgz, err := extractGemDataTarGz(raw); err == nil {
-			return parseTarGzArchive(eco, filename, dataTgz)
+			return parseTarGzArchive(eco, filename, dataTgz, targetFile)
 		}
 	}
 	if len(raw) >= 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4 {
 		return parseZipArchive(eco, filename, raw)
 	}
 	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-		return parseTarGzArchive(eco, filename, raw)
+		return parseTarGzArchive(eco, filename, raw, targetFile)
 	}
 	return nil, errors.New("unsupported archive format")
 }
@@ -176,6 +183,9 @@ func parseZipArchive(eco, filename string, raw []byte) (*packageArchive, error) 
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		return nil, err
+	}
+	if len(zr.File) > maxArchiveEntries*4 {
+		return nil, fmt.Errorf("archive exceeds maximum entry limit (%d entries)", len(zr.File))
 	}
 	var rawPaths []string
 	for _, f := range zr.File {
@@ -218,13 +228,32 @@ func parseZipArchive(eco, filename string, raw []byte) (*packageArchive, error) 
 	return arch, nil
 }
 
-func parseTarGzArchive(eco, filename string, raw []byte) (*packageArchive, error) {
+func shouldBufferTarEntry(clean, targetFile string) bool {
+	if targetFile != "" {
+		return clean == targetFile || strings.HasSuffix(clean, "/"+targetFile)
+	}
+	// When no specific file is requested (directory / overview view), only buffer
+	// top-level (or single-wrapper-dir) README* or go.mod for summary rendering.
+	base := clean
+	if idx := strings.IndexByte(clean, '/'); idx >= 0 {
+		rest := clean[idx+1:]
+		if strings.Contains(rest, "/") {
+			return false
+		}
+		base = rest
+	}
+	lower := strings.ToLower(base)
+	return lower == "go.mod" || lower == "readme" || lower == "readme.md" || lower == "readme.markdown" || lower == "readme.txt"
+}
+
+func parseTarGzArchive(eco, filename string, raw []byte, targetFile string) (*packageArchive, error) {
 	gr, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
 	defer gr.Close()
-	tr := tar.NewReader(gr)
+	lr := &io.LimitedReader{R: gr, N: maxDecompressedScanBytes + 1}
+	tr := tar.NewReader(lr)
 
 	type rawTarItem struct {
 		path  string
@@ -234,8 +263,6 @@ func parseTarGzArchive(eco, filename string, raw []byte) (*packageArchive, error
 	}
 	var items []rawTarItem
 	var rawPaths []string
-	var totalStored int64
-	const maxStoredTotal = 16 << 20
 
 	for len(items) < maxArchiveEntries {
 		hdr, err := tr.Next()
@@ -243,19 +270,27 @@ func parseTarGzArchive(eco, filename string, raw []byte) (*packageArchive, error
 			break
 		}
 		if err != nil {
+			if lr.N <= 0 {
+				return nil, errDecompressedLimitExceeded
+			}
 			return nil, err
+		}
+		if lr.N <= 0 {
+			return nil, errDecompressedLimitExceeded
 		}
 		clean := cleanArchivePath(hdr.Name)
 		if clean == "" {
 			continue
 		}
 		isDir := hdr.Typeflag == tar.TypeDir
+		if !isDir && hdr.Size > lr.N {
+			return nil, errDecompressedLimitExceeded
+		}
 		var data []byte
-		if !isDir && (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) && hdr.Size <= maxBlobViewBytes && totalStored+hdr.Size <= maxStoredTotal {
+		if !isDir && (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) && hdr.Size <= maxBlobViewBytes && shouldBufferTarEntry(clean, targetFile) {
 			b, err := io.ReadAll(io.LimitReader(tr, maxBlobViewBytes+1))
 			if err == nil && len(b) <= maxBlobViewBytes {
 				data = b
-				totalStored += int64(len(b))
 			}
 		}
 		items = append(items, rawTarItem{path: clean, size: hdr.Size, isDir: isDir, data: data})
@@ -465,21 +500,25 @@ func (a *packageArchive) readFile(relPath string) ([]byte, int64, bool) {
 			return b, node.Size, true
 		}
 	}
-	// Fallback re-scan for tar.gz files that exceeded totalStored budget.
+	// Fallback re-scan for tar.gz files not pre-buffered.
 	gr, err := gzip.NewReader(bytes.NewReader(a.rawBytes))
 	if err != nil {
 		return nil, node.Size, false
 	}
 	defer gr.Close()
-	tr := tar.NewReader(gr)
+	lr := &io.LimitedReader{R: gr, N: maxDecompressedScanBytes + 1}
+	tr := tar.NewReader(lr)
 	for {
 		hdr, err := tr.Next()
-		if err != nil {
+		if err != nil || lr.N <= 0 {
 			return nil, node.Size, false
 		}
 		clean := cleanArchivePath(hdr.Name)
 		rel := strings.TrimPrefix(strings.TrimPrefix(clean, a.prefix), "/")
 		if rel != relPath {
+			if hdr.Size > lr.N {
+				return nil, node.Size, false
+			}
 			continue
 		}
 		b, err := io.ReadAll(io.LimitReader(tr, maxBlobViewBytes+1))
@@ -568,10 +607,14 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 	}
 
 	reqFile := r.URL.Query().Get("file")
-	arch, err := h.loadPackageArchive(r.Context(), eco, repo, version, reqFile)
+	arch, err := h.loadPackageArchiveForFile(r.Context(), eco, repo, version, reqFile, subPath)
 	if err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrBlobUnknown) {
 			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, errDecompressedLimitExceeded) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
 		}
 		http.Error(w, "unable to inspect package archive: "+err.Error(), http.StatusUnprocessableEntity)

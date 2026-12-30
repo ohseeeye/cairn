@@ -11,16 +11,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/ohseeeye/cairn/internal/auth"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/packages/cargo"
 	"github.com/ohseeeye/cairn/internal/packages/gomod"
@@ -1184,5 +1189,169 @@ func TestOCIContainerSuffixClassificationAndNamespacedRoutes(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("GET legacy root path %s = %d; want 404", legacy, rec.Code)
 		}
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func buildBombTarLayer(t *testing.T, compress string) []byte {
+	t.Helper()
+	// Create a tar stream containing a single 1 GiB zero-filled entry.
+	// Using a 64 MiB zero chunk loop directly into gzip/zstd compresses to <1.2 MiB quickly.
+	var buf bytes.Buffer
+	var tw *tar.Writer
+	var closeComp func() error
+	switch compress {
+	case "gz":
+		gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw = tar.NewWriter(gw)
+		closeComp = gw.Close
+	case "zst":
+		zw, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw = tar.NewWriter(zw)
+		closeComp = zw.Close
+	default:
+		t.Fatalf("unknown compression %q", compress)
+	}
+	const bombSize = 1 << 30 // 1 GiB
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "huge-zeros.bin",
+		Mode:     0o644,
+		Size:     bombSize,
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(tw, io.LimitReader(zeroReader{}, bombSize)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeComp(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestOCILayerDecompressionBombGuard(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	ctx := t.Context()
+
+	h, err := ui.New(ui.Options{
+		Registry:  reg,
+		Catalog:   reg,
+		Manifests: reg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, comp := range []string{"gz", "zst"} {
+		t.Run(comp, func(t *testing.T) {
+			layerBytes := buildBombTarLayer(t, comp)
+			sum := sha256.Sum256(layerBytes)
+			dig := oci.Digest("sha256:" + hex.EncodeToString(sum[:]))
+			mt := "application/vnd.oci.image.layer.v1.tar+gzip"
+			if comp == "zst" {
+				mt = "application/vnd.oci.image.layer.v1.tar+zstd"
+			}
+			desc := oci.Descriptor{MediaType: mt, Digest: dig, Size: int64(len(layerBytes))}
+			if _, err := reg.PushBlob(ctx, "demo/bomb", desc, bytes.NewReader(layerBytes)); err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/demo/bomb/-/layer/"+string(dig), nil))
+			elapsed := time.Since(start)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("bomb layer (%s) = %d body=%q; want 413", comp, rec.Code, rec.Body.String())
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("bomb layer (%s) took too long: %v", comp, elapsed)
+			}
+		})
+	}
+}
+
+func TestGitZipArchiveStreamingAndDisposition(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	uiHandler, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gitHTTP)
+	defer srv.Close()
+
+	work := t.TempDir()
+	runGitCmd(t, work, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(work, "hello.txt"), []byte("zip-stream-ok\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "initial")
+	// Create a tag containing quotes to verify Content-Disposition escaping.
+	runGitCmd(t, work, "tag", `v1"quoted`)
+	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/zipdemo.git")
+	runGitCmd(t, work, "push", "origin", "main", "--tags")
+
+	rec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/git/acme/zipdemo/-/archive/v1%22quoted.zip", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET archive zip = %d body=%q; want 200", rec.Code, rec.Body.String())
+	}
+	disp := rec.Header().Get("Content-Disposition")
+	mediaType, params, err := mime.ParseMediaType(disp)
+	if err != nil || mediaType != "attachment" || params["filename"] != `zipdemo-v1"quoted.zip` {
+		t.Fatalf("Content-Disposition = %q (parsed type=%q params=%v err=%v)", disp, mediaType, params, err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("invalid streamed zip: %v", err)
+	}
+	found := false
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/hello.txt") {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if string(b) == "zip-stream-ok\n" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("streamed zip missing hello.txt content")
 	}
 }

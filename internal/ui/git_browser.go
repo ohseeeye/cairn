@@ -3,13 +3,13 @@ package ui
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"html"
 	"html/template"
 	"io"
+	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -38,6 +38,8 @@ const (
 	commitsPerPage      = 30
 	maxCompareCommits   = 100
 	maxBaseAncestorWalk = 4096
+	maxGitArchiveFiles  = 50_000
+	maxGitArchiveBytes  = 512 << 20 // 512 MiB uncompressed archive cap
 )
 
 type gitRefOption struct {
@@ -1648,17 +1650,25 @@ func (h *handler) serveGitArchive(
 	}
 
 	repoBase := path.Base(displayName)
-	safeRef := strings.NewReplacer("/", "-", "\\", "-", " ", "_").Replace(ref)
+	safeRef := strings.NewReplacer("/", "-", "\\", "-", " ", "_", "\r", "", "\n", "").Replace(ref)
 	prefix := repoBase + "-" + safeRef
 	filename := prefix + "." + format
 	modTime := commit.Author.When.UTC()
 	if modTime.IsZero() {
 		modTime = time.Unix(0, 0).UTC()
 	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disposition == "" {
+		disposition = `attachment; filename="archive.` + format + `"`
+	}
+
+	var fileCount int
+	var totalBytes int64
+	ctx := r.Context()
 
 	if format == "tar.gz" {
 		w.Header().Set("Content-Type", "application/gzip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", disposition)
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
 			return
@@ -1666,8 +1676,35 @@ func (h *handler) serveGitArchive(
 		gw := gzip.NewWriter(w)
 		tw := tar.NewWriter(gw)
 		_ = tree.Files().ForEach(func(f *object.File) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if f.Mode == filemode.Submodule {
 				return nil
+			}
+			fileCount++
+			if fileCount > maxGitArchiveFiles {
+				return errors.New("git archive file count limit exceeded")
+			}
+			if f.Mode == filemode.Symlink {
+				target, err := f.Contents()
+				if err != nil {
+					return err
+				}
+				totalBytes += int64(len(target))
+				if totalBytes > maxGitArchiveBytes {
+					return errors.New("git archive size limit exceeded")
+				}
+				return tw.WriteHeader(&tar.Header{
+					Name:     prefix + "/" + f.Name,
+					Typeflag: tar.TypeSymlink,
+					Linkname: target,
+					Mode:     0o777,
+					ModTime:  modTime,
+				})
+			}
+			if f.Size < 0 || totalBytes+f.Size > maxGitArchiveBytes {
+				return errors.New("git archive size limit exceeded")
 			}
 			hdr := &tar.Header{
 				Name:    prefix + "/" + f.Name,
@@ -1678,14 +1715,6 @@ func (h *handler) serveGitArchive(
 			if f.Mode == filemode.Executable {
 				hdr.Mode = 0o755
 			}
-			if f.Mode == filemode.Symlink {
-				if target, err := f.Contents(); err == nil {
-					hdr.Typeflag = tar.TypeSymlink
-					hdr.Linkname = target
-					hdr.Size = 0
-					return tw.WriteHeader(hdr)
-				}
-			}
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
@@ -1693,8 +1722,9 @@ func (h *handler) serveGitArchive(
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(tw, fr)
+			n, copyErr := io.Copy(tw, io.LimitReader(fr, f.Size))
 			_ = fr.Close()
+			totalBytes += n
 			return copyErr
 		})
 		_ = tw.Close()
@@ -1702,17 +1732,49 @@ func (h *handler) serveGitArchive(
 		return
 	}
 
-	// Stream ZIP archive.
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	// Stream ZIP archive directly to the HTTP response without buffering in memory.
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", disposition)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	zw := zip.NewWriter(w)
 	_ = tree.Files().ForEach(func(f *object.File) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if f.Mode == filemode.Submodule {
 			return nil
+		}
+		fileCount++
+		if fileCount > maxGitArchiveFiles {
+			return errors.New("git archive file count limit exceeded")
 		}
 		fh := &zip.FileHeader{
 			Name:     prefix + "/" + f.Name,
 			Method:   zip.Deflate,
 			Modified: modTime,
+		}
+		if f.Mode == filemode.Symlink {
+			target, err := f.Contents()
+			if err != nil {
+				return err
+			}
+			totalBytes += int64(len(target))
+			if totalBytes > maxGitArchiveBytes {
+				return errors.New("git archive size limit exceeded")
+			}
+			fh.SetMode(fs.ModeSymlink | 0o777)
+			fw, err := zw.CreateHeader(fh)
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(fw, target)
+			return err
+		}
+		if f.Size < 0 || totalBytes+f.Size > maxGitArchiveBytes {
+			return errors.New("git archive size limit exceeded")
 		}
 		if f.Mode == filemode.Executable {
 			fh.SetMode(0o755)
@@ -1727,20 +1789,10 @@ func (h *handler) serveGitArchive(
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(fw, fr)
+		n, copyErr := io.Copy(fw, io.LimitReader(fr, f.Size))
 		_ = fr.Close()
+		totalBytes += n
 		return copyErr
 	})
-	if err := zw.Close(); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, "failed to create zip archive", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(buf.Bytes())
+	_ = zw.Close()
 }

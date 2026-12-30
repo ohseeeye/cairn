@@ -8,12 +8,19 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const maxPasswordBytes = 1024
+
+// argon2Sem bounds concurrent Argon2id verifications so parallel Basic-auth
+// bursts cannot exhaust RAM (each verification allocates ~64 MiB).
+var argon2Sem = make(chan struct{}, max(4, runtime.GOMAXPROCS(0)))
 
 const (
 	argon2DefaultMemory  uint32 = 64 * 1024
@@ -96,6 +103,9 @@ type bcryptVerifier struct {
 }
 
 func (v bcryptVerifier) Verify(password string) bool {
+	if len(password) > maxPasswordBytes {
+		return false
+	}
 	return bcrypt.CompareHashAndPassword(v.hash, []byte(password)) == nil
 }
 
@@ -131,6 +141,11 @@ type argon2idVerifier struct {
 }
 
 func (v argon2idVerifier) Verify(password string) bool {
+	if len(password) > maxPasswordBytes {
+		return false
+	}
+	argon2Sem <- struct{}{}
+	defer func() { <-argon2Sem }()
 	derived := argon2.IDKey([]byte(password), v.salt, v.time, v.memory, v.threads, uint32(len(v.hash)))
 	return subtle.ConstantTimeCompare(derived, v.hash) == 1
 }

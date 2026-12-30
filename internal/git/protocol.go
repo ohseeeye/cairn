@@ -178,6 +178,8 @@ func (s *Service) UploadPackWithOptions(ctx context.Context, ociRepo string, pro
 	return s.uploadPackV1(ctx, ociRepo, stateless, r, w)
 }
 
+const maxProtocolItems = 16_384
+
 func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bool, r io.Reader, w io.Writer, opts *UploadPackOptions) error {
 	for {
 		var cmd string
@@ -210,6 +212,9 @@ func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bo
 					}
 					// Ignore client capabilities such as agent=... / object-format=sha1.
 				} else {
+					if len(args) >= maxProtocolItems {
+						return fmt.Errorf("too many protocol v2 arguments (limit %d)", maxProtocolItems)
+					}
 					args = append(args, line)
 				}
 			}
@@ -382,18 +387,27 @@ func (s *Service) handleV2Fetch(ctx context.Context, ociRepo string, args []stri
 	for _, arg := range args {
 		switch {
 		case strings.HasPrefix(arg, "want "):
+			if len(wants) >= maxProtocolItems {
+				return fmt.Errorf("too many want lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "want ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid want OID %q", hexOID)
 			}
 			wants = append(wants, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "have "):
+			if len(haves) >= maxProtocolItems {
+				return fmt.Errorf("too many have lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "have ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid have OID %q", hexOID)
 			}
 			haves = append(haves, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "shallow "):
+			if len(clientShallows) >= maxProtocolItems {
+				return fmt.Errorf("too many shallow lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "shallow ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid shallow OID %q", hexOID)
@@ -514,6 +528,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 		line := strings.TrimSuffix(string(data), "\n")
 		switch {
 		case strings.HasPrefix(line, "want "):
+			if len(wants) >= maxProtocolItems {
+				return fmt.Errorf("too many want lines (limit %d)", maxProtocolItems)
+			}
 			rest := strings.TrimPrefix(line, "want ")
 			parts := strings.Fields(rest)
 			if len(parts) == 0 || !isValidSHA1Hex(parts[0]) {
@@ -524,6 +541,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 				caps[c] = true
 			}
 		case strings.HasPrefix(line, "shallow "):
+			if len(clientShallows) >= maxProtocolItems {
+				return fmt.Errorf("too many shallow lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(line, "shallow ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid shallow OID %q", hexOID)
@@ -612,6 +632,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 			break
 		}
 		if rest, ok := strings.CutPrefix(line, "have "); ok {
+			if len(haves) >= maxProtocolItems {
+				return fmt.Errorf("too many have lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimSpace(rest)
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid have OID %q", hexOID)
@@ -729,6 +752,9 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		}
 		if !isValidSHA1Hex(parts[0]) || !isValidSHA1Hex(parts[1]) {
 			return fmt.Errorf("invalid object ID in receive-pack command %q", line)
+		}
+		if len(cmds) >= maxProtocolItems {
+			return fmt.Errorf("too many receive-pack commands (limit %d)", maxProtocolItems)
 		}
 		cmds = append(cmds, refCommand{
 			OldOID:  parts[0],

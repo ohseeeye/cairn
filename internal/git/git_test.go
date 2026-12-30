@@ -2,6 +2,7 @@ package git_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1063,5 +1064,39 @@ func TestProtocolValidationSSHShutdownAndBundleRouting(t *testing.T) {
 	httpHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/git/acme/bundle/-/blob/main/internal/bundle/loader.go", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("HTTPHandler on UI /-/ path = %d; want 404", rec.Code)
+	}
+}
+
+func TestUploadPackGzipBombRejected(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	// Construct a tiny gzip payload expanding to >9 MiB of repeated protocol v2 `have` pkt-lines.
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = gw.Write([]byte("0011command=fetch\n0001"))
+	haveLine := []byte("0032have 0123456789abcdef0123456789abcdef01234567\n") // 50 bytes each
+	for range 190_000 {                                                       // ~9.5 MiB uncompressed
+		_, _ = gw.Write(haveLine)
+	}
+	_, _ = gw.Write([]byte("0000"))
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	httpHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	req := httptest.NewRequest(http.MethodPost, "/git/acme/bomb.git/git-upload-pack", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Git-Protocol", "version=2")
+	rec := httptest.NewRecorder()
+	httpHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge && rec.Code != http.StatusBadRequest {
+		t.Fatalf("gzipped upload-pack bomb = %d; want 413 or 400", rec.Code)
 	}
 }
