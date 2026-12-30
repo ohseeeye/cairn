@@ -1,5 +1,5 @@
 # Cairn Compose CI pipeline — also runnable locally with:
-#   docker compose -f cairn.compose.yaml run --rm vet
+#   docker compose -f cairn.compose.yaml run --rm lint
 #   docker compose -f cairn.compose.yaml run --rm test
 
 x-cairn:
@@ -10,26 +10,36 @@ x-cairn:
   timeout: 15m
 
 services:
-  vet:
+  lint:
     image: golang:1.27-bookworm
     working_dir: /src
     volumes:
       - .:/src
-    command: go vet ./...
+    command:
+      - sh
+      - -ec
+      - |
+        if gofmt -l . | grep -q .; then
+          echo "Run gofmt on these files:"
+          gofmt -l .
+          exit 1
+        fi
+        go vet ./...
+        CGO_ENABLED=0 go build -o /dev/null .
 
   test:
     image: golang:1.27-bookworm
     working_dir: /src
     volumes:
       - .:/src
-    command: go test -count=1 ./internal/ci/... ./internal/config/... ./internal/storage/...
+    command: go test -race -count=1 ./...
 
   image:
     build:
       context: .
       dockerfile: Dockerfile
     depends_on:
-      vet:
+      lint:
         condition: service_completed_successfully
       test:
         condition: service_completed_successfully
