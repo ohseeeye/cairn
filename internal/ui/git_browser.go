@@ -696,7 +696,7 @@ func formatSSHCloneURL(sshExternalURL, sshListen, httpBaseURL, displayName strin
 	return fmt.Sprintf("ssh://git@%s:%s/%s.git", host, port, displayName)
 }
 
-func (h *handler) commitSummaryFrom(r *http.Request, c *object.Commit, basePath string) gitCommitSummary {
+func (h *handler) commitSummaryFrom(r *http.Request, objStore *gitpkg.ObjectStore, c *object.Commit, basePath string) gitCommitSummary {
 	msg := strings.TrimSpace(c.Message)
 	subject, body, _ := strings.Cut(msg, "\n")
 	body = strings.TrimSpace(body)
@@ -705,7 +705,12 @@ func (h *handler) commitSummaryFrom(r *http.Request, c *object.Commit, basePath 
 		parents = append(parents, ph.String())
 	}
 	hashStr := c.Hash.String()
-	sig := gitpkg.VerifyCommitSignature(r.Context(), c, h.opts.KeyStore)
+	var sig gitpkg.SignatureInfo
+	if objStore != nil {
+		sig = gitpkg.VerifyCommitObjectSignature(r.Context(), objStore, c.Hash, h.opts.KeyStore)
+	} else {
+		sig = gitpkg.VerifyCommitSignature(r.Context(), c, h.opts.KeyStore)
+	}
 	return gitCommitSummary{
 		Hash:       hashStr,
 		ShortHash:  hashStr[:min(8, len(hashStr))],
@@ -853,7 +858,7 @@ func (h *handler) renderGitTree(
 		}
 	}
 
-	headSum := h.commitSummaryFrom(r, commit, header.BasePath)
+	headSum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
 	base := h.baseData(r, p, displayName, "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
@@ -1076,7 +1081,7 @@ func (h *handler) renderGitCommits(
 			nextHash = cur.Hash.String()
 			break
 		}
-		commits = append(commits, h.commitSummaryFrom(r, cur, header.BasePath))
+		commits = append(commits, h.commitSummaryFrom(r, objStore, cur, header.BasePath))
 		if len(cur.ParentHashes) == 0 {
 			break
 		}
@@ -1141,7 +1146,7 @@ func (h *handler) renderGitCommitDetail(
 	}
 
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
-	sum := h.commitSummaryFrom(r, commit, header.BasePath)
+	sum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
 	data := gitCommitDetailPageData{
 		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
 		Repo:         header,
@@ -1282,7 +1287,7 @@ func (h *handler) collectCompareCommits(r *http.Request, objStore *gitpkg.Object
 	})
 	out := make([]gitCommitSummary, 0, len(rawCommits))
 	for _, c := range rawCommits {
-		out = append(out, h.commitSummaryFrom(r, c, basePath))
+		out = append(out, h.commitSummaryFrom(r, objStore, c, basePath))
 	}
 	return out, trimmed
 }
@@ -1609,7 +1614,7 @@ func (h *handler) renderGitRefs(
 			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
 			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
 			if tagObj, err := object.GetTag(objStore, plumbing.NewHash(oidHex)); err == nil {
-				sig := gitpkg.VerifyTagSignature(r.Context(), tagObj, h.opts.KeyStore)
+				sig := gitpkg.VerifyTagObjectSignature(r.Context(), objStore, tagObj.Hash, h.opts.KeyStore)
 				row.SigStatus = string(sig.Status)
 				row.SigFormat = sig.Format
 				row.SigSigner = sig.Signer

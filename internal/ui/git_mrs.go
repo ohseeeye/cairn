@@ -66,26 +66,28 @@ type gitMRCommentView struct {
 
 type gitMRDetailPageData struct {
 	basePageData
-	Repo            gitRepoHeader
-	MR              storage.MergeRequest
-	DescriptionHTML template.HTML
-	CreatedAtLabel  string
-	MergedAtLabel   string
-	ClosedAtLabel   string
-	ShortMergeSHA   string
-	MergeCommitURL  string
-	MergeCheck      *gitpkg.MergeCheck
-	MergeCheckErr   string
-	SourceMissing   bool
-	TargetMissing   bool
-	CanComment      bool
-	Comments        []gitMRCommentView
-	Commits         []gitCommitSummary
-	CommitsTrimmed  bool
-	Files           []gitDiffFile
-	TotalAdd        int
-	TotalDel        int
-	DiffTrimmed     bool
+	Repo                gitRepoHeader
+	MR                  storage.MergeRequest
+	LiveHeadSHA         string
+	RequireSignedPushes bool
+	DescriptionHTML     template.HTML
+	CreatedAtLabel      string
+	MergedAtLabel       string
+	ClosedAtLabel       string
+	ShortMergeSHA       string
+	MergeCommitURL      string
+	MergeCheck          *gitpkg.MergeCheck
+	MergeCheckErr       string
+	SourceMissing       bool
+	TargetMissing       bool
+	CanComment          bool
+	Comments            []gitMRCommentView
+	Commits             []gitCommitSummary
+	CommitsTrimmed      bool
+	Files               []gitDiffFile
+	TotalAdd            int
+	TotalDel            int
+	DiffTrimmed         bool
 }
 
 func (h *handler) handleGitMRGet(
@@ -472,23 +474,25 @@ func (h *handler) renderGitMRDetail(
 	base.HasMermaid = hasMermaid
 
 	data := gitMRDetailPageData{
-		basePageData:    base,
-		Repo:            header,
-		MR:              *mr,
-		DescriptionHTML: descHTML,
-		CreatedAtLabel:  mr.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
-		MergeCheck:      mergeCheck,
-		MergeCheckErr:   mergeCheckErr,
-		SourceMissing:   sourceMissing,
-		TargetMissing:   targetMissing,
-		CanComment:      h.opts.AllowManage && (h.opts.Auth == nil || !p.Anonymous),
-		Comments:        comments,
-		Commits:         commits,
-		CommitsTrimmed:  commitsTrimmed,
-		Files:           files,
-		TotalAdd:        totalAdd,
-		TotalDel:        totalDel,
-		DiffTrimmed:     diffTrimmed,
+		basePageData:        base,
+		Repo:                header,
+		MR:                  *mr,
+		LiveHeadSHA:         headSHA,
+		RequireSignedPushes: h.opts.Status.RequireSignedPushes,
+		DescriptionHTML:     descHTML,
+		CreatedAtLabel:      mr.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
+		MergeCheck:          mergeCheck,
+		MergeCheckErr:       mergeCheckErr,
+		SourceMissing:       sourceMissing,
+		TargetMissing:       targetMissing,
+		CanComment:          h.opts.AllowManage && (h.opts.Auth == nil || !p.Anonymous),
+		Comments:            comments,
+		Commits:             commits,
+		CommitsTrimmed:      commitsTrimmed,
+		Files:               files,
+		TotalAdd:            totalAdd,
+		TotalDel:            totalDel,
+		DiffTrimmed:         diffTrimmed,
 	}
 	if mr.MergedAt != nil {
 		data.MergedAtLabel = mr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
@@ -558,9 +562,23 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	expectedHeadSHA := strings.TrimSpace(r.FormValue("head_sha"))
+	if expectedHeadSHA == "" {
+		redirectWithFlash(w, r, detailURL, "err", "Missing head_sha; reload and review the latest commits before merging")
+		return
+	}
+
 	method := gitpkg.MergeMethod(strings.TrimSpace(r.FormValue("method")))
 	if method == "" {
-		method = gitpkg.MergeMethodMerge
+		if h.opts.Status.RequireSignedPushes {
+			method = gitpkg.MergeMethodFF
+		} else {
+			method = gitpkg.MergeMethodMerge
+		}
+	}
+	if h.opts.Status.RequireSignedPushes && method != gitpkg.MergeMethodFF {
+		redirectWithFlash(w, r, detailURL, "err", "Only fast-forward merges are permitted when require_signed_pushes is enabled")
+		return
 	}
 	deleteSource := r.FormValue("delete_source") == "1"
 	if deleteSource && !p.Can(ociRepo, auth.ActionDelete) {
@@ -592,8 +610,20 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 		AuthorEmail:        authorEmail,
 		CommitMessage:      commitMsg,
 		DeleteSourceBranch: deleteSource,
+		ExpectedHeadSHA:    expectedHeadSHA,
 	})
 	if err != nil {
+		if errors.Is(err, gitpkg.ErrMergeRefChanged) {
+			if st, _, loadErr := store.LoadState(r.Context(), ociRepo); loadErr == nil && st != nil {
+				if liveHead := st.Refs["refs/heads/"+mr.SourceBranch]; liveHead != "" && liveHead != mr.HeadSHA {
+					mr.HeadSHA = liveHead
+					mr.UpdatedAt = time.Now().UTC()
+					_ = h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr)
+				}
+			}
+			redirectWithFlash(w, r, detailURL, "err", "Source branch changed since you loaded this page; please review the updated diff before merging")
+			return
+		}
 		redirectWithFlash(w, r, detailURL, "err", err.Error())
 		return
 	}
@@ -855,20 +885,27 @@ const gitMRDetailContentHTML = `
           </span>
         </div>
         {{if .Repo.CanPush}}
-          <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/merge" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <select name="method" class="ref-select" aria-label="Merge strategy">
-              <option value="merge">Merge commit</option>
-              <option value="squash">Squash and merge</option>
-              {{if .MergeCheck.CanFastForward}}<option value="ff">Fast-forward</option>{{end}}
-            </select>
-            {{if .Repo.CanDelete}}
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.86rem;color:var(--muted);cursor:pointer;">
-                <input type="checkbox" name="delete_source" value="1">
-                Delete <code class="mono">{{.MR.SourceBranch}}</code>
-              </label>
-            {{end}}
-            <button type="submit" class="btn btn-primary">Merge</button>
-          </form>
+          {{if and .RequireSignedPushes (not .MergeCheck.CanFastForward)}}
+            <div style="color:var(--muted);font-size:0.88rem;">Fast-forward merge is required when <code class="mono">require_signed_pushes</code> is enabled; rebase <code class="mono">{{.MR.SourceBranch}}</code> onto <code class="mono">{{.MR.TargetBranch}}</code> locally with signed commits and push.</div>
+          {{else}}
+            <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/merge" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <input type="hidden" name="head_sha" value="{{.LiveHeadSHA}}">
+              <select name="method" class="ref-select" aria-label="Merge strategy">
+                {{if not .RequireSignedPushes}}
+                  <option value="merge">Merge commit</option>
+                  <option value="squash">Squash and merge</option>
+                {{end}}
+                {{if .MergeCheck.CanFastForward}}<option value="ff">Fast-forward</option>{{end}}
+              </select>
+              {{if .Repo.CanDelete}}
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.86rem;color:var(--muted);cursor:pointer;">
+                  <input type="checkbox" name="delete_source" value="1">
+                  Delete <code class="mono">{{.MR.SourceBranch}}</code>
+                </label>
+              {{end}}
+              <button type="submit" class="btn btn-primary">Merge</button>
+            </form>
+          {{end}}
         {{end}}
       {{else}}
         <div style="margin-bottom:12px;">

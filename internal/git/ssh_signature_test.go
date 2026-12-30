@@ -23,6 +23,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
@@ -466,5 +467,167 @@ func TestRequireSignedPushesEnforcement(t *testing.T) {
 	}
 	if out, err := runGitWithEnv(t, work, nil, "push", "-u", "origin", "main"); err != nil {
 		t.Fatalf("signed push failed despite valid SSHSIG: %v\n%s", err, out)
+	}
+}
+
+func TestRequireSignedPushesHardening(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen binary not installed")
+	}
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	keysDir := t.TempDir()
+	alicePriv, alicePub := generateTestSSHKeyPair(t, keysDir, "alice_ed25519")
+	readerPriv, readerPub := generateTestSSHKeyPair(t, keysDir, "reader_ed25519")
+
+	passHash, _ := auth.HashBcrypt("secret", bcrypt.MinCost)
+	authenticator, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Users: []auth.User{
+			{
+				Username:     "alice",
+				PasswordHash: passHash,
+			},
+			{
+				Username:     "reader",
+				PasswordHash: passHash,
+				Permissions:  []auth.Permission{{Match: []string{"**"}, Actions: []auth.Action{auth.ActionPull}}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyStore := auth.NewStorageKeyStore(reg, authenticator.PrincipalForUser, 0)
+	if _, err := keyStore.AddSSHKey(t.Context(), "alice", "Alice Key", alicePub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keyStore.AddSSHKey(t.Context(), "reader", "Reader Key", readerPub); err != nil {
+		t.Fatal(err)
+	}
+
+	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry:            reg,
+		Auth:                authenticator,
+		KeyStore:            keyStore,
+		RequireSignedPushes: true,
+	})
+	srv := httptest.NewServer(gitHTTP)
+	defer srv.Close()
+
+	remoteURL := strings.Replace(srv.URL, "http://", "http://alice:secret@", 1) + "/git/acme/hardened.git"
+
+	// 1. Push 2 commits (unsigned parent -> signed tip) -> MUST be rejected.
+	work := t.TempDir()
+	_, _ = runGitWithEnv(t, work, nil, "init", "-b", "main")
+	_, _ = runGitWithEnv(t, work, nil, "remote", "add", "origin", remoteURL)
+	_, _ = runGitWithEnv(t, work, nil, "config", "gpg.format", "ssh")
+	_, _ = runGitWithEnv(t, work, nil, "config", "user.signingkey", alicePriv)
+
+	_ = os.WriteFile(filepath.Join(work, "a.txt"), []byte("base\n"), 0o644)
+	_, _ = runGitWithEnv(t, work, nil, "add", ".")
+	if out, err := runGitWithEnv(t, work, nil, "commit", "-S", "-m", "Signed base"); err != nil {
+		t.Fatalf("signed base commit: %v\n%s", err, out)
+	}
+	if out, err := runGitWithEnv(t, work, nil, "push", "-u", "origin", "main"); err != nil {
+		t.Fatalf("push signed base: %v\n%s", err, out)
+	}
+
+	// Branch 1: unsigned parent followed by signed tip.
+	_, _ = runGitWithEnv(t, work, nil, "checkout", "-b", "unsigned-parent")
+	_ = os.WriteFile(filepath.Join(work, "b.txt"), []byte("unsigned parent\n"), 0o644)
+	_, _ = runGitWithEnv(t, work, nil, "add", ".")
+	if out, err := runGitWithEnv(t, work, nil, "commit", "--no-gpg-sign", "-m", "Unsigned parent"); err != nil {
+		t.Fatalf("unsigned parent commit: %v\n%s", err, out)
+	}
+	_ = os.WriteFile(filepath.Join(work, "c.txt"), []byte("signed tip\n"), 0o644)
+	_, _ = runGitWithEnv(t, work, nil, "add", ".")
+	if out, err := runGitWithEnv(t, work, nil, "commit", "-S", "-m", "Signed tip"); err != nil {
+		t.Fatalf("signed tip commit: %v\n%s", err, out)
+	}
+	if out, err := runGitWithEnv(t, work, nil, "push", "origin", "unsigned-parent"); err == nil {
+		t.Fatalf("push with unsigned parent commit succeeded despite require_signed_pushes=true:\n%s", out)
+	}
+
+	// 2. Signed annotated tag pointing to an unsigned commit -> MUST be rejected.
+	_, _ = runGitWithEnv(t, work, nil, "checkout", "-b", "unsigned-for-tag", "main")
+	_ = os.WriteFile(filepath.Join(work, "t.txt"), []byte("unsigned target\n"), 0o644)
+	_, _ = runGitWithEnv(t, work, nil, "add", ".")
+	if out, err := runGitWithEnv(t, work, nil, "commit", "--no-gpg-sign", "-m", "Unsigned target for tag"); err != nil {
+		t.Fatalf("unsigned commit for tag: %v\n%s", err, out)
+	}
+	if out, err := runGitWithEnv(t, work, nil, "tag", "-s", "-m", "Signed tag", "v1.0.0-bad"); err != nil {
+		t.Fatalf("git tag -s: %v\n%s", err, out)
+	}
+	if out, err := runGitWithEnv(t, work, nil, "push", "origin", "refs/tags/v1.0.0-bad"); err == nil {
+		t.Fatalf("signed tag targeting unsigned commit succeeded despite require_signed_pushes=true:\n%s", out)
+	}
+
+	// 3. Commit signed with read-only user's key (lacking ActionPush on acme/hardened/git) -> MUST be rejected.
+	_, _ = runGitWithEnv(t, work, nil, "checkout", "-b", "readonly-signer", "main")
+	_, _ = runGitWithEnv(t, work, nil, "config", "user.signingkey", readerPriv)
+	_ = os.WriteFile(filepath.Join(work, "r.txt"), []byte("signed by reader\n"), 0o644)
+	_, _ = runGitWithEnv(t, work, nil, "add", ".")
+	if out, err := runGitWithEnv(t, work, nil, "commit", "-S", "-m", "Signed by read-only user"); err != nil {
+		t.Fatalf("reader signed commit: %v\n%s", err, out)
+	}
+	if out, err := runGitWithEnv(t, work, nil, "push", "origin", "readonly-signer"); err == nil {
+		t.Fatalf("commit signed by pull-only user succeeded despite require_signed_pushes=true:\n%s", out)
+	}
+
+	// 4. Raw commit containing custom extra header (change-id:) signed via ssh-keygen -Y sign verifies cleanly.
+	rawUnsigned := strings.Join([]string{
+		"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+		"author Alice Dev <alice@cairn.local> 1700000000 +0000",
+		"committer Alice Dev <alice@cairn.local> 1700000000 +0000",
+		"change-id: I1234567890abcdef1234567890abcdef12345678",
+		"",
+		"Commit with custom extra header\n",
+	}, "\n")
+	payloadPath := filepath.Join(keysDir, "commit_payload")
+	if err := os.WriteFile(payloadPath, []byte(rawUnsigned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ssh-keygen", "-Y", "sign", "-f", alicePriv, "-n", "git", payloadPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen -Y sign: %v\n%s", err, string(out))
+	}
+	sigBytes, err := os.ReadFile(payloadPath + ".sig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigLines := strings.Split(strings.TrimSuffix(string(sigBytes), "\n"), "\n")
+	var gpgsigHeader strings.Builder
+	gpgsigHeader.WriteString("gpgsig " + sigLines[0] + "\n")
+	for _, line := range sigLines[1:] {
+		gpgsigHeader.WriteString(" " + line + "\n")
+	}
+	rawSigned := strings.Replace(rawUnsigned, "\n\n", "\n"+gpgsigHeader.String()+"\n", 1)
+
+	memStore := memory.NewStorage()
+	enc := memStore.NewEncodedObject()
+	enc.SetType(plumbing.CommitObject)
+	enc.SetSize(int64(len(rawSigned)))
+	w, err := enc.Writer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte(rawSigned))
+	_ = w.Close()
+	commitHash, err := memStore.SetEncodedObject(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info := gitpkg.VerifyCommitObjectSignature(t.Context(), memStore, commitHash, keyStore)
+	if info.Status != gitpkg.SigStatusVerified || info.Signer != "alice" || info.Format != "ssh" {
+		t.Fatalf("VerifyCommitObjectSignature(custom header) = %+v; want verified by alice via ssh", info)
 	}
 }

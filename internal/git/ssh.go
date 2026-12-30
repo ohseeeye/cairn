@@ -491,7 +491,7 @@ func (s *SSHServer) handleSession(ctx context.Context, principal auth.Principal,
 				if err := s.service.AdvertiseRefs(ctx, ociRepo, serviceReceivePack, 1, ch); err != nil {
 					runErr = err
 				} else {
-					runErr = s.service.ReceivePack(ctx, ociRepo, displayName, ch, ch)
+					runErr = s.service.ReceivePack(ctx, ociRepo, displayName, principal, ch, ch)
 				}
 			}
 

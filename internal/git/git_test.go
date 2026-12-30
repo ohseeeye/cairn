@@ -938,7 +938,7 @@ func TestProtocolValidationSSHShutdownAndBundleRouting(t *testing.T) {
 		var reqBuf, respBuf bytes.Buffer
 		reqBuf.Write(makePktLine(badCmd))
 		reqBuf.WriteString("0000")
-		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", &reqBuf, &respBuf); err == nil {
+		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", auth.Principal{FullAccess: true}, &reqBuf, &respBuf); err == nil {
 			t.Errorf("ReceivePack accepted malformed OID command %q", badCmd)
 		}
 	}
@@ -968,7 +968,7 @@ func TestProtocolValidationSSHShutdownAndBundleRouting(t *testing.T) {
 		var reqBuf, respBuf bytes.Buffer
 		reqBuf.Write(makePktLine(tc.cmd))
 		reqBuf.WriteString("0000")
-		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", &reqBuf, &respBuf); err != nil {
+		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", auth.Principal{FullAccess: true}, &reqBuf, &respBuf); err != nil {
 			t.Fatalf("%s: ReceivePack unexpected error: %v", tc.name, err)
 		}
 		if !strings.Contains(respBuf.String(), tc.want) {

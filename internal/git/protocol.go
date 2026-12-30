@@ -717,7 +717,7 @@ type refResult struct {
 // to OCI storage, verifying object connectivity, atomically updating _refs via
 // CAS, triggering compaction when the pack threshold is reached, and writing
 // report-status back to the client.
-func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, r io.Reader, w io.Writer) error {
+func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, pusher auth.Principal, r io.Reader, w io.Writer) error {
 	var (
 		cmds []refCommand
 		caps = make(map[string]bool)
@@ -848,30 +848,126 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		return writeReport(err.Error(), failAll(cmds, "missing objects"))
 	}
 
-	// Optional signed-push enforcement: require every pushed branch/tag tip to
-	// carry a verified SSHSIG or OpenPGP signature from a registered Cairn user.
+	// Optional signed-push enforcement: verify every newly pushed commit and
+	// annotated tag using lossless raw object stripping and confirm the signing
+	// principal holds ActionPush on ociRepo.
 	sigErrors := make(map[int]string)
 	if s.RequireSignedPushes {
+		_ = pusher
+		checkSigner := func(info SignatureInfo, kind string) string {
+			if info.Status != SigStatusVerified {
+				reason := kind + " must have a verified signature"
+				if info.Reason != "" {
+					reason += ": " + info.Reason
+				}
+				return reason
+			}
+			if s.KeyStore != nil {
+				sp, ok := s.KeyStore.ResolveSignerPrincipal(info.Signer)
+				if !ok {
+					return fmt.Sprintf("signing user %q is not an active user", info.Signer)
+				}
+				if !sp.Can(ociRepo, auth.ActionPush) {
+					return fmt.Sprintf("signing user %q lacks push permission on %s", info.Signer, displayName)
+				}
+			}
+			return ""
+		}
+
 		for i, c := range cmds {
 			if c.NewOID == zeroOIDHex {
 				continue
 			}
 			h := plumbing.NewHash(c.NewOID)
-			var info SignatureInfo
-			if tag, err := object.GetTag(combinedStore, h); err == nil {
-				info = VerifyTagSignature(ctx, tag, s.KeyStore)
-			} else if commit, err := object.GetCommit(combinedStore, h); err == nil {
-				info = VerifyCommitSignature(ctx, commit, s.KeyStore)
+			var startCommit plumbing.Hash
+			hasStartCommit := false
+
+			if strings.HasPrefix(c.RefName, "refs/heads/") {
+				// Branches MUST point directly to commit objects (reject tags/trees/blobs).
+				if _, err := combinedStore.EncodedObject(plumbing.CommitObject, h); err != nil {
+					sigErrors[i] = "branch ref must target a commit object"
+					continue
+				}
+				startCommit = h
+				hasStartCommit = true
+			} else if tag, err := object.GetTag(combinedStore, h); err == nil {
+				// Annotated tag: verify raw tag signature, then peel to target commit.
+				tagInfo := VerifyTagObjectSignature(ctx, combinedStore, h, s.KeyStore)
+				if msg := checkSigner(tagInfo, "annotated tag"); msg != "" {
+					sigErrors[i] = msg
+					continue
+				}
+				curTag := tag
+				for depth := 0; depth < 16 && curTag != nil; depth++ {
+					if curTag.TargetType == plumbing.CommitObject {
+						startCommit = curTag.Target
+						hasStartCommit = true
+						break
+					}
+					if curTag.TargetType == plumbing.TagObject {
+						nextTag, err := object.GetTag(combinedStore, curTag.Target)
+						if err != nil {
+							sigErrors[i] = "failed to peel nested tag object"
+							break
+						}
+						nextInfo := VerifyTagObjectSignature(ctx, combinedStore, curTag.Target, s.KeyStore)
+						if msg := checkSigner(nextInfo, "nested annotated tag"); msg != "" {
+							sigErrors[i] = msg
+							break
+						}
+						curTag = nextTag
+						continue
+					}
+					break
+				}
+				if sigErrors[i] != "" {
+					continue
+				}
+			} else if _, err := combinedStore.EncodedObject(plumbing.CommitObject, h); err == nil {
+				startCommit = h
+				hasStartCommit = true
 			} else {
 				sigErrors[i] = "pushed object must be a signed commit or annotated tag"
 				continue
 			}
-			if info.Status != SigStatusVerified {
-				reason := "commit must have a verified signature"
-				if info.Reason != "" {
-					reason += ": " + info.Reason
+
+			if !hasStartCommit {
+				continue
+			}
+
+			// Walk every newly pushed commit reachable from startCommit that is
+			// not already present in existingStore (or equal to OldOID).
+			oldHash := plumbing.NewHash(c.OldOID)
+			queue := []plumbing.Hash{startCommit}
+			visited := make(map[plumbing.Hash]struct{})
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				if _, seen := visited[cur]; seen {
+					continue
 				}
-				sigErrors[i] = reason
+				visited[cur] = struct{}{}
+				if c.OldOID != zeroOIDHex && cur == oldHash {
+					continue
+				}
+				if existingStore.HasEncodedObject(cur) == nil {
+					continue
+				}
+				commit, err := object.GetCommit(combinedStore, cur)
+				if err != nil {
+					sigErrors[i] = fmt.Sprintf("invalid commit %s", cur.String()[:8])
+					break
+				}
+				info := VerifyCommitObjectSignature(ctx, combinedStore, cur, s.KeyStore)
+				if msg := checkSigner(info, "commit "+cur.String()[:8]); msg != "" {
+					sigErrors[i] = msg
+					break
+				}
+				for _, parent := range commit.ParentHashes {
+					if _, seen := visited[parent]; !seen {
+						queue = append(queue, parent)
+					}
+				}
 			}
 		}
 	}

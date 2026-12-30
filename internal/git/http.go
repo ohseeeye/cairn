@@ -351,7 +351,8 @@ func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if _, ok := packages.Authorize(w, r, h.auth, ociRepo, auth.ActionPush, nil); !ok {
+	principal, ok := packages.Authorize(w, r, h.auth, ociRepo, auth.ActionPush, nil)
+	if !ok {
 		return
 	}
 
@@ -367,7 +368,7 @@ func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	if err := h.service.ReceivePack(r.Context(), ociRepo, displayName, limitedBody, w); err != nil {
+	if err := h.service.ReceivePack(r.Context(), ociRepo, displayName, principal, limitedBody, w); err != nil {
 		h.logger.Error("git receive-pack failed", "repo", ociRepo, "error", err)
 	}
 }
