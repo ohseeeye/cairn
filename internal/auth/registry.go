@@ -6,6 +6,7 @@ import (
 	"iter"
 	"net/http"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -193,6 +194,13 @@ func (s *scopedRegistry) PushManifest(ctx context.Context, repo string, data []b
 		return oci.TaggedDescriptor{}, err
 	}
 	return s.Registry.PushManifest(ctx, repo, data, mediaType, params)
+}
+
+func (s *scopedRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, data []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
+	if err := s.check(ctx, repo, ActionPush); err != nil {
+		return oci.TaggedDescriptor{}, err
+	}
+	return storage.PushManifestCAS(ctx, s.Registry, repo, data, mediaType, tag, "")
 }
 
 func (s *scopedRegistry) DeleteBlob(ctx context.Context, repo string, digest oci.Digest) error {

@@ -69,6 +69,17 @@ func (r *Registry) MountBlob(ctx context.Context, fromRepo, toRepo string, diges
 // IfMatch checks one tag's quoted digest inside the write transaction before
 // publishing content. A mismatch returns oci.ErrManifestInvalid.
 func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, mediaType string, params *oci.PushManifestParameters) (oci.TaggedDescriptor, error) {
+	return r.pushManifest(ctx, repo, data, mediaType, params, false)
+}
+
+// CreateManifestIfAbsent atomically creates a manifest tag only if repo:tag
+// does not yet exist. If the tag already exists, it returns an error wrapping
+// oci.ErrManifestInvalid.
+func (r *Registry) CreateManifestIfAbsent(ctx context.Context, repo string, data []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
+	return r.pushManifest(ctx, repo, data, mediaType, &oci.PushManifestParameters{Tags: []string{tag}}, true)
+}
+
+func (r *Registry) pushManifest(ctx context.Context, repo string, data []byte, mediaType string, params *oci.PushManifestParameters, createOnly bool) (oci.TaggedDescriptor, error) {
 	if err := ctx.Err(); err != nil {
 		return oci.TaggedDescriptor{}, err
 	}
@@ -93,6 +104,9 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 			digest = params.Digest
 		}
 	}
+	if createOnly && len(tags) != 1 {
+		return oci.TaggedDescriptor{}, fmt.Errorf("%w: CreateManifestIfAbsent requires exactly one tag", oci.ErrManifestInvalid)
+	}
 	for _, tag := range tags {
 		if !ociref.IsValidTag(tag) {
 			return oci.TaggedDescriptor{}, oci.ErrNameInvalid
@@ -105,7 +119,7 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 	desc := oci.Descriptor{Digest: digest, Size: int64(len(data)), MediaType: mediaType}
 	r.gcMu.RLock()
 	defer r.gcMu.RUnlock()
-	if ifMatch == "" {
+	if ifMatch == "" && !createOnly {
 		if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
 			return oci.TaggedDescriptor{}, err
 		}
@@ -115,7 +129,18 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 		if err != nil {
 			return err
 		}
-		if ifMatch != "" {
+		if createOnly {
+			current, err := resolveManifest(conn, id, "", tags[0])
+			if err != nil && !errors.Is(err, oci.ErrManifestUnknown) {
+				return err
+			}
+			if current.Digest != "" {
+				return fmt.Errorf("%w: tag %q already exists", oci.ErrManifestInvalid, tags[0])
+			}
+			if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
+				return err
+			}
+		} else if ifMatch != "" {
 			current, err := resolveManifest(conn, id, "", tags[0])
 			if err != nil && !errors.Is(err, oci.ErrManifestUnknown) {
 				return err

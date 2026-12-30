@@ -269,6 +269,18 @@ func (c *cacheRegistry) PushManifest(ctx context.Context, repo string, contents 
 	return td, nil
 }
 
+func (c *cacheRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, contents []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
+	if !c.canWriteCached(ctx, repo) {
+		return oci.TaggedDescriptor{}, oci.ErrDenied
+	}
+	td, err := PushManifestCAS(ctx, c.Registry, repo, contents, mediaType, tag, "")
+	if err != nil {
+		return oci.TaggedDescriptor{}, err
+	}
+	c.stampCached(ctx, repo)
+	return td, nil
+}
+
 func (c *cacheRegistry) Tags(ctx context.Context, repo string, params *oci.TagsParameters) iter.Seq2[string, error] {
 	if !c.canReadCached(ctx, repo) {
 		return func(func(string, error) bool) {}
@@ -444,6 +456,20 @@ func (h *hostedRegistry) PushManifest(ctx context.Context, repo string, contents
 		return oci.TaggedDescriptor{}, oci.ErrDenied
 	}
 	td, err := h.Registry.PushManifest(ctx, repo, contents, mediaType, params)
+	if err != nil {
+		return oci.TaggedDescriptor{}, err
+	}
+	if h.labels != nil {
+		_ = h.labels.ClearCachedLabels(context.WithoutCancel(ctx), repo)
+	}
+	return td, nil
+}
+
+func (h *hostedRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, contents []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
+	if h.isWriteProtected(repo) {
+		return oci.TaggedDescriptor{}, oci.ErrDenied
+	}
+	td, err := PushManifestCAS(ctx, h.Registry, repo, contents, mediaType, tag, "")
 	if err != nil {
 		return oci.TaggedDescriptor{}, err
 	}

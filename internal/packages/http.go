@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
@@ -78,11 +80,87 @@ func ServeBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo st
 	return true, nil
 }
 
+const (
+	defaultUpstreamIdleTimeout  = 30 * time.Second
+	defaultUpstreamFetchCeiling = 2 * time.Minute
+)
+
+var errUpstreamIdleTimeout = errors.New("upstream response body stalled (idle timeout)")
+
+func upstreamIdleTimeout(u *Upstream) time.Duration {
+	if u != nil && u.IdleTimeout > 0 {
+		return u.IdleTimeout
+	}
+	return defaultUpstreamIdleTimeout
+}
+
+type idleTimeoutReader struct {
+	ctx     context.Context
+	r       io.Reader
+	body    io.Closer
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+	mu      sync.Mutex
+	timer   *time.Timer
+	closed  bool
+}
+
+func newIdleTimeoutReader(ctx context.Context, body io.ReadCloser, timeout time.Duration, cancel context.CancelCauseFunc) *idleTimeoutReader {
+	ir := &idleTimeoutReader{
+		ctx:     ctx,
+		r:       body,
+		body:    body,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+	ir.timer = time.AfterFunc(timeout, func() {
+		ir.mu.Lock()
+		closed := ir.closed
+		ir.mu.Unlock()
+		if closed {
+			return
+		}
+		cancel(errUpstreamIdleTimeout)
+		_ = body.Close()
+	})
+	return ir
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 {
+		ir.mu.Lock()
+		if !ir.closed {
+			ir.timer.Reset(ir.timeout)
+		}
+		ir.mu.Unlock()
+	}
+	if err != nil && errors.Is(context.Cause(ir.ctx), errUpstreamIdleTimeout) {
+		return n, errUpstreamIdleTimeout
+	}
+	return n, err
+}
+
+func (ir *idleTimeoutReader) Close() error {
+	ir.mu.Lock()
+	if !ir.closed {
+		ir.closed = true
+		ir.timer.Stop()
+	}
+	ir.mu.Unlock()
+	return ir.body.Close()
+}
+
 // FetchUpstreamBytes performs a bounded GET request against an upstream
 // package registry, mapping 404/410 to [ErrUpstreamNotFound] and other non-200
 // statuses to [*UpstreamStatusError].
 func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxBytes int64, accept string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, defaultUpstreamFetchCeiling)
+	defer fetchCancel()
+	reqCtx, cancel := context.WithCancelCause(fetchCtx)
+	defer cancel(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -93,14 +171,15 @@ func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxB
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	body := newIdleTimeoutReader(reqCtx, resp.Body, upstreamIdleTimeout(u), cancel)
+	defer body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return nil, ErrUpstreamNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +192,10 @@ func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxB
 // StreamUpstreamBlob performs a GET request to targetURL via u.Client and
 // streams the response directly into u.Cache under repo using [StreamBlob].
 func StreamUpstreamBlob(ctx context.Context, u *Upstream, targetURL, repo string, opts StreamOptions) (StreamedBlob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return StreamedBlob{}, err
 	}
@@ -121,14 +203,15 @@ func StreamUpstreamBlob(ctx context.Context, u *Upstream, targetURL, repo string
 	if err != nil {
 		return StreamedBlob{}, err
 	}
-	defer resp.Body.Close()
+	body := newIdleTimeoutReader(reqCtx, resp.Body, upstreamIdleTimeout(u), cancel)
+	defer body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return StreamedBlob{}, ErrUpstreamNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return StreamedBlob{}, &UpstreamStatusError{StatusCode: resp.StatusCode, URL: targetURL}
 	}
-	return StreamBlob(ctx, u.Cache, repo, resp.Body, opts)
+	return StreamBlob(reqCtx, u.Cache, repo, body, opts)
 }
 
 // WriteUpstreamError translates an upstream fetch error into 404 or 502 (with

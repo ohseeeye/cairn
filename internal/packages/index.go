@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,6 +57,36 @@ func PushImageManifest(
 	return reg.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, params)
 }
 
+// PushImageManifestCAS marshals and pushes a schemaVersion 2 OCI image manifest
+// tagged with tag using optimistic CAS (If-Match when prevDigest != "", or
+// atomic create-if-absent when prevDigest == "").
+func PushImageManifestCAS(
+	ctx context.Context,
+	reg oci.Registry,
+	repo, tag, artifactType string,
+	config *oci.Descriptor,
+	layers []oci.Descriptor,
+	annotations map[string]string,
+	prevDigest oci.Digest,
+) (oci.TaggedDescriptor, error) {
+	if layers == nil {
+		layers = []oci.Descriptor{}
+	}
+	m := oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		ArtifactType:  artifactType,
+		Config:        config,
+		Layers:        layers,
+		Annotations:   annotations,
+	}
+	mBytes, err := json.Marshal(m)
+	if err != nil {
+		return oci.TaggedDescriptor{}, err
+	}
+	return storage.PushManifestCAS(ctx, reg, repo, mBytes, oci.MediaTypeImageManifest, tag, prevDigest)
+}
+
 // ReadManifest reads and unmarshals the OCI manifest at repo:tag.
 func ReadManifest(ctx context.Context, reg oci.Registry, repo, tag string) (*oci.IndexOrManifest, oci.Digest, error) {
 	if tag == "" {
@@ -68,7 +97,7 @@ func ReadManifest(ctx context.Context, reg oci.Registry, repo, tag string) (*oci
 		return nil, "", err
 	}
 	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, maxManifestReadBytes))
+	raw, readErr := storage.ReadAllBounded(mr, maxManifestReadBytes)
 	_ = mr.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -94,7 +123,7 @@ func ReadJSONIndex[T any](ctx context.Context, reg oci.Registry, repo, tag strin
 	if err != nil {
 		return nil, "", err
 	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, maxIndexConfigBytes))
+	cfgRaw, readErr := storage.ReadAllBounded(br, maxIndexConfigBytes)
 	_ = br.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -168,8 +197,8 @@ func UpdateJSONIndex[T any](
 		if spec.Layers != nil {
 			layers = spec.Layers(idx)
 		}
-		if _, err := PushImageManifest(ctx, reg, repo, tag, spec.ArtifactType, &cfgDesc, layers, ann, prevDigest); err != nil {
-			if prevDigest != "" && errors.Is(err, oci.ErrManifestInvalid) {
+		if _, err := PushImageManifestCAS(ctx, reg, repo, tag, spec.ArtifactType, &cfgDesc, layers, ann, prevDigest); err != nil {
+			if errors.Is(err, oci.ErrManifestInvalid) {
 				lastErr = err
 				continue
 			}
@@ -204,9 +233,12 @@ func UpsertVersionLayer(ctx context.Context, reg oci.Registry, repo string, spec
 			layers     []oci.Descriptor
 			prevDigest oci.Digest
 		)
-		if cur, d, err := ReadManifest(ctx, reg, repo, spec.Tag); err == nil {
+		cur, d, err := ReadManifest(ctx, reg, repo, spec.Tag)
+		if err == nil {
 			prevDigest = d
 			layers = cur.Layers
+		} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) {
+			return err
 		}
 		replaced := false
 		for i := range layers {
@@ -222,22 +254,22 @@ func UpsertVersionLayer(ctx context.Context, reg oci.Registry, repo string, spec
 
 		var (
 			cfgBytes []byte
-			err      error
+			cfgErr   error
 		)
 		if spec.BuildConfig != nil {
-			cfgBytes, err = spec.BuildConfig(layers)
+			cfgBytes, cfgErr = spec.BuildConfig(layers)
 		} else {
-			cfgBytes, err = json.Marshal(map[string]any{"files": len(layers)})
+			cfgBytes, cfgErr = json.Marshal(map[string]any{"files": len(layers)})
 		}
-		if err != nil {
-			return err
+		if cfgErr != nil {
+			return cfgErr
 		}
 		cfgDesc, err := PushBytesBlob(ctx, reg, repo, spec.ConfigMediaType, cfgBytes)
 		if err != nil {
 			return err
 		}
 
-		if _, err := PushImageManifest(ctx, reg, repo, spec.Tag, spec.ArtifactType, &cfgDesc, layers, spec.Annotations, prevDigest); err != nil {
+		if _, err := PushImageManifestCAS(ctx, reg, repo, spec.Tag, spec.ArtifactType, &cfgDesc, layers, spec.Annotations, prevDigest); err != nil {
 			if errors.Is(err, oci.ErrManifestInvalid) {
 				lastErr = err
 				continue
@@ -252,6 +284,7 @@ func UpsertVersionLayer(ctx context.Context, reg oci.Registry, repo string, spec
 // RemoveVersionLayer removes the layer titled filename from the multi-layer
 // manifest at repo:tag using OCI If-Match CAS.
 func RemoveVersionLayer(ctx context.Context, reg oci.Registry, repo, tag, filename string) error {
+	var lastErr error
 	for range DefaultCASRetries {
 		cur, prevDigest, err := ReadManifest(ctx, reg, repo, tag)
 		if err != nil {
@@ -267,21 +300,32 @@ func RemoveVersionLayer(ctx context.Context, reg oci.Registry, repo, tag, filena
 		if len(kept) == len(cur.Layers) {
 			return nil
 		}
+		cfgMediaType := "application/vnd.oci.image.config.v1+json"
+		if cur.Config != nil && cur.Config.MediaType != "" {
+			cfgMediaType = cur.Config.MediaType
+		}
+		cfgBytes, err := json.Marshal(map[string]any{"files": len(kept)})
+		if err != nil {
+			return err
+		}
+		cfgDesc, err := PushBytesBlob(ctx, reg, repo, cfgMediaType, cfgBytes)
+		if err != nil {
+			return err
+		}
+		cur.Config = &cfgDesc
 		cur.Layers = kept
 		mBytes, err := json.Marshal(cur)
 		if err != nil {
 			return err
 		}
-		_, err = reg.PushManifest(ctx, repo, mBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
-			Tags:    []string{tag},
-			IfMatch: strconv.Quote(prevDigest.String()),
-		})
+		_, err = storage.PushManifestCAS(ctx, reg, repo, mBytes, oci.MediaTypeImageManifest, tag, prevDigest)
 		if errors.Is(err, oci.ErrManifestInvalid) {
+			lastErr = err
 			continue
 		}
 		return err
 	}
-	return nil
+	return fmt.Errorf("remove version layer CAS conflict after %d retries: %w", DefaultCASRetries, lastErr)
 }
 
 // ListRepos returns sorted OCI repository names matching artifactType or

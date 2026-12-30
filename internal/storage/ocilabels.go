@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"sync"
 
@@ -52,7 +51,7 @@ func (s *OCILabelStore) load(ctx context.Context) (map[string]map[string]string,
 		return nil, "", err
 	}
 	desc := mr.Descriptor()
-	raw, readErr := io.ReadAll(io.LimitReader(mr, 4<<20))
+	raw, readErr := ReadAllBounded(mr, 4<<20)
 	_ = mr.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -65,7 +64,7 @@ func (s *OCILabelStore) load(ctx context.Context) (map[string]map[string]string,
 	if err != nil {
 		return nil, "", err
 	}
-	cfgRaw, readErr := io.ReadAll(io.LimitReader(br, 16<<20))
+	cfgRaw, readErr := ReadAllBounded(br, 16<<20)
 	_ = br.Close()
 	if readErr != nil {
 		return nil, "", readErr
@@ -116,11 +115,7 @@ func (s *OCILabelStore) mutate(ctx context.Context, fn func(repos map[string]map
 		if err != nil {
 			return err
 		}
-		params := &oci.PushManifestParameters{Tags: []string{ociLabelsTag}}
-		if prevDigest != "" {
-			params.IfMatch = `"` + string(prevDigest) + `"`
-		}
-		if _, err := s.reg.PushManifest(ctx, ociLabelsRepo, mBytes, oci.MediaTypeImageManifest, params); err != nil {
+		if _, err := PushManifestCAS(ctx, s.reg, ociLabelsRepo, mBytes, oci.MediaTypeImageManifest, ociLabelsTag, prevDigest); err != nil {
 			if errors.Is(err, oci.ErrManifestInvalid) {
 				lastErr = err
 				continue

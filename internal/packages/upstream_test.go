@@ -190,3 +190,79 @@ func TestSingleflightDeduplicatesConcurrentCallers(t *testing.T) {
 		}
 	}
 }
+
+func TestStalledUpstreamBodyUnblocksSingleflight(t *testing.T) {
+	var attempt atomic.Int32
+	unblockStalled := make(chan struct{})
+	defer close(unblockStalled)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempt.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if n <= 2 {
+			// Flush 4 bytes then hang until client closes or test finishes.
+			_, _ = w.Write([]byte("part"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-unblockStalled:
+			}
+			return
+		}
+		_, _ = w.Write([]byte("recovered-payload"))
+	}))
+	defer srv.Close()
+
+	u := &Upstream{
+		Name:        "stalling",
+		URL:         srv.URL,
+		IdleTimeout: 100 * time.Millisecond,
+		Client:      srv.Client(),
+		Cache:       ocimem.New(),
+	}
+
+	var sf Singleflight[string, []byte]
+
+	// 1. FetchUpstreamBytes aborts stalled body cleanly inside Singleflight.Do.
+	start := time.Now()
+	_, err := sf.Do(t.Context(), "pkg-a", func(ctx context.Context) ([]byte, error) {
+		return FetchUpstreamBytes(ctx, u, srv.URL+"/meta.json", 1<<20, "application/json")
+	})
+	if err == nil {
+		t.Fatal("expected idle timeout error on stalled FetchUpstreamBytes")
+	}
+	if !IsNetworkError(err) {
+		t.Fatalf("expected IsNetworkError(err) == true for idle timeout, got err=%v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled FetchUpstreamBytes took too long: %v", elapsed)
+	}
+
+	// 2. StreamUpstreamBlob also aborts stalled body cleanly.
+	start = time.Now()
+	_, err = sf.Do(t.Context(), "pkg-a", func(ctx context.Context) ([]byte, error) {
+		_, streamErr := StreamUpstreamBlob(ctx, u, srv.URL+"/pkg.tgz", "acme/pkg", StreamOptions{
+			MediaType: "application/octet-stream",
+		})
+		return nil, streamErr
+	})
+	if err == nil {
+		t.Fatal("expected idle timeout error on stalled StreamUpstreamBlob")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled StreamUpstreamBlob took too long: %v", elapsed)
+	}
+
+	// 3. Singleflight key is no longer wedged: subsequent request succeeds once upstream recovers.
+	got, err := sf.Do(t.Context(), "pkg-a", func(ctx context.Context) ([]byte, error) {
+		return FetchUpstreamBytes(ctx, u, srv.URL+"/meta.json", 1<<20, "application/json")
+	})
+	if err != nil {
+		t.Fatalf("recovered FetchUpstreamBytes failed: %v", err)
+	}
+	if string(got) != "recovered-payload" {
+		t.Fatalf("got %q; want recovered-payload", string(got))
+	}
+}
