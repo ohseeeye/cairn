@@ -86,6 +86,9 @@ const gitRepoHeaderHTML = `
     {{if .Repo.HasMRs}}
       <a class="tab-pill {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
     {{end}}
+    {{if .Repo.HasCI}}
+      <a class="tab-pill {{if eq .Repo.ActiveTab "ci"}}active{{end}}" href="{{.Repo.BasePath}}/-/ci">CI</a>
+    {{end}}
     <a class="tab-pill {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
     {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
       <a class="tab-pill {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
@@ -140,6 +143,7 @@ git push -u origin {{.Repo.DefaultBranch}}</pre>
         <a href="{{.HeadCommit.URL}}" style="color:var(--text);margin-left:6px;">{{.HeadCommit.Subject}}</a>
       </div>
       <div class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;display:flex;align-items:center;gap:6px;">
+        {{if .HeadCommit.CIStatus}}<a class="badge {{.HeadCommit.CIClass}}" href="{{.HeadCommit.CIRunURL}}" title="CI run #{{.HeadCommit.CIRunNumber}}: {{.HeadCommit.CIStatus}}">CI: {{.HeadCommit.CIStatus}}</a>{{end}}
         {{if eq .HeadCommit.SigStatus "verified"}}<span class="badge badge-pub" title="Signed by {{.HeadCommit.SigSigner}} ({{.HeadCommit.SigFormat}} {{.HeadCommit.SigKeyID}})">Verified</span>{{else if eq .HeadCommit.SigStatus "unverified"}}<span class="badge badge-tag" title="{{.HeadCommit.SigReason}}">Unverified</span>{{else if eq .HeadCommit.SigStatus "invalid"}}<span class="badge badge-warn" title="{{.HeadCommit.SigReason}}">Invalid sig</span>{{end}}
         <a href="{{.HeadCommit.URL}}">{{.HeadCommit.ShortHash}}</a> &middot; {{.HeadCommit.When}}
       </div>
@@ -285,6 +289,9 @@ const gitCommitDetailContentHTML = `
       </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      {{if .Commit.CIStatus}}
+        <a class="badge {{.Commit.CIClass}}" href="{{.Commit.CIRunURL}}">CI #{{.Commit.CIRunNumber}}: {{.Commit.CIStatus}}</a>
+      {{end}}
       {{if eq .Commit.SigStatus "verified"}}
         <span class="badge badge-pub" title="Signed by {{.Commit.SigSigner}} ({{.Commit.SigFormat}} {{.Commit.SigKeyID}})">Verified</span>
       {{else if eq .Commit.SigStatus "unverified"}}

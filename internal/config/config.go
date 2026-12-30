@@ -33,6 +33,7 @@ type Config struct {
 	Upstreams []Upstream      `yaml:"upstreams"`
 	Mirrors   *MirrorsConfig  `yaml:"mirrors"`
 	Packages  *PackagesConfig `yaml:"packages"`
+	CI        *CIConfig       `yaml:"ci"`
 }
 
 // StorageConfig selects the registry storage backend. At most one of SQLite,
@@ -242,6 +243,11 @@ func (cfg Config) Validate() error {
 	if cfg.Mirrors != nil {
 		if err := cfg.Mirrors.Validate(); err != nil {
 			return fmt.Errorf("mirrors: %w", err)
+		}
+	}
+	if cfg.CI != nil {
+		if err := cfg.CI.Validate(); err != nil {
+			return fmt.Errorf("ci: %w", err)
 		}
 	}
 	names := make(map[string]bool)

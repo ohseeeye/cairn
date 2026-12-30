@@ -902,6 +902,16 @@ const statusContentHTML = `
     </div>
   </div>
   <div class="kv">
+    <div class="kv-k">Compose CI Runner</div>
+    <div class="kv-v">
+      {{if .Status.CIEnabled}}
+        Enabled <span style="font-size:0.82rem;font-weight:400;color:var(--muted);">({{.Status.CIRuntime}} &middot; concurrency {{.Status.CIConcurrency}})</span>
+      {{else}}
+        Disabled
+      {{end}}
+    </div>
+  </div>
+  <div class="kv">
     <div class="kv-k">Background GC</div>
     <div class="kv-v">
       {{if .GC.Enabled}}

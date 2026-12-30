@@ -88,6 +88,10 @@ type gitMRDetailPageData struct {
 	TotalAdd            int
 	TotalDel            int
 	DiffTrimmed         bool
+	CIRun               *storage.CIRun
+	CIClass             string
+	CIRunURL            string
+	ReleasePreviewTag   string
 }
 
 func (h *handler) handleGitMRGet(
@@ -357,6 +361,9 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 		renderErr(http.StatusInternalServerError, "Failed to create merge request: "+err.Error())
 		return
 	}
+	if h.opts.CIManager != nil {
+		_, _ = h.opts.CIManager.TriggerMR(r.Context(), ociRepo, displayName, created.Number, sourceBranch, targetBranch, headSHA, author)
+	}
 	redirectWithFlash(w, r, fmt.Sprintf("/git/%s/-/mrs/%d", displayName, created.Number), "msg", fmt.Sprintf("Opened merge request #%d", created.Number))
 }
 
@@ -473,6 +480,21 @@ func (h *handler) renderGitMRDetail(
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
 
+	var ciRun *storage.CIRun
+	var ciClass, ciRunURL, releasePreview string
+	if h.opts.CIStore != nil && headSHA != "" {
+		if run, err := h.opts.CIStore.LatestCIRunForCommit(r.Context(), ociRepo, headSHA); err == nil && run != nil {
+			ciRun = run
+			ciClass = ciStatusBadgeClass(run.Status)
+			ciRunURL = fmt.Sprintf("%s/-/ci/%d", header.BasePath, run.Number)
+		}
+	}
+	if mr.State == storage.MRStateOpen && h.opts.CIManager != nil && !sourceMissing && !targetMissing {
+		if tag, ok := h.opts.CIManager.PreviewMRReleaseTag(r.Context(), ociRepo, mr.TargetBranch, mr.SourceBranch); ok {
+			releasePreview = tag
+		}
+	}
+
 	data := gitMRDetailPageData{
 		basePageData:        base,
 		Repo:                header,
@@ -493,6 +515,10 @@ func (h *handler) renderGitMRDetail(
 		TotalAdd:            totalAdd,
 		TotalDel:            totalDel,
 		DiffTrimmed:         diffTrimmed,
+		CIRun:               ciRun,
+		CIClass:             ciClass,
+		CIRunURL:            ciRunURL,
+		ReleasePreviewTag:   releasePreview,
 	}
 	if mr.MergedAt != nil {
 		data.MergedAtLabel = mr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
@@ -640,6 +666,9 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 	if err := h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr); err != nil {
 		redirectWithFlash(w, r, detailURL, "err", "Merged in Git, but failed to update MR record: "+err.Error())
 		return
+	}
+	if h.opts.CIManager != nil {
+		_, _ = h.opts.CIManager.TriggerPush(r.Context(), ociRepo, displayName, "refs/heads/"+mr.TargetBranch, res.MergeSHA, authorName)
 	}
 
 	msg := fmt.Sprintf("Merged !%d into %s (%s)", mr.Number, mr.TargetBranch, res.Method)
@@ -865,6 +894,17 @@ const gitMRDetailContentHTML = `
   </div>
 {{else}}
   <div class="card" style="margin-bottom:18px;">
+    {{if or .CIRun .ReleasePreviewTag}}
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+        {{if .CIRun}}
+          <a class="badge {{.CIClass}}" href="{{.CIRunURL}}">CI #{{.CIRun.Number}}: {{.CIRun.Status}}</a>
+          <span style="font-size:0.84rem;color:var(--muted);">for latest commit <code class="mono">{{slice .CIRun.CommitSHA 0 8}}</code></span>
+        {{end}}
+        {{if .ReleasePreviewTag}}
+          <span class="badge badge-pub mono">Will release {{.ReleasePreviewTag}} on merge</span>
+        {{end}}
+      </div>
+    {{end}}
     {{if or .SourceMissing .TargetMissing}}
       <div style="color:var(--danger);font-size:0.9rem;margin-bottom:12px;">
         {{if .SourceMissing}}Source branch <code class="mono">{{.MR.SourceBranch}}</code> no longer exists.{{end}}

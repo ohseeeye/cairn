@@ -115,6 +115,45 @@ CREATE INDEX IF NOT EXISTS mr_comments_mr ON mr_comments(repo, mr_number, create
 PRAGMA user_version=6;
 `
 
+const ciMigration = `
+CREATE TABLE IF NOT EXISTS ci_runs (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    ref_name TEXT NOT NULL,
+    target_branch TEXT NOT NULL DEFAULT '',
+    mr_number INTEGER NOT NULL DEFAULT 0,
+    commit_sha TEXT NOT NULL,
+    trigger_user TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    release_tag TEXT NOT NULL DEFAULT '',
+    error_msg TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    UNIQUE(repo, number)
+);
+CREATE INDEX IF NOT EXISTS ci_runs_repo_num ON ci_runs(repo, number DESC);
+CREATE INDEX IF NOT EXISTS ci_runs_commit ON ci_runs(repo, commit_sha, number DESC);
+CREATE TABLE IF NOT EXISTS ci_jobs (
+    run_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    run_number INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER NOT NULL DEFAULT 0,
+    logs TEXT NOT NULL DEFAULT '',
+    artifacts_json TEXT NOT NULL DEFAULT '',
+    started_at INTEGER,
+    finished_at INTEGER,
+    PRIMARY KEY (repo, run_number, name),
+    FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
+);
+PRAGMA user_version=7;
+`
+
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -142,6 +181,7 @@ var (
 	_ storage.LabelStore        = (*Registry)(nil)
 	_ storage.UserKeyStore      = (*Registry)(nil)
 	_ storage.MergeRequestStore = (*Registry)(nil)
+	_ storage.CIStore           = (*Registry)(nil)
 	_ storage.GarbageCollector  = (*Registry)(nil)
 )
 
@@ -226,7 +266,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
 		case 2:
 			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
 				return err
@@ -237,7 +280,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
 		case 3:
 			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
 				return err
@@ -245,15 +291,26 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
 		case 4:
 			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
 		case 5:
-			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
 		case 6:
+			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+		case 7:
 			return nil
 		default:
 			return fmt.Errorf("unsupported metadata schema version %d", version)
