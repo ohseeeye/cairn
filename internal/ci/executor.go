@@ -217,6 +217,7 @@ func (e *DockerExecutor) RunPipeline(ctx context.Context, req *PipelineRequest, 
 		return fmt.Errorf("create checkout dir: %w", err)
 	}
 	defer os.RemoveAll(workDir)
+	_ = os.Chmod(workDir, 0o755)
 
 	if err := CheckoutCommitTree(ctx, e.GitStore, req.Run.Repo, req.Run.CommitSHA, workDir); err != nil {
 		return fmt.Errorf("checkout commit %s: %w", req.Run.CommitSHA, err)
