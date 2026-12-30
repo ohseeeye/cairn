@@ -43,9 +43,10 @@ func (a *APTConfig) IsEnabled() bool {
 	return *a.Enabled
 }
 
-// GitConfig configures OCI-backed Git Smart HTTP hosting under /git/.
+// GitConfig configures OCI-backed Git Smart HTTP and SSH hosting under /git/.
 type GitConfig struct {
-	Enabled *bool `yaml:"enabled"`
+	Enabled             *bool `yaml:"enabled"`
+	RequireSignedPushes bool  `yaml:"require_signed_pushes"`
 }
 
 // IsEnabled reports whether Git hosting is enabled (defaults to true).

@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -73,6 +74,11 @@ type gitCommitSummary struct {
 	URL        string
 	TreeURL    string
 	Parents    []string
+	SigStatus  string // "", "verified", "unverified", "invalid"
+	SigFormat  string // "ssh" or "gpg"
+	SigSigner  string
+	SigKeyID   string
+	SigReason  string
 }
 
 type gitDiffLine struct {
@@ -94,6 +100,7 @@ type gitRepoHeader struct {
 	OCIRepo       string
 	BasePath      string // "/git/<displayName>"
 	CloneURL      string
+	SSHCloneURL   string
 	OCIURL        string
 	ReleasesURL   string
 	ActiveTab     string // "code", "commits", "refs", "compare", "settings"
@@ -110,6 +117,8 @@ type gitRepoHeader struct {
 	CanEditLabels bool
 	CanPush       bool
 	CanDelete     bool
+	HasMRs        bool
+	OpenMRCount   int
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -181,6 +190,10 @@ type gitRefRow struct {
 	CompareURL string
 	TarGzURL   string
 	ZipURL     string
+	SigStatus  string
+	SigFormat  string
+	SigSigner  string
+	SigKeyID   string
 }
 
 type gitRefsPageData struct {
@@ -198,6 +211,7 @@ type gitComparePageData struct {
 	ThreeDot       bool
 	MergeBaseShort string
 	SwapURL        string
+	CreateMRURL    string
 	SameRef        bool
 	Error          string
 	Commits        []gitCommitSummary
@@ -366,6 +380,8 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitCommitDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "refs":
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
+	case "mrs":
+		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "compare":
 		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "settings":
@@ -599,6 +615,7 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		OCIRepo:       ociRepo,
 		BasePath:      basePath,
 		CloneURL:      fmt.Sprintf("%s/git/%s.git", baseURL, displayName),
+		SSHCloneURL:   formatSSHCloneURL(h.opts.SSHExternalURL, h.opts.SSHListen, baseURL, displayName),
 		OCIURL:        "/" + ociRepo + "/tags/list",
 		ReleasesURL:   releasesURL,
 		ActiveTab:     activeTab,
@@ -615,6 +632,8 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
 		CanPush:       h.opts.AllowManage && p.Can(ociRepo, auth.ActionPush),
 		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
+		HasMRs:        h.opts.MergeRequests != nil,
+		OpenMRCount:   h.openMRCount(r, ociRepo),
 		CurrentURL:    r.URL.Path,
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -642,7 +661,34 @@ func buildBreadcrumbs(basePath, ref, currentPath string, lastIsFile bool) []gitB
 	return out
 }
 
-func commitSummaryFrom(c *object.Commit, basePath string) gitCommitSummary {
+func formatSSHCloneURL(sshExternalURL, sshListen, httpBaseURL, displayName string) string {
+	if ext := strings.TrimSpace(sshExternalURL); ext != "" {
+		if strings.HasPrefix(ext, "ssh://") {
+			return strings.TrimRight(ext, "/") + "/" + displayName + ".git"
+		}
+		if strings.HasSuffix(ext, ":") || strings.HasSuffix(ext, "/") {
+			return ext + displayName + ".git"
+		}
+		return ext + ":" + displayName + ".git"
+	}
+	if sshListen == "" {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(sshListen)
+	if err != nil || port == "" {
+		return ""
+	}
+	host := "localhost"
+	if parsed, err := url.Parse(httpBaseURL); err == nil && parsed.Hostname() != "" {
+		host = parsed.Hostname()
+	}
+	if port == "22" {
+		return fmt.Sprintf("git@%s:%s.git", host, displayName)
+	}
+	return fmt.Sprintf("ssh://git@%s:%s/%s.git", host, port, displayName)
+}
+
+func (h *handler) commitSummaryFrom(r *http.Request, c *object.Commit, basePath string) gitCommitSummary {
 	msg := strings.TrimSpace(c.Message)
 	subject, body, _ := strings.Cut(msg, "\n")
 	body = strings.TrimSpace(body)
@@ -651,6 +697,7 @@ func commitSummaryFrom(c *object.Commit, basePath string) gitCommitSummary {
 		parents = append(parents, ph.String())
 	}
 	hashStr := c.Hash.String()
+	sig := gitpkg.VerifyCommitSignature(r.Context(), c, h.opts.KeyStore)
 	return gitCommitSummary{
 		Hash:       hashStr,
 		ShortHash:  hashStr[:min(8, len(hashStr))],
@@ -662,6 +709,11 @@ func commitSummaryFrom(c *object.Commit, basePath string) gitCommitSummary {
 		URL:        basePath + "/-/commit/" + hashStr,
 		TreeURL:    basePath + "/-/tree/" + hashStr,
 		Parents:    parents,
+		SigStatus:  string(sig.Status),
+		SigFormat:  sig.Format,
+		SigSigner:  sig.Signer,
+		SigKeyID:   sig.KeyID,
+		SigReason:  sig.Reason,
 	}
 }
 
@@ -793,7 +845,7 @@ func (h *handler) renderGitTree(
 		}
 	}
 
-	headSum := commitSummaryFrom(commit, header.BasePath)
+	headSum := h.commitSummaryFrom(r, commit, header.BasePath)
 	base := h.baseData(r, p, displayName, "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
@@ -1012,7 +1064,7 @@ func (h *handler) renderGitCommits(
 			nextHash = cur.Hash.String()
 			break
 		}
-		commits = append(commits, commitSummaryFrom(cur, header.BasePath))
+		commits = append(commits, h.commitSummaryFrom(r, cur, header.BasePath))
 		if len(cur.ParentHashes) == 0 {
 			break
 		}
@@ -1077,7 +1129,7 @@ func (h *handler) renderGitCommitDetail(
 	}
 
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
-	sum := commitSummaryFrom(commit, header.BasePath)
+	sum := h.commitSummaryFrom(r, commit, header.BasePath)
 	data := gitCommitDetailPageData{
 		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
 		Repo:         header,
@@ -1163,7 +1215,7 @@ func buildTreeDiff(fromTree, toTree *object.Tree) (files []gitDiffFile, totalAdd
 	return files, totalAdd, totalDel, trimmed, nil
 }
 
-func collectCompareCommits(objStore *gitpkg.ObjectStore, baseCommit, headCommit *object.Commit, basePath string) ([]gitCommitSummary, bool) {
+func (h *handler) collectCompareCommits(r *http.Request, objStore *gitpkg.ObjectStore, baseCommit, headCommit *object.Commit, basePath string) ([]gitCommitSummary, bool) {
 	if baseCommit.Hash == headCommit.Hash {
 		return nil, false
 	}
@@ -1218,7 +1270,7 @@ func collectCompareCommits(objStore *gitpkg.ObjectStore, baseCommit, headCommit 
 	})
 	out := make([]gitCommitSummary, 0, len(rawCommits))
 	for _, c := range rawCommits {
-		out = append(out, commitSummaryFrom(c, basePath))
+		out = append(out, h.commitSummaryFrom(r, c, basePath))
 	}
 	return out, trimmed
 }
@@ -1277,6 +1329,9 @@ func (h *handler) renderGitCompare(
 		ThreeDot:     threeDot,
 		SwapURL:      header.BasePath + "/-/compare/" + escapePathSegments(headRef) + sep + escapePathSegments(baseRef),
 	}
+	if header.HasMRs && header.CanPush && baseRef != headRef && st.Refs["refs/heads/"+baseRef] != "" && st.Refs["refs/heads/"+headRef] != "" {
+		data.CreateMRURL = mrCreateURL(header.BasePath, headRef, baseRef)
+	}
 
 	if len(st.Refs) == 0 {
 		data.SameRef = true
@@ -1326,7 +1381,7 @@ func (h *handler) renderGitCompare(
 		http.Error(w, "failed to compute compare diff", http.StatusInternalServerError)
 		return
 	}
-	commits, commitsTrimmed := collectCompareCommits(objStore, baseCommit, headCommit, header.BasePath)
+	commits, commitsTrimmed := h.collectCompareCommits(r, objStore, baseCommit, headCommit, header.BasePath)
 
 	data.Commits = commits
 	data.CommitsTrimmed = commitsTrimmed
@@ -1423,6 +1478,10 @@ func (h *handler) renderGitSettings(
 }
 
 func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName, actionPath string) {
+	if sub, ok := strings.CutPrefix(actionPath, "mrs/"); ok {
+		h.handleGitMRPost(w, r, p, ociRepo, displayName, sub)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -1481,6 +1540,9 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		if h.opts.Labels != nil {
 			_ = h.opts.Labels.DeleteRepoLabels(r.Context(), ociRepo)
 		}
+		if h.opts.MergeRequests != nil {
+			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(r.Context(), ociRepo)
+		}
 		redirectWithFlash(w, r, "/?type=git", "msg", fmt.Sprintf("Deleted Git repository %s", displayName))
 
 	default:
@@ -1534,6 +1596,13 @@ func (h *handler) renderGitRefs(
 			row.TreeURL = header.BasePath + "/-/tree/" + esc
 			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
 			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
+			if tagObj, err := object.GetTag(objStore, plumbing.NewHash(oidHex)); err == nil {
+				sig := gitpkg.VerifyTagSignature(r.Context(), tagObj, h.opts.KeyStore)
+				row.SigStatus = string(sig.Status)
+				row.SigFormat = sig.Format
+				row.SigSigner = sig.Signer
+				row.SigKeyID = sig.KeyID
+			}
 			tags = append(tags, row)
 		}
 	}

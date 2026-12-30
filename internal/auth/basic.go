@@ -364,6 +364,46 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 	}, nil
 }
 
+// PrincipalForUser resolves a username across configured Basic users, Proxy
+// users, and Proxy default_permissions (used by storage-backed SSH key auth).
+func (a *BasicAuthenticator) PrincipalForUser(username string) (Principal, bool) {
+	if a == nil || username == "" {
+		return Principal{}, false
+	}
+	if u, ok := a.users[username]; ok {
+		return a.attachLabels(Principal{
+			Username:    u.username,
+			FullAccess:  u.fullAccess,
+			Permissions: u.permissions,
+		}), true
+	}
+	if a.proxy != nil {
+		if u, ok := a.proxy.users[username]; ok {
+			return a.attachLabels(Principal{
+				Username:    u.username,
+				FullAccess:  u.fullAccess,
+				Permissions: u.permissions,
+			}), true
+		}
+		if len(a.proxy.defaultPerms) > 0 {
+			return a.attachLabels(Principal{
+				Username:    username,
+				FullAccess:  false,
+				Permissions: a.proxy.defaultPerms,
+			}), true
+		}
+	}
+	return Principal{}, false
+}
+
+// AllowsAnonymousAction reports whether anonymous callers are granted action on repo.
+func (a *BasicAuthenticator) AllowsAnonymousAction(repo string, action Action) bool {
+	if a == nil || a.anonymous == nil {
+		return false
+	}
+	return a.attachLabels(*a.anonymous).Can(repo, action)
+}
+
 // SetLabelLookup wires a live repository label resolver (such as
 // storage.CachedLabelStore.LookupLabels) used to evaluate label-based
 // permission rules. Must be called before serving HTTP requests.

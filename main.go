@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -38,6 +39,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"golang.org/x/crypto/ssh"
 )
 
 //go:embed assets/logo.svg
@@ -106,6 +108,7 @@ type serveFlags struct {
 	storage         string
 	dataDir         string
 	listen          string
+	sshListen       string
 	shutdownTimeout time.Duration
 	uiEnabled       bool
 	uiAllowManage   bool
@@ -121,6 +124,9 @@ type runtimeSettings struct {
 	UIAllowManage   bool
 	UISessionTTL    time.Duration
 	HTTPListen      string
+	SSHListen       string
+	SSHHostKeyFile  string
+	SSHExternalURL  string
 	GCEnabled       bool
 	GCInterval      time.Duration
 	GCGracePeriod   time.Duration
@@ -134,6 +140,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bo
 	fs.StringVar(&f.storage, "storage", "sqlite", "storage backend: sqlite, memory, or s3")
 	fs.StringVar(&f.dataDir, "data", config.DefaultDataDir, "SQLite metadata and blob storage directory")
 	fs.StringVar(&f.listen, "listen", config.DefaultHTTPListen, "listen address (host:port)")
+	fs.StringVar(&f.sshListen, "ssh-listen", "", "optional Git SSH listen address (host:port, e.g. :2222)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", config.DefaultShutdownTimeout, "time to let active requests finish")
 	fs.BoolVar(&f.uiEnabled, "ui", true, "serve Cairn's web UI alongside /v2")
 	fs.BoolVar(&f.uiAllowManage, "ui-allow-manage", true, "enable tag/manifest management actions in the web UI")
@@ -224,6 +231,20 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 		return runtimeSettings{}, fmt.Errorf("server.http: %w", err)
 	}
 
+	if cfg.Server != nil && cfg.Server.SSH != nil {
+		rt.SSHListen = cfg.Server.SSH.Listen
+		rt.SSHHostKeyFile = cfg.Server.SSH.HostKeyFile
+		rt.SSHExternalURL = cfg.Server.SSH.ExternalURL
+	}
+	if visited["ssh-listen"] {
+		rt.SSHListen = flags.sshListen
+	}
+	if rt.SSHListen != "" {
+		if err := config.ValidateListenAddress(rt.SSHListen); err != nil {
+			return runtimeSettings{}, fmt.Errorf("server.ssh: %w", err)
+		}
+	}
+
 	var gcCfg *config.GCConfig
 	if cfg.Storage != nil {
 		gcCfg = cfg.Storage.GC
@@ -267,6 +288,16 @@ func runServe(args []string, stderr io.Writer) error {
 	if basicAuth != nil && st.labels != nil {
 		basicAuth.SetLabelLookup(st.labels.LookupLabels)
 	}
+
+	var resolveSSHUser func(string) (auth.Principal, bool)
+	if basicAuth != nil {
+		resolveSSHUser = basicAuth.PrincipalForUser
+	}
+	keyCacheTTL := time.Duration(0)
+	if rt.Storage == "s3" {
+		keyCacheTTL = 5 * time.Second
+	}
+	userKeyStore := auth.NewStorageKeyStore(st.userKeys, resolveSSHUser, keyCacheTTL)
 
 	pkgRouter, err := buildPackageRouter(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
 	if err != nil {
@@ -313,18 +344,62 @@ func runServe(args []string, stderr io.Writer) error {
 		gitCfg = cfg.Packages.Git
 	}
 	if gitCfg.IsEnabled() {
-		srvOpts.GitHandler = gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
-			Registry:    st.registry,
-			Auth:        basicAuth,
-			ExternalURL: rt.ExternalURL,
-			Logger:      slog.Default(),
+		requireSigned := gitCfg != nil && gitCfg.RequireSignedPushes
+		gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+			Registry:            st.registry,
+			Auth:                basicAuth,
+			KeyStore:            userKeyStore,
+			ExternalURL:         rt.ExternalURL,
+			RequireSignedPushes: requireSigned,
+			Logger:              slog.Default(),
 		})
+		srvOpts.GitHandler = gitHTTP
+
+		if rt.SSHListen != "" {
+			hostKey, err := resolveSSHHostKey(rt)
+			if err != nil {
+				stop()
+				bgWG.Wait()
+				return errors.Join(fmt.Errorf("server.ssh: %w", err), st.closeBackends())
+			}
+			sshSrv, err := gitpkg.NewSSHServer(gitpkg.SSHOptions{
+				Service:             gitHTTP.Service(),
+				Auth:                basicAuth,
+				KeyStore:            userKeyStore,
+				HostKey:             hostKey,
+				ExternalURL:         rt.ExternalURL,
+				RequireSignedPushes: requireSigned,
+				Logger:              slog.Default(),
+			})
+			if err != nil {
+				stop()
+				bgWG.Wait()
+				return errors.Join(fmt.Errorf("server.ssh: %w", err), st.closeBackends())
+			}
+			sshLn, err := net.Listen("tcp", rt.SSHListen)
+			if err != nil {
+				stop()
+				bgWG.Wait()
+				return errors.Join(fmt.Errorf("server.ssh listen %s: %w", rt.SSHListen, err), st.closeBackends())
+			}
+			slog.Info("cairn git ssh listening", "address", sshLn.Addr().String())
+			if basicAuth == nil {
+				slog.Warn("server.ssh is running without auth configured; any SSH public key will be accepted")
+			}
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				if err := sshSrv.Serve(ctx, sshLn, rt.ShutdownTimeout); err != nil {
+					slog.Error("git ssh server exited with error", "error", err)
+				}
+			}()
+		}
 	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			bgWG.Wait()
@@ -450,12 +525,28 @@ func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer
 	return signer, err
 }
 
+func resolveSSHHostKey(rt runtimeSettings) (ssh.Signer, error) {
+	if rt.SSHHostKeyFile != "" {
+		return gitpkg.LoadHostKeyFromFile(rt.SSHHostKeyFile)
+	}
+	if rt.Storage == "sqlite" && rt.DataDir != "" {
+		return gitpkg.LoadOrCreateHostKey(filepath.Join(rt.DataDir, "ssh_host_ed25519_key"))
+	}
+	if rt.Storage == "s3" {
+		slog.Warn("server.ssh.host_key_file is unset with S3 storage; generating ephemeral per-instance SSH host key")
+	}
+	signer, _, err := gitpkg.GenerateHostKey()
+	return signer, err
+}
+
 type openedStorage struct {
 	registry      oci.Registry
 	localRaw      oci.Registry
 	catalog       storage.CatalogSearch
 	manifests     storage.ManifestSearch
 	labels        *storage.CachedLabelStore
+	userKeys      storage.UserKeyStore
+	mergeRequests storage.MergeRequestStore
 	gc            storage.GarbageCollector
 	newCache      config.CacheFactory
 	readyCheck    func(context.Context) error
@@ -483,6 +574,8 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			registry:      registry,
 			localRaw:      raw,
 			labels:        labels,
+			userKeys:      storage.NewOCIUserKeyStore(raw),
+			mergeRequests: storage.NewOCIMergeRequestStore(raw),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -514,6 +607,8 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			registry:      registry,
 			localRaw:      rawHosted,
 			labels:        labels,
+			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
+			mergeRequests: storage.NewOCIMergeRequestStore(rawHosted),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -543,6 +638,8 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		catalog:       backend,
 		manifests:     backend,
 		labels:        labels,
+		userKeys:      backend,
+		mergeRequests: backend,
 		gc:            backend,
 		newCache:      newCache,
 		readyCheck:    backend.Ping,
@@ -558,22 +655,29 @@ func buildUIHandler(
 	manifests storage.ManifestSearch,
 	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
+	userKeys *auth.StorageKeyStore,
+	mergeRequests storage.MergeRequestStore,
 	gcRunner *storage.GCRunner,
 	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
 	return ui.New(ui.Options{
-		Registry:     registry,
-		Catalog:      catalog,
-		Manifests:    manifests,
-		Labels:       labels,
-		Auth:         authenticator,
-		GCRunner:     gcRunner,
-		MirrorRunner: mirrorRunner,
-		AllowManage:  rt.UIAllowManage,
-		SessionTTL:   rt.UISessionTTL,
-		ExternalURL:  rt.ExternalURL,
-		LogoSVG:      cairnLogoSVG,
-		Status:       buildUIStatusInfo(cfg, rt, authenticator),
+		Registry:       registry,
+		Catalog:        catalog,
+		Manifests:      manifests,
+		Labels:         labels,
+		Auth:           authenticator,
+		KeyStore:       userKeys,
+		UserKeys:       userKeys,
+		MergeRequests:  mergeRequests,
+		GCRunner:       gcRunner,
+		MirrorRunner:   mirrorRunner,
+		AllowManage:    rt.UIAllowManage,
+		SessionTTL:     rt.UISessionTTL,
+		ExternalURL:    rt.ExternalURL,
+		SSHListen:      rt.SSHListen,
+		SSHExternalURL: rt.SSHExternalURL,
+		LogoSVG:        cairnLogoSVG,
+		Status:         buildUIStatusInfo(cfg, rt, authenticator),
 	})
 }
 
@@ -632,12 +736,15 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 	}
 
 	return ui.StatusInfo{
-		Storage:       rt.Storage,
-		AuthMode:      authMode,
-		AnonymousPull: anonPull,
-		AllowManage:   rt.UIAllowManage,
-		ExternalURL:   rt.ExternalURL,
-		OCIUpstreams:  ociUpstreams,
+		Storage:             rt.Storage,
+		AuthMode:            authMode,
+		AnonymousPull:       anonPull,
+		AllowManage:         rt.UIAllowManage,
+		ExternalURL:         rt.ExternalURL,
+		SSHListen:           rt.SSHListen,
+		SSHExternalURL:      rt.SSHExternalURL,
+		RequireSignedPushes: gitCfg != nil && gitCfg.RequireSignedPushes,
+		OCIUpstreams:        ociUpstreams,
 		Ecosystems: []ui.EcosystemStatus{
 			{Name: "git", DisplayName: "Git", MountPath: "/git", Enabled: gitCfg.IsEnabled()},
 			toEco("go", "Go", "/pkg/go", goCfg),

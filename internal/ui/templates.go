@@ -17,6 +17,7 @@ type basePageData struct {
 	AuthEnabled bool
 	SignedIn    bool
 	CanSignOut  bool
+	ShowKeysNav bool
 	Principal   string
 	BaseURL     string
 	ChromaCSS   template.CSS
@@ -397,6 +398,7 @@ const layoutHTML = `<!DOCTYPE html>
           <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
           <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
           <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
+          {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
         </nav>
       </div>
       <div class="auth-box">
@@ -881,6 +883,19 @@ const statusContentHTML = `
   <div class="kv">
     <div class="kv-k">UI Management</div>
     <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Git SSH</div>
+    <div class="kv-v">
+      {{if .Status.SSHListen}}
+        <span class="mono">{{if .Status.SSHExternalURL}}{{.Status.SSHExternalURL}}{{else}}{{.Status.SSHListen}}{{end}}</span>
+      {{else}}
+        Disabled
+      {{end}}
+      {{if .Status.RequireSignedPushes}}
+        <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">Signed pushes required</div>
+      {{end}}
+    </div>
   </div>
   <div class="kv">
     <div class="kv-k">Background GC</div>

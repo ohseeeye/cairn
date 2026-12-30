@@ -369,3 +369,47 @@ auth:
 		t.Fatalf("anon private pull = %d; want 401", status)
 	}
 }
+
+func TestSSHServerConfigYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cairn.yaml")
+	writeFile(t, cfgPath, `version: 1
+server:
+  ssh:
+    listen: ":2222"
+    host_key_file: "host.pem"
+    external_url: "ssh://git@cairn.tail4581.ts.net:2222"
+packages:
+  git:
+    require_signed_pushes: true
+auth:
+  proxy:
+    user_header: Tailscale-User-Login
+    trusted_cidrs: ["127.0.0.1/32"]
+    users:
+      - username: alice@example.com
+`)
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server == nil || cfg.Server.SSH == nil || cfg.Server.SSH.Listen != ":2222" {
+		t.Fatalf("unexpected server.ssh config: %+v", cfg.Server)
+	}
+	if cfg.Server.SSH.HostKeyFile != filepath.Join(dir, "host.pem") {
+		t.Fatalf("HostKeyFile = %q; want relative path resolved", cfg.Server.SSH.HostKeyFile)
+	}
+	if cfg.Packages == nil || cfg.Packages.Git == nil || !cfg.Packages.Git.RequireSignedPushes {
+		t.Fatalf("expected packages.git.require_signed_pushes=true")
+	}
+
+	a, err := cfg.BasicAuthenticator()
+	if err != nil {
+		t.Fatalf("BasicAuthenticator: %v", err)
+	}
+	p, ok := a.PrincipalForUser("alice@example.com")
+	if !ok || p.Username != "alice@example.com" || !p.FullAccess {
+		t.Fatalf("PrincipalForUser = (%+v, %v); want alice@example.com full access", p, ok)
+	}
+}

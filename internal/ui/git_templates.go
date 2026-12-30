@@ -83,6 +83,9 @@ const gitRepoHeaderHTML = `
     <a class="tab-pill {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "commits"}}active{{end}}" href="{{.Repo.BasePath}}/-/commits/{{.Repo.CurrentRef}}">Commits</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "refs"}}active{{end}}" href="{{.Repo.BasePath}}/-/refs">Branches &amp; Tags</a>
+    {{if .Repo.HasMRs}}
+      <a class="tab-pill {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
+    {{end}}
     <a class="tab-pill {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
     {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
       <a class="tab-pill {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
@@ -98,8 +101,14 @@ const gitRepoHeaderHTML = `
     {{end}}
     <div class="clone-pill">
       <code class="mono">{{.Repo.CloneURL}}</code>
-      <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.CloneURL}}">Copy clone</button>
+      <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.CloneURL}}">Copy HTTPS</button>
     </div>
+    {{if .Repo.SSHCloneURL}}
+      <div class="clone-pill">
+        <code class="mono">{{.Repo.SSHCloneURL}}</code>
+        <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.SSHCloneURL}}">Copy SSH</button>
+      </div>
+    {{end}}
   </div>
 </div>
 `
@@ -110,7 +119,7 @@ const gitTreeContentHTML = `
     <h2>Empty Git repository</h2>
     <p>Push your first commits to this repository:</p>
     <pre class="code" style="text-align:left;max-width:640px;margin:14px auto;">git init -b {{.Repo.DefaultBranch}}
-git remote add origin {{.Repo.CloneURL}}
+git remote add origin {{if .Repo.SSHCloneURL}}{{.Repo.SSHCloneURL}}{{else}}{{.Repo.CloneURL}}{{end}}
 git push -u origin {{.Repo.DefaultBranch}}</pre>
   </div>
 {{else}}
@@ -130,7 +139,8 @@ git push -u origin {{.Repo.DefaultBranch}}</pre>
         <strong>{{.HeadCommit.AuthorName}}</strong>
         <a href="{{.HeadCommit.URL}}" style="color:var(--text);margin-left:6px;">{{.HeadCommit.Subject}}</a>
       </div>
-      <div class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">
+      <div class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;display:flex;align-items:center;gap:6px;">
+        {{if eq .HeadCommit.SigStatus "verified"}}<span class="badge badge-pub" title="Signed by {{.HeadCommit.SigSigner}} ({{.HeadCommit.SigFormat}} {{.HeadCommit.SigKeyID}})">Verified</span>{{else if eq .HeadCommit.SigStatus "unverified"}}<span class="badge badge-tag" title="{{.HeadCommit.SigReason}}">Unverified</span>{{else if eq .HeadCommit.SigStatus "invalid"}}<span class="badge badge-warn" title="{{.HeadCommit.SigReason}}">Invalid sig</span>{{end}}
         <a href="{{.HeadCommit.URL}}">{{.HeadCommit.ShortHash}}</a> &middot; {{.HeadCommit.When}}
       </div>
     </div>
@@ -249,6 +259,7 @@ const gitCommitsContentHTML = `
           <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
           <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
           <td class="mono" style="text-align:right;white-space:nowrap;">
+            {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
             <a href="{{.URL}}">{{.ShortHash}}</a> &middot; <a href="{{.TreeURL}}">Tree</a>
           </td>
         </tr>
@@ -274,10 +285,26 @@ const gitCommitDetailContentHTML = `
       </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      {{if eq .Commit.SigStatus "verified"}}
+        <span class="badge badge-pub" title="Signed by {{.Commit.SigSigner}} ({{.Commit.SigFormat}} {{.Commit.SigKeyID}})">Verified</span>
+      {{else if eq .Commit.SigStatus "unverified"}}
+        <span class="badge badge-tag" title="{{.Commit.SigReason}}">Unverified</span>
+      {{else if eq .Commit.SigStatus "invalid"}}
+        <span class="badge badge-warn" title="{{.Commit.SigReason}}">Invalid signature</span>
+      {{end}}
       <span class="badge badge-tag">{{.Commit.ShortHash}}</span>
       <a class="btn" href="{{.Commit.TreeURL}}">Browse files</a>
     </div>
   </div>
+  {{if .Commit.SigStatus}}
+    <div style="margin-top:10px;font-size:0.82rem;color:var(--muted);">
+      {{if eq .Commit.SigStatus "verified"}}
+        Signed by <strong>{{.Commit.SigSigner}}</strong> via <code class="mono">{{.Commit.SigFormat}}</code>{{if .Commit.SigKeyID}} (<code class="mono">{{.Commit.SigKeyID}}</code>){{end}}
+      {{else}}
+        Signature ({{.Commit.SigFormat}}): {{.Commit.SigReason}}{{if .Commit.SigKeyID}} · <code class="mono">{{.Commit.SigKeyID}}</code>{{end}}
+      {{end}}
+    </div>
+  {{end}}
   {{if .Commit.Parents}}
     <div style="margin-top:10px;font-size:0.82rem;color:var(--muted);" class="mono">
       Parents:
@@ -376,7 +403,10 @@ const gitRefsContentHTML = `
       <tbody>
         {{range .Tags}}
           <tr>
-            <td class="mono" style="font-weight:600;"><a href="{{.TreeURL}}">{{.Name}}</a></td>
+            <td class="mono" style="font-weight:600;">
+              <a href="{{.TreeURL}}">{{.Name}}</a>
+              {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-left:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-left:6px;">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-left:6px;">Invalid sig</span>{{end}}
+            </td>
             <td style="color:var(--muted);">{{.Subject}}</td>
             <td class="mono" style="color:var(--muted);font-size:0.8rem;white-space:nowrap;">{{.ShortOID}} &middot; {{.When}}</td>
             <td style="text-align:right;white-space:nowrap;">
@@ -419,6 +449,7 @@ const gitCompareContentHTML = `
     </select>
     <button type="submit" class="btn btn-primary">Compare</button>
     {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
+    {{if .CreateMRURL}}<a class="btn btn-primary" href="{{.CreateMRURL}}">Create Merge Request</a>{{end}}
     {{if .MergeBaseShort}}<span class="badge badge-tag mono" style="margin-left:auto;">merge-base {{.MergeBaseShort}}</span>{{end}}
   </form>
 </div>
@@ -444,7 +475,10 @@ const gitCompareContentHTML = `
               <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
               <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
               <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
-              <td class="mono" style="text-align:right;white-space:nowrap;"><a href="{{.URL}}">{{.ShortHash}}</a></td>
+              <td class="mono" style="text-align:right;white-space:nowrap;">
+                {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
+                <a href="{{.URL}}">{{.ShortHash}}</a>
+              </td>
             </tr>
           {{end}}
         </tbody>

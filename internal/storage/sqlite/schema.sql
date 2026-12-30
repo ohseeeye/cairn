@@ -1,4 +1,4 @@
--- Schema version 4. Content lives in blobs/<algorithm>/<encoded digest>.
+-- Schema version 6. Content lives in blobs/<algorithm>/<encoded digest>.
 CREATE TABLE repository (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -94,4 +94,46 @@ CREATE TABLE repo_labels (
     PRIMARY KEY (repo, label_key)
 );
 CREATE INDEX repo_labels_kv ON repo_labels(label_key, label_value, repo);
-PRAGMA user_version = 4;
+CREATE TABLE user_keys (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ssh', 'gpg')),
+    name TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(kind, fingerprint)
+);
+CREATE INDEX user_keys_username ON user_keys(username, created_at DESC);
+CREATE TABLE merge_requests (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    author TEXT NOT NULL,
+    source_branch TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'merged', 'closed')),
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    merge_sha TEXT NOT NULL DEFAULT '',
+    merge_method TEXT NOT NULL DEFAULT '',
+    merged_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    merged_at INTEGER,
+    closed_at INTEGER,
+    PRIMARY KEY (repo, number)
+);
+CREATE INDEX merge_requests_repo_state ON merge_requests(repo, state, number DESC);
+CREATE TABLE mr_comments (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    mr_number INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
+);
+CREATE INDEX mr_comments_mr ON mr_comments(repo, mr_number, created_at ASC);
+PRAGMA user_version = 6;

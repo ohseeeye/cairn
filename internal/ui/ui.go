@@ -50,29 +50,37 @@ type UpstreamStatus struct {
 
 // StatusInfo supplies read-only runtime metadata displayed on /status.
 type StatusInfo struct {
-	Storage       string
-	AuthMode      string
-	AnonymousPull bool
-	AllowManage   bool
-	ExternalURL   string
-	Ecosystems    []EcosystemStatus
-	OCIUpstreams  []UpstreamStatus
+	Storage             string
+	AuthMode            string
+	AnonymousPull       bool
+	AllowManage         bool
+	ExternalURL         string
+	SSHListen           string
+	SSHExternalURL      string
+	RequireSignedPushes bool
+	Ecosystems          []EcosystemStatus
+	OCIUpstreams        []UpstreamStatus
 }
 
 // Options configures Cairn's forge web interface.
 type Options struct {
-	Registry     oci.Registry
-	Catalog      storage.CatalogSearch
-	Manifests    storage.ManifestSearch
-	Labels       *storage.CachedLabelStore
-	Auth         *auth.BasicAuthenticator
-	GCRunner     *storage.GCRunner
-	MirrorRunner *mirror.OCIRunner
-	AllowManage  bool
-	SessionTTL   time.Duration
-	ExternalURL  string
-	LogoSVG      []byte
-	Status       StatusInfo
+	Registry       oci.Registry
+	Catalog        storage.CatalogSearch
+	Manifests      storage.ManifestSearch
+	Labels         *storage.CachedLabelStore
+	Auth           *auth.BasicAuthenticator
+	KeyStore       auth.KeyStore
+	UserKeys       *auth.StorageKeyStore
+	MergeRequests  storage.MergeRequestStore
+	GCRunner       *storage.GCRunner
+	MirrorRunner   *mirror.OCIRunner
+	AllowManage    bool
+	SessionTTL     time.Duration
+	ExternalURL    string
+	SSHListen      string
+	SSHExternalURL string
+	LogoSVG        []byte
+	Status         StatusInfo
 }
 
 type handler struct {
@@ -94,6 +102,9 @@ func New(opts Options) (http.Handler, error) {
 	scoped := opts.Registry
 	if opts.Auth != nil {
 		scoped = opts.Auth.ScopeRegistry(opts.Registry)
+	}
+	if opts.KeyStore == nil && opts.UserKeys != nil {
+		opts.KeyStore = opts.UserKeys
 	}
 	return &handler{
 		opts:      opts,
@@ -169,6 +180,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleStatus(w, r, principal)
+	case r.URL.Path == "/keys" || strings.HasPrefix(r.URL.Path, "/keys/"):
+		h.handleKeys(w, r, principal)
 	case strings.HasPrefix(r.URL.Path, "/git/"):
 		h.handleGitBrowser(w, r, principal)
 	case strings.HasPrefix(r.URL.Path, "/packages/"):
@@ -248,6 +261,7 @@ func (h *handler) baseData(r *http.Request, p auth.Principal, title, activeNav s
 		AuthEnabled: h.opts.Auth != nil,
 		SignedIn:    signedIn,
 		CanSignOut:  signedIn && !p.ViaProxy,
+		ShowKeysNav: h.opts.UserKeys != nil && (h.opts.Auth == nil || (signedIn && p.Username != "")),
 		Principal:   p.DisplayName(),
 		BaseURL:     packages.ExternalBaseURL(r, h.opts.ExternalURL),
 	}
