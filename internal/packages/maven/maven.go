@@ -103,6 +103,7 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:      deps,
 		upstreams: m.upstreams,
+		metaCache: packages.TTLCache[string, []byte]{SizeFn: func(b []byte) int64 { return int64(len(b)) }},
 	}
 }
 
@@ -559,6 +560,46 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request, pp parsedPat
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 
+	// O(1) version-tag fast path for hosted release artifacts (avoids loading _index JSON).
+	if !isCached && pp.kind == kindArtifactFile && !strings.HasSuffix(pp.version, "-SNAPSHOT") {
+		if m, _, err := packages.ReadManifest(r.Context(), h.deps.Registry, repo, packages.EncodeCacheTag("v", pp.version)); err == nil {
+			for _, layer := range m.Layers {
+				if layer.Digest == "" || layer.Annotations["org.opencontainers.image.title"] != pp.filename {
+					continue
+				}
+				if pp.checksumAlgo != "" {
+					var sum string
+					switch pp.checksumAlgo {
+					case "md5":
+						sum = layer.Annotations[annotationFileMD5]
+					case "sha1":
+						sum = layer.Annotations[annotationFileSHA1]
+					case "sha256":
+						sum = layer.Digest.Encoded()
+					case "sha512":
+						sum = layer.Annotations[annotationFileSHA512]
+					}
+					if sum != "" {
+						writeText(w, r, sum, "public, max-age=31536000, immutable")
+						return
+					}
+					break
+				}
+				if served, err := serveBlobFile(w, r, h.deps.Registry, repo, layer, pp.filename, true); err != nil {
+					h.deps.Logger.ErrorContext(r.Context(), "maven: serve hosted release artifact", "repo", repo, "file", pp.filename, "error", err)
+					http.Error(w, "internal server error", http.StatusInternalServerError)
+					return
+				} else if served {
+					return
+				}
+			}
+		} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) && !errors.Is(err, oci.ErrManifestInvalid) {
+			h.deps.Logger.ErrorContext(r.Context(), "maven: read version manifest", "repo", repo, "version", pp.version, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+	}
+
 	var hostedIdx *PackageIndex
 	if !isCached {
 		idx, _, err := h.readIndex(r.Context(), repo)
@@ -781,14 +822,14 @@ func findFile(idx *PackageIndex, ver, filename string) (FileEntry, bool) {
 func recomputeLatestRelease(idx *PackageIndex) {
 	idx.Latest = ""
 	idx.Release = ""
-	if len(idx.Versions) == 0 {
-		return
-	}
-	idx.Latest = idx.Versions[len(idx.Versions)-1].Version
-	for i := len(idx.Versions) - 1; i >= 0; i-- {
-		if !strings.HasSuffix(idx.Versions[i].Version, "-SNAPSHOT") {
-			idx.Release = idx.Versions[i].Version
-			break
+	for _, v := range idx.Versions {
+		if idx.Latest == "" || packages.CompareVersions(v.Version, idx.Latest) > 0 {
+			idx.Latest = v.Version
+		}
+		if !strings.HasSuffix(v.Version, "-SNAPSHOT") {
+			if idx.Release == "" || packages.CompareVersions(v.Version, idx.Release) > 0 {
+				idx.Release = v.Version
+			}
 		}
 	}
 }

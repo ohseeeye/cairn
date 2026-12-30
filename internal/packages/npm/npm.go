@@ -25,7 +25,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -100,7 +99,8 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:        deps,
 		upstreams:   m.upstreams,
-		tarballURLs: make(map[string]upstreamTarballRef),
+		indexCache:  packages.TTLCache[string, []byte]{SizeFn: func(b []byte) int64 { return int64(len(b)) }},
+		tarballURLs: packages.TTLCache[string, upstreamTarballRef]{MaxEntries: 16384},
 	}
 }
 
@@ -215,8 +215,7 @@ type handler struct {
 	upstreams   []*packages.Upstream
 	indexCache  packages.TTLCache[string, []byte]
 	fillFlight  packages.Singleflight[string, struct{}]
-	tarballMu   sync.RWMutex
-	tarballURLs map[string]upstreamTarballRef // upstreamName+"\x00"+pkgName+"\x00"+filename -> upstream tarball ref
+	tarballURLs packages.TTLCache[string, upstreamTarballRef] // upstreamName+"\x00"+pkgName+"\x00"+filename -> upstream tarball ref
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -662,6 +661,22 @@ func tarballPublicURL(baseURL, mountPrefix, pkgName, filename string) string {
 	return fmt.Sprintf("%s%s/%s/-/%s", baseURL, mountPrefix, pkgName, url.PathEscape(filename))
 }
 
+func parseVersionFromTarball(pkgName, filename string) (string, bool) {
+	shortName := pkgName
+	if _, unscoped, ok := strings.Cut(pkgName, "/"); ok {
+		shortName = unscoped
+	}
+	trimmed, ok := strings.CutSuffix(filename, ".tgz")
+	if !ok {
+		return "", false
+	}
+	ver, ok := strings.CutPrefix(trimmed, shortName+"-")
+	if !ok || ver == "" {
+		return "", false
+	}
+	return ver, true
+}
+
 func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName, filename string) {
 	repo, err := RepoForPackage(pkgName)
 	if err != nil {
@@ -674,7 +689,27 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 
-	// 1. Check local hosted index first.
+	// 1. O(1) version-tag fast path for hosted tarballs when version can be parsed from "<pkg>-<ver>.tgz".
+	if !isCached {
+		if ver, ok := parseVersionFromTarball(pkgName, filename); ok {
+			if tag := packages.EncodeTag(ver); ociref.IsValidTag(tag) {
+				if m, _, err := packages.ReadManifest(r.Context(), h.deps.Registry, repo, tag); err == nil {
+					for _, layer := range m.Layers {
+						if layer.MediaType == MediaTypeTarball && layer.Digest != "" && layer.Annotations["org.opencontainers.image.title"] == filename {
+							h.serveTarballBlob(w, r, h.deps.Registry, repo, layer)
+							return
+						}
+					}
+				} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) && !errors.Is(err, oci.ErrManifestInvalid) {
+					h.deps.Logger.ErrorContext(r.Context(), "npm: read version manifest for tarball", "repo", repo, "version", ver, "error", err)
+					writeNPMError(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to local hosted _index (and preserve hosted-package 404 isolation).
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "npm: load local index for tarball", "repo", repo, "error", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
@@ -69,15 +70,8 @@ func (h *handler) recordInfoChecksums(upstreamName, gemName string, raw []byte) 
 			}
 		}
 	}
-	if len(captured) > 0 {
-		h.cksumMu.Lock()
-		if h.checksums == nil {
-			h.checksums = make(map[string]string)
-		}
-		for k, v := range captured {
-			h.checksums[k] = v
-		}
-		h.cksumMu.Unlock()
+	for k, v := range captured {
+		h.checksums.Set(k, v, time.Hour)
 	}
 }
 
@@ -143,14 +137,10 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 			return existing, nil
 		}
 		ckKey := gemChecksumKey(u.Name, gemName, fullVer)
-		h.cksumMu.RLock()
-		wantSHA256 := h.checksums[ckKey]
-		h.cksumMu.RUnlock()
+		wantSHA256, _ := h.checksums.Get(ckKey)
 		if wantSHA256 == "" {
 			if _, err := h.fetchUpstreamInfoBytes(ctx, u, gemName); err == nil {
-				h.cksumMu.RLock()
-				wantSHA256 = h.checksums[ckKey]
-				h.cksumMu.RUnlock()
+				wantSHA256, _ = h.checksums.Get(ckKey)
 			}
 		}
 

@@ -439,18 +439,191 @@ func (g *Singleflight[K, V]) Do(ctx context.Context, key K, fn func(context.Cont
 	}
 }
 
+const (
+	defaultTTLCacheMaxEntries = 2048
+	defaultTTLCacheMaxBytes   = 128 << 20 // 128 MiB when SizeFn is configured
+)
+
 // TTLCache caches mutable upstream index values in memory with singleflight
-// revalidation and optional stale fallback on upstream network errors.
+// revalidation, bounded LRU eviction (by entry count and optional byte budget),
+// and optional stale fallback on upstream network errors.
 type TTLCache[K comparable, V any] struct {
-	mu      sync.RWMutex
-	entries map[K]ttlEntry[V]
-	sf      Singleflight[K, V]
-	now     func() time.Time
+	// MaxEntries bounds the number of cached entries (defaults to 2048 when <= 0).
+	MaxEntries int
+	// MaxBytes bounds total cached bytes when SizeFn is non-nil (defaults to 128 MiB when <= 0).
+	MaxBytes int64
+	// SizeFn optionally returns the approximate byte size of a value for MaxBytes eviction.
+	SizeFn func(V) int64
+
+	mu       sync.Mutex
+	entries  map[K]*ttlNode[K, V]
+	head     *ttlNode[K, V] // most recently used
+	tail     *ttlNode[K, V] // least recently used
+	curBytes int64
+	sf       Singleflight[K, V]
+	now      func() time.Time
 }
 
-type ttlEntry[V any] struct {
+type ttlNode[K comparable, V any] struct {
+	key       K
 	val       V
+	size      int64
 	expiresAt time.Time
+	prev      *ttlNode[K, V]
+	next      *ttlNode[K, V]
+}
+
+func (c *TTLCache[K, V]) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *TTLCache[K, V]) maxEntriesLimit() int {
+	if c.MaxEntries > 0 {
+		return c.MaxEntries
+	}
+	return defaultTTLCacheMaxEntries
+}
+
+func (c *TTLCache[K, V]) maxBytesLimit() int64 {
+	if c.SizeFn == nil {
+		return 0
+	}
+	if c.MaxBytes > 0 {
+		return c.MaxBytes
+	}
+	return defaultTTLCacheMaxBytes
+}
+
+func (c *TTLCache[K, V]) valueSize(v V) int64 {
+	if c.SizeFn == nil {
+		return 0
+	}
+	sz := c.SizeFn(v)
+	if sz < 0 {
+		return 0
+	}
+	return sz
+}
+
+func (c *TTLCache[K, V]) detachLocked(n *ttlNode[K, V]) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else if c.head == n {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else if c.tail == n {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *TTLCache[K, V]) pushFrontLocked(n *ttlNode[K, V]) {
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	} else {
+		c.tail = n
+	}
+	c.head = n
+}
+
+func (c *TTLCache[K, V]) moveToFrontLocked(n *ttlNode[K, V]) {
+	if c.head == n {
+		return
+	}
+	c.detachLocked(n)
+	c.pushFrontLocked(n)
+}
+
+func (c *TTLCache[K, V]) deleteLocked(key K) {
+	n, ok := c.entries[key]
+	if !ok {
+		return
+	}
+	c.detachLocked(n)
+	delete(c.entries, key)
+	c.curBytes -= n.size
+}
+
+func (c *TTLCache[K, V]) setLocked(key K, val V, expiresAt time.Time) {
+	if c.entries == nil {
+		c.entries = make(map[K]*ttlNode[K, V])
+	}
+	sz := c.valueSize(val)
+	if n, ok := c.entries[key]; ok {
+		c.curBytes += sz - n.size
+		n.val = val
+		n.size = sz
+		n.expiresAt = expiresAt
+		c.moveToFrontLocked(n)
+	} else {
+		n := &ttlNode[K, V]{
+			key:       key,
+			val:       val,
+			size:      sz,
+			expiresAt: expiresAt,
+		}
+		c.entries[key] = n
+		c.pushFrontLocked(n)
+		c.curBytes += sz
+	}
+	c.evictLocked()
+}
+
+func (c *TTLCache[K, V]) evictLocked() {
+	maxEntries := c.maxEntriesLimit()
+	maxBytes := c.maxBytesLimit()
+	for c.tail != nil {
+		overEntries := len(c.entries) > maxEntries
+		overBytes := maxBytes > 0 && c.curBytes > maxBytes
+		if !overEntries && !overBytes {
+			break
+		}
+		victim := c.tail
+		c.detachLocked(victim)
+		delete(c.entries, victim.key)
+		c.curBytes -= victim.size
+	}
+}
+
+// Get returns a non-expired cached value and promotes it to most-recently-used.
+func (c *TTLCache[K, V]) Get(key K) (V, bool) {
+	now := c.nowTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.entries[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	if !n.expiresAt.IsZero() && !now.Before(n.expiresAt) {
+		c.detachLocked(n)
+		delete(c.entries, key)
+		c.curBytes -= n.size
+		var zero V
+		return zero, false
+	}
+	c.moveToFrontLocked(n)
+	return n.val, true
+}
+
+// Set stores key with the given ttl (evicting least-recently-used entries if
+// MaxEntries or MaxBytes is exceeded).
+func (c *TTLCache[K, V]) Set(key K, val V, ttl time.Duration) {
+	var exp time.Time
+	if ttl > 0 {
+		exp = c.nowTime().Add(ttl)
+	}
+	c.mu.Lock()
+	c.setLocked(key, val, exp)
+	c.mu.Unlock()
 }
 
 // GetOrFetch returns a fresh cached value when ttl > 0 and unexpired; otherwise
@@ -464,46 +637,58 @@ func (c *TTLCache[K, V]) GetOrFetch(
 	fallbackOnError bool,
 	fetch func(context.Context) (V, error),
 ) (V, error) {
-	nowFn := c.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	c.mu.RLock()
-	entry, hasEntry := c.entries[key]
-	c.mu.RUnlock()
-
-	if hasEntry && ttl > 0 && nowFn().Before(entry.expiresAt) {
-		return entry.val, nil
+	if ttl > 0 {
+		now := c.nowTime()
+		c.mu.Lock()
+		if n, ok := c.entries[key]; ok && now.Before(n.expiresAt) {
+			c.moveToFrontLocked(n)
+			val := n.val
+			c.mu.Unlock()
+			return val, nil
+		}
+		c.mu.Unlock()
 	}
 
 	val, err := c.sf.Do(ctx, key, func(fetchCtx context.Context) (V, error) {
+		// Re-check cache after acquiring singleflight slot in case a concurrent
+		// fetch just populated the entry.
+		if ttl > 0 {
+			now := c.nowTime()
+			c.mu.Lock()
+			if n, ok := c.entries[key]; ok && now.Before(n.expiresAt) {
+				c.moveToFrontLocked(n)
+				cached := n.val
+				c.mu.Unlock()
+				return cached, nil
+			}
+			c.mu.Unlock()
+		}
+
 		fresh, err := fetch(fetchCtx)
 		if err == nil {
 			if ttl > 0 || fallbackOnError {
 				c.mu.Lock()
-				if c.entries == nil {
-					c.entries = make(map[K]ttlEntry[V])
-				}
-				c.entries[key] = ttlEntry[V]{val: fresh, expiresAt: nowFn().Add(ttl)}
+				c.setLocked(key, fresh, c.nowTime().Add(ttl))
 				c.mu.Unlock()
 			}
 			return fresh, nil
 		}
 		if errors.Is(err, ErrUpstreamNotFound) {
 			c.mu.Lock()
-			delete(c.entries, key)
+			c.deleteLocked(key)
 			c.mu.Unlock()
 			var zero V
 			return zero, err
 		}
 		if fallbackOnError && IsNetworkError(err) {
-			c.mu.RLock()
-			stale, ok := c.entries[key]
-			c.mu.RUnlock()
-			if ok {
-				return stale.val, nil
+			c.mu.Lock()
+			if n, ok := c.entries[key]; ok {
+				c.moveToFrontLocked(n)
+				stale := n.val
+				c.mu.Unlock()
+				return stale, nil
 			}
+			c.mu.Unlock()
 		}
 		var zero V
 		return zero, err

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -18,6 +19,7 @@ import (
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ocidigest"
 	"github.com/ohseeeye/oci/pkg/ociref"
+	"golang.org/x/mod/semver"
 )
 
 // MountRoot is the URL path prefix under which composable package modules are
@@ -419,4 +421,78 @@ func isValidForwardedHost(host string) bool {
 		}
 	}
 	return true
+}
+
+// CompareVersions compares two package version strings using semantic version
+// ordering when both parse as SemVer (with optional leading "v"), falling back
+// to natural numeric/prerelease segmented comparison for ecosystem-specific
+// versions (such as 4-part NuGet versions, RubyGems, or Debian versions).
+func CompareVersions(a, b string) int {
+	if a == b {
+		return 0
+	}
+	va := "v" + strings.TrimPrefix(a, "v")
+	vb := "v" + strings.TrimPrefix(b, "v")
+	if semver.IsValid(va) && semver.IsValid(vb) {
+		return semver.Compare(va, vb)
+	}
+	return compareNaturalVersion(a, b)
+}
+
+func compareNaturalVersion(a, b string) int {
+	aBase, aPre, aHasPre := strings.Cut(a, "-")
+	bBase, bPre, bHasPre := strings.Cut(b, "-")
+	if c := compareDotSegments(aBase, bBase); c != 0 {
+		return c
+	}
+	// Release > prerelease (e.g. 1.0.0 > 1.0.0-rc1).
+	if aHasPre != bHasPre {
+		if aHasPre {
+			return -1
+		}
+		return 1
+	}
+	if aHasPre {
+		return compareDotSegments(aPre, bPre)
+	}
+	return strings.Compare(a, b)
+}
+
+func compareDotSegments(a, b string) int {
+	as := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '_' || r == '+' })
+	bs := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '_' || r == '+' })
+	n := max(len(as), len(bs))
+	for i := range n {
+		var sa, sb string
+		if i < len(as) {
+			sa = as[i]
+		}
+		if i < len(bs) {
+			sb = bs[i]
+		}
+		if sa == sb {
+			continue
+		}
+		na, errA := strconv.ParseInt(sa, 10, 64)
+		nb, errB := strconv.ParseInt(sb, 10, 64)
+		if errA == nil && errB == nil {
+			if na < nb {
+				return -1
+			}
+			if na > nb {
+				return 1
+			}
+			continue
+		}
+		if sa == "" {
+			return -1
+		}
+		if sb == "" {
+			return 1
+		}
+		if c := strings.Compare(sa, sb); c != 0 {
+			return c
+		}
+	}
+	return 0
 }

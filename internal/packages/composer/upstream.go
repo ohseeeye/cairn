@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/oci"
@@ -82,12 +83,8 @@ func (h *handler) rewriteUpstreamMetadata(upstreamName, pkgName, baseURL string,
 		}
 		dist["url"] = distPublicURL(baseURL, h.deps.MountPrefix, pkgName, ver)
 	}
-	if len(captured) > 0 {
-		h.distMu.Lock()
-		for k, v := range captured {
-			h.distURLs[k] = v
-		}
-		h.distMu.Unlock()
+	for k, v := range captured {
+		h.distURLs.Set(k, v, time.Hour)
 	}
 	return json.Marshal(doc)
 }
@@ -108,17 +105,13 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 
 	// 2. Resolve upstream dist URL (hydrating from metadata if not yet seen in memory).
 	dKey := distMapKey(u.Name, pkgName, version)
-	h.distMu.RLock()
-	distInfo, ok := h.distURLs[dKey]
-	h.distMu.RUnlock()
+	distInfo, ok := h.distURLs.Get(dKey)
 	if !ok {
 		for _, suffix := range []string{".json", "~dev.json"} {
 			raw, err := fetchUpstreamBytes(r.Context(), u, fmt.Sprintf("%s/p2/%s%s", u.URL, pkgName, suffix), maxUpstreamJSON)
 			if err == nil {
 				_, _ = h.rewriteUpstreamMetadata(u.Name, pkgName, packages.ExternalBaseURL(r, h.deps.ExternalURL), raw)
-				h.distMu.RLock()
-				distInfo, ok = h.distURLs[dKey]
-				h.distMu.RUnlock()
+				distInfo, ok = h.distURLs.Get(dKey)
 				if ok {
 					break
 				}

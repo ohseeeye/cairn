@@ -115,13 +115,168 @@ type GeneratedIndexFile struct {
 	MD5    string     `json:"md5"`
 }
 
-// DistIndex is persisted in dists/<dist>/apt:_index config JSON.
-type DistIndex struct {
-	Dist              string                        `json:"dist"`
-	Binaries          []DistBinaryEntry             `json:"binaries,omitempty"`
-	Sources           []DistSourceEntry             `json:"sources,omitempty"`
-	StagedSourceFiles map[string]StagedSourceFile   `json:"staged_source_files,omitempty"`
-	Files             map[string]GeneratedIndexFile `json:"files,omitempty"`
+// BinaryShard is persisted on per-unit tags `_comp_<comp>_bin_<arch>` or
+// `_comp_<comp>_arch_all` inside `dists/<dist>/apt`.
+type BinaryShard struct {
+	Component    string            `json:"component"`
+	Architecture string            `json:"architecture"`
+	Entries      []DistBinaryEntry `json:"entries,omitempty"`
+}
+
+// SourceShard is persisted on `_comp_<comp>_src` inside `dists/<dist>/apt`.
+type SourceShard struct {
+	Component string            `json:"component"`
+	Entries   []DistSourceEntry `json:"entries,omitempty"`
+}
+
+// StagedSourcesIndex is persisted on `_staged` inside `dists/<dist>/apt`.
+type StagedSourcesIndex struct {
+	Files map[string]StagedSourceFile `json:"files,omitempty"`
+}
+
+// ReleaseMeta is persisted in `dists/<dist>/apt:_index` config JSON and stores
+// only lightweight distribution-level metadata and pre-rendered index file
+// descriptors (never duplicating per-package binary/source stanzas).
+type ReleaseMeta struct {
+	Dist          string                        `json:"dist"`
+	Components    []string                      `json:"components,omitempty"`
+	Architectures []string                      `json:"architectures,omitempty"`
+	NonEmptyUnits map[string]bool               `json:"non_empty_units,omitempty"`
+	Files         map[string]GeneratedIndexFile `json:"files,omitempty"`
+}
+
+const (
+	stagedTag       = "_staged"
+	stagedSourceTTL = 24 * time.Hour
+)
+
+func binShardTag(comp, arch string) string {
+	if arch == "all" {
+		return "_comp_" + comp + "_arch_all"
+	}
+	return "_comp_" + comp + "_bin_" + arch
+}
+
+func srcShardTag(comp string) string {
+	return "_comp_" + comp + "_src"
+}
+
+func binUnitKey(comp, arch string) string {
+	return comp + "/bin/" + arch
+}
+
+func srcUnitKey(comp string) string {
+	return comp + "/src"
+}
+
+func deriveComponentsAndArchs(units map[string]bool) (components, archs []string) {
+	compSet := make(map[string]bool)
+	archSet := make(map[string]bool)
+	for unit, active := range units {
+		if !active {
+			continue
+		}
+		comp, rest, ok := strings.Cut(unit, "/")
+		if !ok || comp == "" {
+			continue
+		}
+		compSet[comp] = true
+		if arch, ok := strings.CutPrefix(rest, "bin/"); ok && arch != "" {
+			archSet[arch] = true
+		}
+	}
+	for c := range compSet {
+		components = append(components, c)
+	}
+	slices.Sort(components)
+	for a := range archSet {
+		archs = append(archs, a)
+	}
+	slices.Sort(archs)
+	if len(archs) == 0 && len(components) > 0 {
+		archs = []string{"all"}
+	}
+	return components, archs
+}
+
+func renderArchPackagesFiles(comp, arch string, archEntries, allEntries []DistBinaryEntry) ([]renderedFile, error) {
+	var matching []DistBinaryEntry
+	if arch == "all" {
+		matching = append(matching, allEntries...)
+	} else {
+		matching = make([]DistBinaryEntry, 0, len(archEntries)+len(allEntries))
+		matching = append(matching, archEntries...)
+		matching = append(matching, allEntries...)
+	}
+	slices.SortFunc(matching, func(a, b DistBinaryEntry) int {
+		if c := strings.Compare(a.Package, b.Package); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Version, b.Version); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Architecture, b.Architecture)
+	})
+	pkgBytes := renderPackagesFile(matching)
+	relPlain := comp + "/binary-" + arch + "/Packages"
+	gzData, err := gzipBytes(pkgBytes)
+	if err != nil {
+		return nil, err
+	}
+	return []renderedFile{
+		makeRenderedFile(relPlain, pkgBytes),
+		makeRenderedFile(relPlain+".gz", gzData),
+	}, nil
+}
+
+func renderCompSourcesFiles(comp string, entries []DistSourceEntry) ([]renderedFile, error) {
+	sorted := append([]DistSourceEntry(nil), entries...)
+	slices.SortFunc(sorted, func(a, b DistSourceEntry) int {
+		if c := strings.Compare(a.Source, b.Source); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Version, b.Version)
+	})
+	srcBytes := renderSourcesFile(sorted)
+	relSrc := comp + "/source/Sources"
+	srcGZ, err := gzipBytes(srcBytes)
+	if err != nil {
+		return nil, err
+	}
+	return []renderedFile{
+		makeRenderedFile(relSrc, srcBytes),
+		makeRenderedFile(relSrc+".gz", srcGZ),
+	}, nil
+}
+
+func renderReleaseMetadataFiles(dist, origin, label string, archs, components []string, filesMap map[string]GeneratedIndexFile, signer *Signer, now time.Time) ([]renderedFile, error) {
+	if origin == "" {
+		origin = "Cairn"
+	}
+	if label == "" {
+		label = "Cairn"
+	}
+	indexFiles := make([]GeneratedIndexFile, 0, len(filesMap))
+	for p, f := range filesMap {
+		if p == "Release" || p == "InRelease" || p == "Release.gpg" {
+			continue
+		}
+		indexFiles = append(indexFiles, f)
+	}
+	slices.SortFunc(indexFiles, func(a, b GeneratedIndexFile) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	releaseBytes := renderReleaseFileFromMeta(dist, origin, label, archs, components, indexFiles, now)
+	out := []renderedFile{makeRenderedFile("Release", releaseBytes)}
+	if signer != nil {
+		inRelease, releaseGPG, err := signer.SignRelease(releaseBytes)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, makeRenderedFile("InRelease", inRelease))
+		out = append(out, makeRenderedFile("Release.gpg", releaseGPG))
+	}
+	return out, nil
 }
 
 type renderedFile struct {
@@ -158,116 +313,28 @@ func gzipBytes(in []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// renderDistIndexes builds all Packages, Packages.gz, Sources, Sources.gz,
-// Release, Release.gpg, and InRelease payloads for idx.
-func renderDistIndexes(idx *DistIndex, origin, label string, signer *Signer) ([]renderedFile, error) {
-	if origin == "" {
-		origin = "Cairn"
+func renderReleaseFileFromMeta(dist, origin, label string, archs, components []string, files []GeneratedIndexFile, now time.Time) []byte {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "Origin: %s\n", origin)
+	fmt.Fprintf(&buf, "Label: %s\n", label)
+	fmt.Fprintf(&buf, "Suite: %s\n", dist)
+	fmt.Fprintf(&buf, "Codename: %s\n", dist)
+	fmt.Fprintf(&buf, "Date: %s\n", now.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC"))
+	fmt.Fprintf(&buf, "Architectures: %s\n", strings.Join(archs, " "))
+	fmt.Fprintf(&buf, "Components: %s\n", strings.Join(components, " "))
+	buf.WriteString("MD5Sum:\n")
+	for _, f := range files {
+		fmt.Fprintf(&buf, " %s %16s %s\n", f.MD5, strconv.FormatInt(f.Size, 10), f.Path)
 	}
-	if label == "" {
-		label = "Cairn"
+	buf.WriteString("SHA1:\n")
+	for _, f := range files {
+		fmt.Fprintf(&buf, " %s %16s %s\n", f.SHA1, strconv.FormatInt(f.Size, 10), f.Path)
 	}
-
-	compSet := make(map[string]bool)
-	archSet := make(map[string]bool)
-	for _, b := range idx.Binaries {
-		compSet[b.Component] = true
-		archSet[b.Architecture] = true
+	buf.WriteString("SHA256:\n")
+	for _, f := range files {
+		fmt.Fprintf(&buf, " %s %16s %s\n", f.SHA256, strconv.FormatInt(f.Size, 10), f.Path)
 	}
-	for _, s := range idx.Sources {
-		compSet[s.Component] = true
-	}
-
-	components := make([]string, 0, len(compSet))
-	for c := range compSet {
-		components = append(components, c)
-	}
-	slices.Sort(components)
-
-	archs := make([]string, 0, len(archSet))
-	for a := range archSet {
-		archs = append(archs, a)
-	}
-	slices.Sort(archs)
-	if len(archs) == 0 && len(components) > 0 {
-		archs = []string{"all"}
-	}
-
-	var indexFiles []renderedFile
-	for _, comp := range components {
-		// Binary Packages per architecture (including Architecture: all in every arch).
-		for _, arch := range archs {
-			var matching []DistBinaryEntry
-			for _, b := range idx.Binaries {
-				if b.Component != comp {
-					continue
-				}
-				if b.Architecture == arch || b.Architecture == "all" {
-					matching = append(matching, b)
-				}
-			}
-			slices.SortFunc(matching, func(a, b DistBinaryEntry) int {
-				if c := strings.Compare(a.Package, b.Package); c != 0 {
-					return c
-				}
-				if c := strings.Compare(a.Version, b.Version); c != 0 {
-					return c
-				}
-				return strings.Compare(a.Architecture, b.Architecture)
-			})
-			pkgBytes := renderPackagesFile(matching)
-			relPlain := comp + "/binary-" + arch + "/Packages"
-			indexFiles = append(indexFiles, makeRenderedFile(relPlain, pkgBytes))
-
-			gzData, err := gzipBytes(pkgBytes)
-			if err != nil {
-				return nil, err
-			}
-			indexFiles = append(indexFiles, makeRenderedFile(relPlain+".gz", gzData))
-		}
-
-		// Source index (Sources + Sources.gz) for deb-src.
-		var matchingSrc []DistSourceEntry
-		for _, s := range idx.Sources {
-			if s.Component == comp {
-				matchingSrc = append(matchingSrc, s)
-			}
-		}
-		slices.SortFunc(matchingSrc, func(a, b DistSourceEntry) int {
-			if c := strings.Compare(a.Source, b.Source); c != 0 {
-				return c
-			}
-			return strings.Compare(a.Version, b.Version)
-		})
-		srcBytes := renderSourcesFile(matchingSrc)
-		relSrc := comp + "/source/Sources"
-		indexFiles = append(indexFiles, makeRenderedFile(relSrc, srcBytes))
-
-		srcGZ, err := gzipBytes(srcBytes)
-		if err != nil {
-			return nil, err
-		}
-		indexFiles = append(indexFiles, makeRenderedFile(relSrc+".gz", srcGZ))
-	}
-
-	slices.SortFunc(indexFiles, func(a, b renderedFile) int {
-		return strings.Compare(a.RelPath, b.RelPath)
-	})
-
-	releaseBytes := renderReleaseFile(idx.Dist, origin, label, archs, components, indexFiles, time.Now().UTC())
-	out := make([]renderedFile, 0, len(indexFiles)+3)
-	out = append(out, indexFiles...)
-	out = append(out, makeRenderedFile("Release", releaseBytes))
-
-	if signer != nil {
-		inRelease, releaseGPG, err := signer.SignRelease(releaseBytes)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, makeRenderedFile("InRelease", inRelease))
-		out = append(out, makeRenderedFile("Release.gpg", releaseGPG))
-	}
-	return out, nil
+	return buf.Bytes()
 }
 
 func renderPackagesFile(entries []DistBinaryEntry) []byte {
@@ -325,30 +392,6 @@ func renderSourcesFile(entries []DistSourceEntry) []byte {
 		for _, f := range e.Files {
 			fmt.Fprintf(&buf, " %s %d %s\n", f.SHA256, f.Size, f.Filename)
 		}
-	}
-	return buf.Bytes()
-}
-
-func renderReleaseFile(dist, origin, label string, archs, components []string, files []renderedFile, now time.Time) []byte {
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Origin: %s\n", origin)
-	fmt.Fprintf(&buf, "Label: %s\n", label)
-	fmt.Fprintf(&buf, "Suite: %s\n", dist)
-	fmt.Fprintf(&buf, "Codename: %s\n", dist)
-	fmt.Fprintf(&buf, "Date: %s\n", now.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC"))
-	fmt.Fprintf(&buf, "Architectures: %s\n", strings.Join(archs, " "))
-	fmt.Fprintf(&buf, "Components: %s\n", strings.Join(components, " "))
-	buf.WriteString("MD5Sum:\n")
-	for _, f := range files {
-		fmt.Fprintf(&buf, " %s %16s %s\n", f.MD5, strconv.Itoa(len(f.Data)), f.RelPath)
-	}
-	buf.WriteString("SHA1:\n")
-	for _, f := range files {
-		fmt.Fprintf(&buf, " %s %16s %s\n", f.SHA1, strconv.Itoa(len(f.Data)), f.RelPath)
-	}
-	buf.WriteString("SHA256:\n")
-	for _, f := range files {
-		fmt.Fprintf(&buf, " %s %16s %s\n", f.SHA256, strconv.Itoa(len(f.Data)), f.RelPath)
 	}
 	return buf.Bytes()
 }

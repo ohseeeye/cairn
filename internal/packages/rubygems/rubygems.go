@@ -30,11 +30,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -96,7 +96,8 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:      deps,
 		upstreams: m.upstreams,
-		checksums: make(map[string]string),
+		metaCache: packages.TTLCache[string, []byte]{SizeFn: func(b []byte) int64 { return int64(len(b)) }},
+		checksums: packages.TTLCache[string, string]{MaxEntries: 16384},
 	}
 }
 
@@ -163,8 +164,7 @@ type handler struct {
 	upstreams []*packages.Upstream
 	metaCache packages.TTLCache[string, []byte]
 	gemSF     packages.Singleflight[string, oci.Descriptor]
-	cksumMu   sync.RWMutex
-	checksums map[string]string // upstreamName+"\x00"+lowerGem+"\x00"+fullVer -> sha256
+	checksums packages.TTLCache[string, string] // upstreamName+"\x00"+lowerGem+"\x00"+fullVer -> sha256
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -469,6 +469,8 @@ func (h *handler) handleYank(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Remove per-version tag so O(1) version-tag downloads never serve a yanked gem.
+	_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeCacheTag("v", fullVer))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, "Successfully yanked gem: %s (%s)\n", gemName, fullVer)
@@ -477,6 +479,44 @@ func (h *handler) handleYank(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleNames(w http.ResponseWriter, r *http.Request) {
 	p, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, nil)
 	if !ok {
+		return
+	}
+	if h.deps.Catalog != nil {
+		// Indexed SQLite path: derive active hosted gem names directly from
+		// RepositorySummary annotations in O(1) SQL without reading _index blobs.
+		var names []string
+		for sum, err := range h.deps.Catalog.Catalog(r.Context(), &storage.CatalogParameters{
+			ArtifactTypes: []string{ArtifactType},
+		}) {
+			if err != nil {
+				http.Error(w, "failed to list gems", http.StatusInternalServerError)
+				return
+			}
+			if !p.Can(sum.Name, auth.ActionPull) {
+				continue
+			}
+			if h.deps.Labels != nil && h.deps.Labels.IsCached(sum.Name) {
+				continue
+			}
+			if sum.Annotations["org.opencontainers.image.version"] == "" {
+				continue
+			}
+			name := sum.Annotations[AnnotationGem]
+			if name == "" {
+				name, _ = GemFromRepo(sum.Name)
+			}
+			if name != "" {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		var b strings.Builder
+		b.WriteString("---\n")
+		for _, name := range names {
+			b.WriteString(name)
+			b.WriteByte('\n')
+		}
+		writeText(w, r, b.String(), "no-cache")
 		return
 	}
 	indexes, err := h.listHostedIndexes(r.Context(), p)
@@ -586,6 +626,27 @@ func (h *handler) handleDownloadGem(w http.ResponseWriter, r *http.Request, file
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 	if !isCached {
+		// 1. O(1) version-tag fast path for hosted gems (avoids loading _index JSON).
+		fullVer := FullVersion(ver, plat)
+		if m, _, err := packages.ReadManifest(r.Context(), h.deps.Registry, repo, packages.EncodeCacheTag("v", fullVer)); err == nil {
+			for _, layer := range m.Layers {
+				if layer.MediaType == MediaTypeGem && layer.Digest != "" && (layer.Annotations["org.opencontainers.image.title"] == "" || layer.Annotations["org.opencontainers.image.title"] == filename) {
+					if served, err := serveGemBlob(w, r, h.deps.Registry, repo, layer, filename); err != nil {
+						h.deps.Logger.ErrorContext(r.Context(), "rubygems: serve gem", "repo", repo, "file", filename, "error", err)
+						http.Error(w, "internal server error", http.StatusInternalServerError)
+						return
+					} else if served {
+						return
+					}
+				}
+			}
+		} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) && !errors.Is(err, oci.ErrManifestInvalid) {
+			h.deps.Logger.ErrorContext(r.Context(), "rubygems: read version manifest", "repo", repo, "version", fullVer, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		// 2. Fallback to _index (and preserve hosted-gem 404 isolation for yanked/missing versions).
 		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			for _, v := range idx.Versions {
 				if v.Filename == filename && !v.Yanked {
@@ -944,17 +1005,24 @@ func hasActiveVersion(idx *PackageIndex) bool {
 
 func recomputeLatest(idx *PackageIndex) {
 	idx.Latest = ""
-	for i := len(idx.Versions) - 1; i >= 0; i-- {
-		if !idx.Versions[i].Yanked && !idx.Versions[i].Prerelease {
-			idx.Latest = idx.Versions[i].Version
-			return
+	var bestStable, bestAny string
+	for _, v := range idx.Versions {
+		if v.Yanked {
+			continue
+		}
+		if bestAny == "" || packages.CompareVersions(v.Version, bestAny) > 0 {
+			bestAny = v.Version
+		}
+		if !v.Prerelease {
+			if bestStable == "" || packages.CompareVersions(v.Version, bestStable) > 0 {
+				bestStable = v.Version
+			}
 		}
 	}
-	for i := len(idx.Versions) - 1; i >= 0; i-- {
-		if !idx.Versions[i].Yanked {
-			idx.Latest = idx.Versions[i].Version
-			return
-		}
+	if bestStable != "" {
+		idx.Latest = bestStable
+	} else {
+		idx.Latest = bestAny
 	}
 }
 

@@ -45,16 +45,14 @@ func (h *handler) recordUpstreamFileRefs(upstreamName, norm string, proj *simple
 	if proj == nil || len(proj.Files) == 0 {
 		return
 	}
-	h.fileMu.Lock()
-	defer h.fileMu.Unlock()
 	for _, f := range proj.Files {
 		if f.Filename == "" || f.URL == "" {
 			continue
 		}
-		h.fileRefs[fileCacheMapKey(upstreamName, norm, f.Filename)] = upstreamFileRef{
+		h.fileRefs.Set(fileCacheMapKey(upstreamName, norm, f.Filename), upstreamFileRef{
 			URL:    f.URL,
 			SHA256: strings.ToLower(f.Hashes["sha256"]),
-		}
+		}, time.Hour)
 	}
 }
 
@@ -153,9 +151,7 @@ func (h *handler) fillFileFromUpstream(ctx context.Context, u *packages.Upstream
 	}
 
 	key := fileCacheMapKey(u.Name, norm, filename)
-	h.fileMu.RLock()
-	ref, ok := h.fileRefs[key]
-	h.fileMu.RUnlock()
+	ref, ok := h.fileRefs.Get(key)
 
 	if !ok || ref.URL == "" {
 		// Discover the upstream distribution URL via the upstream simple index
@@ -163,9 +159,7 @@ func (h *handler) fillFileFromUpstream(ctx context.Context, u *packages.Upstream
 		if _, err := h.fetchUpstreamSimpleProject(ctx, u, norm); err != nil {
 			return err
 		}
-		h.fileMu.RLock()
-		ref, ok = h.fileRefs[key]
-		h.fileMu.RUnlock()
+		ref, ok = h.fileRefs.Get(key)
 		if !ok || ref.URL == "" {
 			return packages.ErrUpstreamNotFound
 		}
