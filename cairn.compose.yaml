@@ -11,7 +11,7 @@ x-cairn:
 
 services:
   lint:
-    image: golang:1.27-bookworm
+    image: golang:1.27-trixie
     working_dir: /src
     volumes:
       - .:/src
@@ -28,7 +28,7 @@ services:
         CGO_ENABLED=0 go build -o /dev/null .
 
   test:
-    image: golang:1.27-bookworm
+    image: golang:1.27-trixie
     working_dir: /src
     volumes:
       - .:/src
