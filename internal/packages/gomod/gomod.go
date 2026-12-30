@@ -462,12 +462,18 @@ func (h *handler) handleList(w http.ResponseWriter, r *http.Request, modEsc stri
 			out = append(out, v)
 		}
 	}
-	if len(out) == 0 {
+	if len(versions) == 0 {
 		if u := packages.MatchUpstream(h.upstreams, modPath); u != nil {
 			h.handleUpstreamList(w, r, u, modPath, modEsc)
 			return
 		}
 		http.NotFound(w, r)
+		return
+	}
+	if len(out) == 0 {
+		// Hosted module exists (only pseudo-versions published); return empty list
+		// instead of falling through to public upstreams.
+		packages.WriteText(w, r, "", "no-cache")
 		return
 	}
 	body := strings.Join(out, "\n") + "\n"
@@ -556,14 +562,22 @@ func (h *handler) handleVersionAsset(w http.ResponseWriter, r *http.Request, mod
 	}
 
 	// 1. Local hosted storage always takes precedence.
-	served, err := h.tryServeVersionAsset(w, r, h.deps.Registry, modPath, repo, version, kind, true)
-	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "gomod: serve local asset", "repo", repo, "version", version, "kind", kind, "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if served {
-		return
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	if !isCached {
+		served, err := h.tryServeVersionAsset(w, r, h.deps.Registry, modPath, repo, version, kind, true)
+		if err != nil {
+			h.deps.Logger.ErrorContext(r.Context(), "gomod: serve local asset", "repo", repo, "version", version, "kind", kind, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		if served {
+			return
+		}
+		// Never fall through to public upstreams when the module has local hosted manifests.
+		if versions, err := h.listVersions(r.Context(), modPath, repo); err == nil && len(versions) > 0 {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
 	// 2. Otherwise check the first matching pull-through upstream.

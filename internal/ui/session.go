@@ -1,13 +1,18 @@
 package ui
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,24 +31,101 @@ type sessionPayload struct {
 }
 
 type sessionManager struct {
-	secret []byte
-	ttl    time.Duration
-	now    func() time.Time
+	secret      []byte
+	ttl         time.Duration
+	externalURL string
+	trustProxy  func(*http.Request) bool
+	now         func() time.Time
 }
 
-func newSessionManager(ttl time.Duration) (*sessionManager, error) {
+func newSessionManager(ttl time.Duration, secret []byte, externalURL string, trustProxy func(*http.Request) bool) (*sessionManager, error) {
 	if ttl <= 0 {
 		ttl = defaultSessionTTL
 	}
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		return nil, err
+	var key []byte
+	if len(secret) > 0 {
+		key = append([]byte(nil), secret...)
+	} else {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return nil, err
+		}
 	}
 	return &sessionManager{
-		secret: secret,
-		ttl:    ttl,
-		now:    time.Now,
+		secret:      key,
+		ttl:         ttl,
+		externalURL: externalURL,
+		trustProxy:  trustProxy,
+		now:         time.Now,
 	}, nil
+}
+
+// LoadSessionSecretFromFile reads a UI session signing secret from path. Raw
+// 32-byte keys are used directly; arbitrary non-empty passphrase files (>= 16
+// bytes after trimming surrounding whitespace) are hashed with SHA-256 to a
+// 32-byte HMAC key.
+func LoadSessionSecretFromFile(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read ui session secret %q: %w", path, err)
+	}
+	if len(raw) == 32 {
+		return raw, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 16 {
+		return nil, fmt.Errorf("ui session secret %q must be at least 16 bytes", path)
+	}
+	sum := sha256.Sum256(trimmed)
+	return sum[:], nil
+}
+
+// LoadOrCreateSessionSecret loads an existing 32-byte UI session key from path
+// or atomically creates and persists a fresh 32-byte key (mode 0600).
+func LoadOrCreateSessionSecret(path string) ([]byte, error) {
+	if key, err := LoadSessionSecretFromFile(path); err == nil {
+		return key, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate ui session secret: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create ui session secret dir: %w", err)
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, key, 0o600); err != nil {
+		return nil, fmt.Errorf("write ui session secret: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("persist ui session secret: %w", err)
+	}
+	return key, nil
+}
+
+func firstForwardedProto(r *http.Request) string {
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if proto == "" {
+		return ""
+	}
+	first, _, _ := strings.Cut(proto, ",")
+	return strings.ToLower(strings.TrimSpace(first))
+}
+
+func (m *sessionManager) isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.externalURL)), "https://") {
+		return true
+	}
+	if m.trustProxy != nil && m.trustProxy(r) && firstForwardedProto(r) == "https" {
+		return true
+	}
+	return false
 }
 
 func (m *sessionManager) sign(payload sessionPayload) (string, error) {
@@ -99,7 +181,7 @@ func (m *sessionManager) setCookie(w http.ResponseWriter, r *http.Request, p aut
 	if err != nil {
 		return err
 	}
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := m.isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    val,
@@ -113,7 +195,7 @@ func (m *sessionManager) setCookie(w http.ResponseWriter, r *http.Request, p aut
 }
 
 func (m *sessionManager) clearCookie(w http.ResponseWriter, r *http.Request) {
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := m.isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -152,14 +234,26 @@ func (m *sessionManager) resolvePrincipal(r *http.Request, a *auth.BasicAuthenti
 }
 
 func safeNextURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.ContainsAny(raw, "\r\n") {
+	if raw == "" {
 		return "/"
 	}
-	if raw == "/_login" || strings.HasPrefix(raw, "/_login?") {
+	for i := range len(raw) {
+		c := raw[i]
+		if c == '\\' || c <= 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
 		return "/"
 	}
-	return raw
+	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return "/"
+	}
+	if u.Path == "/_login" || strings.HasPrefix(u.Path, "/_login/") {
+		return "/"
+	}
+	return u.RequestURI()
 }
 
 var errInvalidCredentials = errors.New("invalid username or password")

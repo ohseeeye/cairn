@@ -358,8 +358,8 @@ func resolveUpstreamFileURL(baseURL *url.URL, rawHref string) (string, map[strin
 	if baseURL != nil {
 		parsed = baseURL.ResolveReference(parsed)
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", nil, fmt.Errorf("unsupported scheme %q", parsed.Scheme)
+	if err := packages.ValidateUpstreamDownloadURL(parsed.String()); err != nil {
+		return "", nil, err
 	}
 	var hashes map[string]string
 	if parsed.Fragment != "" {

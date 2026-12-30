@@ -507,3 +507,111 @@ func TestRubyGemsUpstreamPullThroughAndExclude(t *testing.T) {
 		t.Fatalf("upstream label = %q; want rubygems", got)
 	}
 }
+
+func TestRubyGemsSupplyChainHardening(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/versions":
+			_, _ = w.Write([]byte("created_at: 2026-01-01T00:00:00Z\n---\nrack 3.1.8 abc\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	raw := ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true})
+	labels, err := storage.NewCachedLabelStore(storage.NewOCILabelStore(raw), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosted := storage.NewHostedRegistry(raw, labels)
+	newCache := func(namespace string) (oci.Registry, error) {
+		name, id := storage.ParseUpstreamCacheNamespace(namespace)
+		return storage.NewCacheRegistry(raw, labels, name, id), nil
+	}
+	upstreams, err := packages.OpenUpstreams(rubygems.ModuleName, []config.PackageUpstream{
+		{Name: "rubygems", URL: upstreamSrv.URL, Match: []string{"**"}},
+	}, newCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := packages.NewRouter(packages.Deps{
+		Registry: hosted,
+		Labels:   labels,
+	}, rubygems.NewWithOptions(&rubygems.Options{Upstreams: upstreams}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Newline in dependency name is rejected with 400.
+	badGem := makeTestGem(t, `--- !ruby/object:Gem::Specification
+name: bad-dep
+version: !ruby/object:Gem::Version
+  version: 1.0.0
+platform: ruby
+dependencies:
+- !ruby/object:Gem::Dependency
+  name: "evil\n9.9.9 |checksum:deadbeef"
+  type: :runtime
+  requirement: !ruby/object:Gem::Requirement
+    requirements:
+    - - ">="
+      - !ruby/object:Gem::Version
+        version: "0"
+`, nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/pkg/rubygems/api/v1/gems", bytes.NewReader(badGem)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("newline in dep name = %d; want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Push hosted gem, yank it, and verify re-pushing the same yanked version returns 409 Conflict.
+	goodGem := makeTestGem(t, `--- !ruby/object:Gem::Specification
+name: acme-gem
+version: !ruby/object:Gem::Version
+  version: 1.0.0
+platform: ruby
+`, nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/pkg/rubygems/api/v1/gems", bytes.NewReader(goodGem)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("push acme-gem = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Requesting missing version of hosted gem returns 404 with 0 upstream hits.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/rubygems/gems/acme-gem-9.9.9.gem", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing hosted gem version = %d; want 404", rec.Code)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("hosted gem miss leaked to upstream (%d hits)", upstreamHits.Load())
+	}
+
+	// Hybrid upstream+hosted /versions omits Accept-Ranges and ignores Range header.
+	req := httptest.NewRequest(http.MethodGet, "/pkg/rubygems/versions", nil)
+	req.Header.Set("Range", "bytes=0-10")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hybrid /versions with Range = %d; want 200", rec.Code)
+	}
+	if ar := rec.Header().Get("Accept-Ranges"); ar != "" {
+		t.Fatalf("hybrid /versions Accept-Ranges = %q; want empty", ar)
+	}
+
+	// Yank 1.0.0, then re-pushing 1.0.0 must be rejected with 409 Conflict.
+	yankReq := httptest.NewRequest(http.MethodDelete, "/pkg/rubygems/api/v1/gems/yank?gem_name=acme-gem&version=1.0.0", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, yankReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("yank acme-gem = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/pkg/rubygems/api/v1/gems", bytes.NewReader(goodGem)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("repush yanked gem = %d; want 409", rec.Code)
+	}
+}

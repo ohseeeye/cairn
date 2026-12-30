@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ohseeeye/oci/ociserver"
@@ -441,5 +443,79 @@ func TestLabelBasedPermissionsABAC(t *testing.T) {
 	// Reserved cairn-internal/* repos are always denied.
 	if (Principal{FullAccess: true}).Can("cairn-internal/labels", ActionPull) {
 		t.Fatal("FullAccess principal allowed on cairn-internal/labels")
+	}
+}
+
+type countingVerifier struct {
+	inner Verifier
+	calls atomic.Int32
+}
+
+func (c *countingVerifier) Verify(password string) bool {
+	c.calls.Add(1)
+	return c.inner.Verify(password)
+}
+
+func TestArgon2idParallelAuthCacheAndLengthGuard(t *testing.T) {
+	hash, err := HashArgon2id("hunter2-argon2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewBasicAuthenticator("cairn", []User{
+		{Username: "alice", PasswordHash: hash},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrap alice's verifier so we can assert cache hits after initial verification.
+	cv := &countingVerifier{inner: a.users["alice"].verifier}
+	u := a.users["alice"]
+	u.verifier = cv
+	a.users["alice"] = u
+
+	// Oversized password (>1024 bytes) is rejected immediately without invoking verifier.
+	hugeReq := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	hugeReq.SetBasicAuth("alice", strings.Repeat("A", maxPasswordBytes+1))
+	if _, ok := a.AuthenticateRequest(hugeReq); ok {
+		t.Fatal("expected oversized password to be rejected")
+	}
+	if cv.calls.Load() != 0 {
+		t.Fatalf("oversized password invoked verifier %d times; want 0", cv.calls.Load())
+	}
+
+	// Warm once so cache is populated, then fire 64 parallel requests under -race.
+	warmReq := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	warmReq.SetBasicAuth("alice", "hunter2-argon2")
+	if p, ok := a.AuthenticateRequest(warmReq); !ok || p.Username != "alice" {
+		t.Fatalf("initial argon2id auth failed: (%+v, %v)", p, ok)
+	}
+	if cv.calls.Load() != 1 {
+		t.Fatalf("initial verify calls = %d; want 1", cv.calls.Load())
+	}
+
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+			req.SetBasicAuth("alice", "hunter2-argon2")
+			p, ok := a.AuthenticateRequest(req)
+			if !ok || p.Username != "alice" {
+				t.Errorf("parallel auth failed: (%+v, %v)", p, ok)
+			}
+		}()
+	}
+	wg.Wait()
+	if cv.calls.Load() != 1 {
+		t.Fatalf("expected 64 parallel cached requests to call Argon2id verifier only once, got %d", cv.calls.Load())
+	}
+
+	// Wrong password must NOT hit cache and must fail.
+	badReq := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	badReq.SetBasicAuth("alice", "wrong-pass")
+	if _, ok := a.AuthenticateRequest(badReq); ok {
+		t.Fatal("wrong password succeeded")
 	}
 }

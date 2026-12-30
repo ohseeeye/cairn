@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -350,8 +351,15 @@ func AuthorizeRepo(
 }
 
 // ExternalBaseURL resolves the externally visible scheme://host for generating
-// self-referential package URLs behind a reverse proxy.
+// self-referential package URLs behind a reverse proxy. X-Forwarded-Proto and
+// X-Forwarded-Host are only honored when r originates from a loopback peer.
 func ExternalBaseURL(r *http.Request, configured string) string {
+	return ExternalBaseURLForProxy(r, configured, nil)
+}
+
+// ExternalBaseURLForProxy behaves like [ExternalBaseURL] and additionally
+// honors X-Forwarded-Proto and X-Forwarded-Host when trustProxy(r) returns true.
+func ExternalBaseURLForProxy(r *http.Request, configured string, trustProxy func(*http.Request) bool) string {
 	if configured != "" {
 		return strings.TrimRight(configured, "/")
 	}
@@ -359,19 +367,56 @@ func ExternalBaseURL(r *http.Request, configured string) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-		first, _, _ := strings.Cut(proto, ",")
-		first = strings.TrimSpace(first)
-		if first == "http" || first == "https" {
-			scheme = first
+	trusted := isLoopbackRemoteAddr(r.RemoteAddr) || (trustProxy != nil && trustProxy(r))
+	if trusted {
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			first, _, _ := strings.Cut(proto, ",")
+			first = strings.ToLower(strings.TrimSpace(first))
+			if first == "http" || first == "https" {
+				scheme = first
+			}
 		}
 	}
-	host := r.Host
-	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
-		first, _, _ := strings.Cut(fwdHost, ",")
-		if first = strings.TrimSpace(first); first != "" {
-			host = first
+	host := ""
+	if trusted {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+			first, _, _ := strings.Cut(fwdHost, ",")
+			first = strings.TrimSpace(first)
+			if isValidForwardedHost(first) {
+				host = first
+			}
 		}
+	}
+	if host == "" && isValidForwardedHost(r.Host) {
+		host = r.Host
 	}
 	return scheme + "://" + host
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return false
+	}
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().Unmap().IsLoopback()
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(remoteAddr, "]"), "[")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func isValidForwardedHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := range len(host) {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' {
+			return false
+		}
+	}
+	return true
 }

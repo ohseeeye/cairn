@@ -178,6 +178,8 @@ func (s *Service) UploadPackWithOptions(ctx context.Context, ociRepo string, pro
 	return s.uploadPackV1(ctx, ociRepo, stateless, r, w)
 }
 
+const maxProtocolItems = 16_384
+
 func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bool, r io.Reader, w io.Writer, opts *UploadPackOptions) error {
 	for {
 		var cmd string
@@ -210,6 +212,9 @@ func (s *Service) uploadPackV2(ctx context.Context, ociRepo string, stateless bo
 					}
 					// Ignore client capabilities such as agent=... / object-format=sha1.
 				} else {
+					if len(args) >= maxProtocolItems {
+						return fmt.Errorf("too many protocol v2 arguments (limit %d)", maxProtocolItems)
+					}
 					args = append(args, line)
 				}
 			}
@@ -382,18 +387,27 @@ func (s *Service) handleV2Fetch(ctx context.Context, ociRepo string, args []stri
 	for _, arg := range args {
 		switch {
 		case strings.HasPrefix(arg, "want "):
+			if len(wants) >= maxProtocolItems {
+				return fmt.Errorf("too many want lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "want ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid want OID %q", hexOID)
 			}
 			wants = append(wants, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "have "):
+			if len(haves) >= maxProtocolItems {
+				return fmt.Errorf("too many have lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "have ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid have OID %q", hexOID)
 			}
 			haves = append(haves, plumbing.NewHash(hexOID))
 		case strings.HasPrefix(arg, "shallow "):
+			if len(clientShallows) >= maxProtocolItems {
+				return fmt.Errorf("too many shallow lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(arg, "shallow ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid shallow OID %q", hexOID)
@@ -514,6 +528,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 		line := strings.TrimSuffix(string(data), "\n")
 		switch {
 		case strings.HasPrefix(line, "want "):
+			if len(wants) >= maxProtocolItems {
+				return fmt.Errorf("too many want lines (limit %d)", maxProtocolItems)
+			}
 			rest := strings.TrimPrefix(line, "want ")
 			parts := strings.Fields(rest)
 			if len(parts) == 0 || !isValidSHA1Hex(parts[0]) {
@@ -524,6 +541,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 				caps[c] = true
 			}
 		case strings.HasPrefix(line, "shallow "):
+			if len(clientShallows) >= maxProtocolItems {
+				return fmt.Errorf("too many shallow lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimPrefix(line, "shallow ")
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid shallow OID %q", hexOID)
@@ -612,6 +632,9 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 			break
 		}
 		if rest, ok := strings.CutPrefix(line, "have "); ok {
+			if len(haves) >= maxProtocolItems {
+				return fmt.Errorf("too many have lines (limit %d)", maxProtocolItems)
+			}
 			hexOID := strings.TrimSpace(rest)
 			if !isValidSHA1Hex(hexOID) {
 				return fmt.Errorf("invalid have OID %q", hexOID)
@@ -694,7 +717,7 @@ type refResult struct {
 // to OCI storage, verifying object connectivity, atomically updating _refs via
 // CAS, triggering compaction when the pack threshold is reached, and writing
 // report-status back to the client.
-func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, r io.Reader, w io.Writer) error {
+func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, pusher auth.Principal, r io.Reader, w io.Writer) error {
 	var (
 		cmds []refCommand
 		caps = make(map[string]bool)
@@ -729,6 +752,9 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		}
 		if !isValidSHA1Hex(parts[0]) || !isValidSHA1Hex(parts[1]) {
 			return fmt.Errorf("invalid object ID in receive-pack command %q", line)
+		}
+		if len(cmds) >= maxProtocolItems {
+			return fmt.Errorf("too many receive-pack commands (limit %d)", maxProtocolItems)
 		}
 		cmds = append(cmds, refCommand{
 			OldOID:  parts[0],
@@ -822,30 +848,126 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		return writeReport(err.Error(), failAll(cmds, "missing objects"))
 	}
 
-	// Optional signed-push enforcement: require every pushed branch/tag tip to
-	// carry a verified SSHSIG or OpenPGP signature from a registered Cairn user.
+	// Optional signed-push enforcement: verify every newly pushed commit and
+	// annotated tag using lossless raw object stripping and confirm the signing
+	// principal holds ActionPush on ociRepo.
 	sigErrors := make(map[int]string)
 	if s.RequireSignedPushes {
+		_ = pusher
+		checkSigner := func(info SignatureInfo, kind string) string {
+			if info.Status != SigStatusVerified {
+				reason := kind + " must have a verified signature"
+				if info.Reason != "" {
+					reason += ": " + info.Reason
+				}
+				return reason
+			}
+			if s.KeyStore != nil {
+				sp, ok := s.KeyStore.ResolveSignerPrincipal(info.Signer)
+				if !ok {
+					return fmt.Sprintf("signing user %q is not an active user", info.Signer)
+				}
+				if !sp.Can(ociRepo, auth.ActionPush) {
+					return fmt.Sprintf("signing user %q lacks push permission on %s", info.Signer, displayName)
+				}
+			}
+			return ""
+		}
+
 		for i, c := range cmds {
 			if c.NewOID == zeroOIDHex {
 				continue
 			}
 			h := plumbing.NewHash(c.NewOID)
-			var info SignatureInfo
-			if tag, err := object.GetTag(combinedStore, h); err == nil {
-				info = VerifyTagSignature(ctx, tag, s.KeyStore)
-			} else if commit, err := object.GetCommit(combinedStore, h); err == nil {
-				info = VerifyCommitSignature(ctx, commit, s.KeyStore)
+			var startCommit plumbing.Hash
+			hasStartCommit := false
+
+			if strings.HasPrefix(c.RefName, "refs/heads/") {
+				// Branches MUST point directly to commit objects (reject tags/trees/blobs).
+				if _, err := combinedStore.EncodedObject(plumbing.CommitObject, h); err != nil {
+					sigErrors[i] = "branch ref must target a commit object"
+					continue
+				}
+				startCommit = h
+				hasStartCommit = true
+			} else if tag, err := object.GetTag(combinedStore, h); err == nil {
+				// Annotated tag: verify raw tag signature, then peel to target commit.
+				tagInfo := VerifyTagObjectSignature(ctx, combinedStore, h, s.KeyStore)
+				if msg := checkSigner(tagInfo, "annotated tag"); msg != "" {
+					sigErrors[i] = msg
+					continue
+				}
+				curTag := tag
+				for depth := 0; depth < 16 && curTag != nil; depth++ {
+					if curTag.TargetType == plumbing.CommitObject {
+						startCommit = curTag.Target
+						hasStartCommit = true
+						break
+					}
+					if curTag.TargetType == plumbing.TagObject {
+						nextTag, err := object.GetTag(combinedStore, curTag.Target)
+						if err != nil {
+							sigErrors[i] = "failed to peel nested tag object"
+							break
+						}
+						nextInfo := VerifyTagObjectSignature(ctx, combinedStore, curTag.Target, s.KeyStore)
+						if msg := checkSigner(nextInfo, "nested annotated tag"); msg != "" {
+							sigErrors[i] = msg
+							break
+						}
+						curTag = nextTag
+						continue
+					}
+					break
+				}
+				if sigErrors[i] != "" {
+					continue
+				}
+			} else if _, err := combinedStore.EncodedObject(plumbing.CommitObject, h); err == nil {
+				startCommit = h
+				hasStartCommit = true
 			} else {
 				sigErrors[i] = "pushed object must be a signed commit or annotated tag"
 				continue
 			}
-			if info.Status != SigStatusVerified {
-				reason := "commit must have a verified signature"
-				if info.Reason != "" {
-					reason += ": " + info.Reason
+
+			if !hasStartCommit {
+				continue
+			}
+
+			// Walk every newly pushed commit reachable from startCommit that is
+			// not already present in existingStore (or equal to OldOID).
+			oldHash := plumbing.NewHash(c.OldOID)
+			queue := []plumbing.Hash{startCommit}
+			visited := make(map[plumbing.Hash]struct{})
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				if _, seen := visited[cur]; seen {
+					continue
 				}
-				sigErrors[i] = reason
+				visited[cur] = struct{}{}
+				if c.OldOID != zeroOIDHex && cur == oldHash {
+					continue
+				}
+				if existingStore.HasEncodedObject(cur) == nil {
+					continue
+				}
+				commit, err := object.GetCommit(combinedStore, cur)
+				if err != nil {
+					sigErrors[i] = fmt.Sprintf("invalid commit %s", cur.String()[:8])
+					break
+				}
+				info := VerifyCommitObjectSignature(ctx, combinedStore, cur, s.KeyStore)
+				if msg := checkSigner(info, "commit "+cur.String()[:8]); msg != "" {
+					sigErrors[i] = msg
+					break
+				}
+				for _, parent := range commit.ParentHashes {
+					if _, seen := visited[parent]; !seen {
+						queue = append(queue, parent)
+					}
+				}
 			}
 		}
 	}

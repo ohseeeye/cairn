@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -85,14 +86,32 @@ func LoadSignerFromBytes(data []byte) (*Signer, error) {
 		return nil, fmt.Errorf("parse apt signing key: %w", err)
 	}
 	for _, e := range keyring {
-		if e.PrivateKey != nil {
-			if e.PrivateKey.Encrypted {
-				return nil, errors.New("apt signing key must not be passphrase-encrypted")
-			}
-			return newSignerFromEntity(e)
+		priv, err := resolveSigningPrivateKey(e, time.Now())
+		if err != nil {
+			continue
 		}
+		if priv.Encrypted {
+			return nil, errors.New("apt signing key must not be passphrase-encrypted")
+		}
+		return newSignerFromEntity(e)
 	}
 	return nil, errors.New("apt signing key does not contain a private key")
+}
+
+// resolveSigningPrivateKey selects the active signing private key for entity,
+// matching OpenPGP signing-subkey preference (preferring a valid [S] subkey
+// when present, e.g. when the primary key is certify-only [C]).
+func resolveSigningPrivateKey(entity *openpgp.Entity, now time.Time) (*packet.PrivateKey, error) {
+	if entity == nil {
+		return nil, errors.New("nil openpgp entity")
+	}
+	if sk, ok := entity.SigningKey(now); ok && sk.PrivateKey != nil {
+		return sk.PrivateKey, nil
+	}
+	if entity.PrivateKey != nil {
+		return entity.PrivateKey, nil
+	}
+	return nil, errors.New("openpgp entity has no private signing key")
 }
 
 // LoadSignerFromFile reads an OpenPGP private key from path.
@@ -193,12 +212,18 @@ func (s *Signer) Fingerprint() string {
 // SignRelease signs a Debian Release file, producing both InRelease
 // (clearsigned) and Release.gpg (detached ASCII-armored signature) using SHA-256.
 func (s *Signer) SignRelease(release []byte) (inRelease []byte, releaseGPG []byte, err error) {
+	now := time.Now()
 	cfg := &packet.Config{
 		DefaultHash: crypto.SHA256,
+		Time:        func() time.Time { return now },
+	}
+	privKey, err := resolveSigningPrivateKey(s.entity, now)
+	if err != nil {
+		return nil, nil, fmt.Errorf("select signing key: %w", err)
 	}
 
 	var clearBuf bytes.Buffer
-	cw, err := clearsign.Encode(&clearBuf, s.entity.PrivateKey, cfg)
+	cw, err := clearsign.Encode(&clearBuf, privKey, cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("clearsign Release: %w", err)
 	}

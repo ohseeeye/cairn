@@ -677,6 +677,8 @@ func (h *handler) handleSparseIndex(w http.ResponseWriter, r *http.Request, idxR
 		return
 	}
 
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	// 1. Local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -684,18 +686,23 @@ func (h *handler) handleSparseIndex(w http.ResponseWriter, r *http.Request, idxR
 		writeCargoError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	if idx != nil && len(idx.Versions) > 0 && strings.EqualFold(idx.Name, crateRaw) {
-		var buf bytes.Buffer
-		for _, v := range idx.Versions {
-			line, err := json.Marshal(v.Entry)
-			if err != nil {
-				writeCargoError(w, http.StatusInternalServerError, "internal server error")
-				return
+	if idx != nil && !isCached {
+		if len(idx.Versions) > 0 && strings.EqualFold(idx.Name, crateRaw) {
+			var buf bytes.Buffer
+			for _, v := range idx.Versions {
+				line, err := json.Marshal(v.Entry)
+				if err != nil {
+					writeCargoError(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+				buf.Write(line)
+				buf.WriteByte('\n')
 			}
-			buf.Write(line)
-			buf.WriteByte('\n')
+			writeSparseIndexBody(w, r, buf.Bytes())
+			return
 		}
-		writeSparseIndexBody(w, r, buf.Bytes())
+		// Never fall through to public upstreams for a hosted crate (even on hyphen/underscore mismatch).
+		writeCargoError(w, http.StatusNotFound, "crate not found")
 		return
 	}
 
@@ -731,6 +738,8 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 		return
 	}
 
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	// 1. Check local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -738,7 +747,7 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 		writeCargoError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	if idx != nil {
+	if idx != nil && !isCached {
 		for _, v := range idx.Versions {
 			if v.Entry.Vers == version && v.Digest != "" {
 				h.serveCrateBlob(w, r, h.deps.Registry, repo, oci.Descriptor{
@@ -749,6 +758,9 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 				return
 			}
 		}
+		// Never fall through to public upstreams for a hosted crate.
+		writeCargoError(w, http.StatusNotFound, "crate version not found")
+		return
 	}
 
 	// 2. Fall through to first matching upstream pull-through cache.

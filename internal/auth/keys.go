@@ -32,6 +32,9 @@ type KeyStore interface {
 	LookupSSHSigner(ctx context.Context, pub ssh.PublicKey) (string, bool)
 	// PGPKeyRing returns all trusted OpenPGP public keys and their owners.
 	PGPKeyRing(ctx context.Context) []OwnedPGPKey
+	// ResolveSignerPrincipal resolves username to an active, permission-scoped
+	// Principal (returning false if the user has been removed from auth config).
+	ResolveSignerPrincipal(username string) (Principal, bool)
 }
 
 // ParseSingleSSHKey parses a single OpenSSH authorized_keys line and returns
@@ -158,7 +161,8 @@ func (s *StorageKeyStore) AuthenticateSSHKey(ctx context.Context, pub ssh.Public
 	return s.resolveUser(owner)
 }
 
-// LookupSSHSigner returns the username owning pub, if registered in storage.
+// LookupSSHSigner returns the username owning pub, if registered in storage
+// and still belonging to an active user in auth configuration.
 func (s *StorageKeyStore) LookupSSHSigner(ctx context.Context, pub ssh.PublicKey) (string, bool) {
 	if s == nil || pub == nil {
 		return "", false
@@ -168,23 +172,45 @@ func (s *StorageKeyStore) LookupSSHSigner(ctx context.Context, pub ssh.PublicKey
 	s.mu.RLock()
 	owner, ok := s.sshOwner[fp]
 	s.mu.RUnlock()
-	return owner, ok
+	if !ok {
+		return "", false
+	}
+	if _, active := s.resolveUser(owner); !active {
+		return "", false
+	}
+	return owner, true
 }
 
-// PGPKeyRing returns all stored trusted OpenPGP public keys and their owners.
+// PGPKeyRing returns all stored trusted OpenPGP public keys whose owners are
+// still active users in auth configuration.
 func (s *StorageKeyStore) PGPKeyRing(ctx context.Context) []OwnedPGPKey {
 	if s == nil {
 		return nil
 	}
 	s.ensureLoaded(ctx)
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.pgpKeys) == 0 {
+	raw := make([]OwnedPGPKey, len(s.pgpKeys))
+	copy(raw, s.pgpKeys)
+	s.mu.RUnlock()
+	if len(raw) == 0 {
 		return nil
 	}
-	out := make([]OwnedPGPKey, len(s.pgpKeys))
-	copy(out, s.pgpKeys)
+	out := make([]OwnedPGPKey, 0, len(raw))
+	for _, k := range raw {
+		if _, active := s.resolveUser(k.Owner); !active {
+			continue
+		}
+		out = append(out, k)
+	}
 	return out
+}
+
+// ResolveSignerPrincipal maps username to its active Principal.
+func (s *StorageKeyStore) ResolveSignerPrincipal(username string) (Principal, bool) {
+	if s == nil || username == "" {
+		return Principal{}, false
+	}
+	return s.resolveUser(username)
 }
 
 // ListKeys returns keys owned by username (or all keys when username is "").

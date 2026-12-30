@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -18,7 +21,70 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const defaultRealm = "cairn"
+const (
+	defaultRealm        = "cairn"
+	credCacheTTL        = 60 * time.Second
+	credCacheMaxEntries = 4096
+)
+
+type credCacheEntry struct {
+	principal Principal
+	expiresAt time.Time
+}
+
+type credCache struct {
+	mu      sync.Mutex
+	entries map[[32]byte]credCacheEntry
+}
+
+func credCacheKey(kind, username, secret string) [32]byte {
+	return sha256.Sum256([]byte(kind + "\x00" + username + "\x00" + secret))
+}
+
+func (c *credCache) get(key [32]byte) (Principal, bool) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return Principal{}, false
+	}
+	entry, ok := c.entries[key]
+	if !ok {
+		return Principal{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(c.entries, key)
+		return Principal{}, false
+	}
+	return entry.principal, true
+}
+
+func (c *credCache) put(key [32]byte, p Principal) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[[32]byte]credCacheEntry)
+	}
+	if len(c.entries) >= credCacheMaxEntries {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= credCacheMaxEntries {
+			// Evict one arbitrary entry to maintain strict upper bound.
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	c.entries[key] = credCacheEntry{
+		principal: p,
+		expiresAt: now.Add(credCacheTTL),
+	}
+}
 
 // Principal identifies an authenticated (or anonymous) caller attached to a
 // request context along with its effective repository permissions.
@@ -207,6 +273,7 @@ type BasicAuthenticator struct {
 	anonymous   *Principal
 	dummy       Verifier
 	labelLookup func(repo string) map[string]string
+	credCache   credCache
 }
 
 var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
@@ -457,6 +524,13 @@ func (a *BasicAuthenticator) VerifyCredentials(_ context.Context, username, pass
 // configured Basic users (excluding "__token__"), suitable for ociui login
 // where the session stores a username resolved via [PrincipalForUsername].
 func (a *BasicAuthenticator) VerifyUserCredentials(_ context.Context, username, password string) error {
+	if len(password) > maxPasswordBytes {
+		return oci.ErrUnauthorized
+	}
+	cacheKey := credCacheKey("user", username, password)
+	if _, ok := a.credCache.get(cacheKey); ok {
+		return nil
+	}
 	u, exists := a.users[username]
 	if !exists {
 		_ = a.dummy.Verify(password)
@@ -465,6 +539,11 @@ func (a *BasicAuthenticator) VerifyUserCredentials(_ context.Context, username, 
 	if !u.verifier.Verify(password) {
 		return oci.ErrUnauthorized
 	}
+	a.credCache.put(cacheKey, Principal{
+		Username:    u.username,
+		FullAccess:  u.fullAccess,
+		Permissions: u.permissions,
+	})
 	return nil
 }
 
@@ -522,11 +601,34 @@ func (a *BasicAuthenticator) HasProxy() bool {
 	return a.proxy != nil
 }
 
+// IsTrustedProxy reports whether r originated from a loopback peer or a CIDR
+// listed in auth.proxy.trusted_cidrs.
+func (a *BasicAuthenticator) IsTrustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	remoteIP, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	if remoteIP.IsLoopback() {
+		return true
+	}
+	return a != nil && a.proxy != nil && a.proxy.trusts(remoteIP)
+}
+
 func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {
+	if len(password) > maxPasswordBytes {
+		return Principal{}, false
+	}
 	if username == "__token__" && len(a.tokens) > 0 {
 		if p, ok := a.authenticateToken(password); ok {
 			return p, true
 		}
+	}
+	cacheKey := credCacheKey("basic", username, password)
+	if cached, ok := a.credCache.get(cacheKey); ok {
+		return a.attachLabels(cached), true
 	}
 	u, exists := a.users[username]
 	if !exists {
@@ -536,24 +638,32 @@ func (a *BasicAuthenticator) authenticateBasic(username, password string) (Princ
 	if !u.verifier.Verify(password) {
 		return Principal{}, false
 	}
-	return a.attachLabels(Principal{
+	p := Principal{
 		Username:    u.username,
 		FullAccess:  u.fullAccess,
 		Permissions: u.permissions,
-	}), true
+	}
+	a.credCache.put(cacheKey, p)
+	return a.attachLabels(p), true
 }
 
 func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) {
-	if secret == "" || len(a.tokens) == 0 {
+	if secret == "" || len(secret) > maxPasswordBytes || len(a.tokens) == 0 {
 		return Principal{}, false
+	}
+	cacheKey := credCacheKey("token", "", secret)
+	if cached, ok := a.credCache.get(cacheKey); ok {
+		return a.attachLabels(cached), true
 	}
 	for _, t := range a.tokens {
 		if t.verifier.Verify(secret) {
-			return a.attachLabels(Principal{
+			p := Principal{
 				TokenName:   t.name,
 				FullAccess:  t.fullAccess,
 				Permissions: t.permissions,
-			}), true
+			}
+			a.credCache.put(cacheKey, p)
+			return a.attachLabels(p), true
 		}
 	}
 	return Principal{}, false

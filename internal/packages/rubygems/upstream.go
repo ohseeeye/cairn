@@ -1,7 +1,10 @@
 package rubygems
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/hex"
 	"net/http"
 	"strings"
 
@@ -23,16 +26,68 @@ func (h *handler) primaryUpstream() *packages.Upstream {
 	return h.upstreams[0]
 }
 
-func (h *handler) handleUpstreamInfo(w http.ResponseWriter, r *http.Request, u *packages.Upstream, gemName string) {
+func gemChecksumKey(upstreamName, gemName, fullVer string) string {
+	return upstreamName + "\x00" + strings.ToLower(gemName) + "\x00" + fullVer
+}
+
+func (h *handler) fetchUpstreamInfoBytes(ctx context.Context, u *packages.Upstream, gemName string) ([]byte, error) {
 	key := u.Name + "\x00info\x00" + gemName
-	raw, err := h.metaCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
-		return fetchUpstreamBytes(ctx, u, u.URL+"/info/"+gemName, maxIndexBytes)
+	raw, err := h.metaCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
+		return fetchUpstreamBytes(fetchCtx, u, u.URL+"/info/"+gemName, maxIndexBytes)
 	})
+	if err != nil {
+		return nil, err
+	}
+	h.recordInfoChecksums(u.Name, gemName, raw)
+	return raw, nil
+}
+
+func (h *handler) recordInfoChecksums(upstreamName, gemName string, raw []byte) {
+	captured := make(map[string]string)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || line == "---" {
+			continue
+		}
+		fullVer, rest, ok := strings.Cut(line, " ")
+		if !ok || fullVer == "" {
+			continue
+		}
+		_, reqs, ok := strings.Cut(rest, "|")
+		if !ok {
+			continue
+		}
+		for _, part := range strings.Split(reqs, ",") {
+			if cksum, ok := strings.CutPrefix(strings.TrimSpace(part), "checksum:"); ok {
+				cksum = strings.ToLower(strings.TrimSpace(cksum))
+				if len(cksum) == 64 {
+					if _, err := hex.DecodeString(cksum); err == nil {
+						captured[gemChecksumKey(upstreamName, gemName, fullVer)] = cksum
+					}
+				}
+			}
+		}
+	}
+	if len(captured) > 0 {
+		h.cksumMu.Lock()
+		if h.checksums == nil {
+			h.checksums = make(map[string]string)
+		}
+		for k, v := range captured {
+			h.checksums[k] = v
+		}
+		h.cksumMu.Unlock()
+	}
+}
+
+func (h *handler) handleUpstreamInfo(w http.ResponseWriter, r *http.Request, u *packages.Upstream, gemName string) {
+	raw, err := h.fetchUpstreamInfoBytes(r.Context(), u, gemName)
 	if err != nil {
 		h.writeUpstreamError(w, r, u.Name, "info", gemName, err)
 		return
 	}
-	writeCompactIndexResponse(w, r, raw)
+	writeCompactIndexResponse(w, r, raw, true)
 }
 
 func (h *handler) handleUpstreamVersions(w http.ResponseWriter, r *http.Request, u *packages.Upstream, localAppend string) {
@@ -44,6 +99,7 @@ func (h *handler) handleUpstreamVersions(w http.ResponseWriter, r *http.Request,
 		h.writeUpstreamError(w, r, u.Name, "versions", "/versions", err)
 		return
 	}
+	allowRange := localAppend == ""
 	if localAppend != "" {
 		merged := make([]byte, 0, len(raw)+len(localAppend)+1)
 		merged = append(merged, raw...)
@@ -53,7 +109,7 @@ func (h *handler) handleUpstreamVersions(w http.ResponseWriter, r *http.Request,
 		merged = append(merged, localAppend...)
 		raw = merged
 	}
-	writeCompactIndexResponse(w, r, raw)
+	writeCompactIndexResponse(w, r, raw, allowRange)
 }
 
 func (h *handler) handleUpstreamPassthrough(w http.ResponseWriter, r *http.Request, u *packages.Upstream, relPath, contentType string) {
@@ -86,10 +142,23 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 		if existing, ok := findCachedGemLayer(ctx, u.Cache, repo, fullVer); ok {
 			return existing, nil
 		}
+		ckKey := gemChecksumKey(u.Name, gemName, fullVer)
+		h.cksumMu.RLock()
+		wantSHA256 := h.checksums[ckKey]
+		h.cksumMu.RUnlock()
+		if wantSHA256 == "" {
+			if _, err := h.fetchUpstreamInfoBytes(ctx, u, gemName); err == nil {
+				h.cksumMu.RLock()
+				wantSHA256 = h.checksums[ckKey]
+				h.cksumMu.RUnlock()
+			}
+		}
+
 		streamed, err := packages.StreamUpstreamBlob(ctx, u, u.URL+"/gems/"+filename, repo, packages.StreamOptions{
-			MaxBytes:    maxGemBytes,
-			MediaType:   MediaTypeGem,
-			RejectEmpty: true,
+			MaxBytes:       maxGemBytes,
+			MediaType:      MediaTypeGem,
+			RejectEmpty:    true,
+			ExpectedSHA256: wantSHA256,
 		})
 		if err != nil {
 			return oci.Descriptor{}, err

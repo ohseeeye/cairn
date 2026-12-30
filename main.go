@@ -115,21 +115,22 @@ type serveFlags struct {
 }
 
 type runtimeSettings struct {
-	Storage         string // "sqlite", "memory", or "s3"
-	DataDir         string
-	S3              *config.ResolvedS3Config
-	ShutdownTimeout time.Duration
-	ExternalURL     string
-	UIEnabled       bool
-	UIAllowManage   bool
-	UISessionTTL    time.Duration
-	HTTPListen      string
-	SSHListen       string
-	SSHHostKeyFile  string
-	SSHExternalURL  string
-	GCEnabled       bool
-	GCInterval      time.Duration
-	GCGracePeriod   time.Duration
+	Storage             string // "sqlite", "memory", or "s3"
+	DataDir             string
+	S3                  *config.ResolvedS3Config
+	ShutdownTimeout     time.Duration
+	ExternalURL         string
+	UIEnabled           bool
+	UIAllowManage       bool
+	UISessionTTL        time.Duration
+	UISessionSecretFile string
+	HTTPListen          string
+	SSHListen           string
+	SSHHostKeyFile      string
+	SSHExternalURL      string
+	GCEnabled           bool
+	GCInterval          time.Duration
+	GCGracePeriod       time.Duration
 }
 
 func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bool, error) {
@@ -218,6 +219,9 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 	rt.UIEnabled, rt.UIAllowManage, rt.UISessionTTL, err = cfg.UI.Resolve(flags.uiEnabled, visited["ui"], flags.uiAllowManage, visited["ui-allow-manage"])
 	if err != nil {
 		return runtimeSettings{}, err
+	}
+	if cfg.UI != nil {
+		rt.UISessionSecretFile = cfg.UI.SessionSecretFile
 	}
 
 	rt.HTTPListen = config.DefaultHTTPListen
@@ -651,6 +655,19 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 	}, nil
 }
 
+func resolveUISessionSecret(rt runtimeSettings) ([]byte, error) {
+	if rt.UISessionSecretFile != "" {
+		return ui.LoadSessionSecretFromFile(rt.UISessionSecretFile)
+	}
+	if rt.Storage == "sqlite" && rt.DataDir != "" {
+		return ui.LoadOrCreateSessionSecret(filepath.Join(rt.DataDir, "ui_session.key"))
+	}
+	if rt.Storage == "s3" {
+		slog.Warn("ui.session_secret_file is unset with S3 storage; generating ephemeral per-instance UI session secret")
+	}
+	return nil, nil
+}
+
 func buildUIHandler(
 	cfg config.Config,
 	rt runtimeSettings,
@@ -664,6 +681,14 @@ func buildUIHandler(
 	gcRunner *storage.GCRunner,
 	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
+	sessionSecret, err := resolveUISessionSecret(rt)
+	if err != nil {
+		return nil, fmt.Errorf("ui.session_secret: %w", err)
+	}
+	var gitCfg *config.GitConfig
+	if cfg.Packages != nil {
+		gitCfg = cfg.Packages.Git
+	}
 	return ui.New(ui.Options{
 		Registry:       registry,
 		Catalog:        catalog,
@@ -676,7 +701,9 @@ func buildUIHandler(
 		GCRunner:       gcRunner,
 		MirrorRunner:   mirrorRunner,
 		AllowManage:    rt.UIAllowManage,
+		GitEnabled:     gitCfg.IsEnabled(),
 		SessionTTL:     rt.UISessionTTL,
+		SessionSecret:  sessionSecret,
 		ExternalURL:    rt.ExternalURL,
 		SSHListen:      rt.SSHListen,
 		SSHExternalURL: rt.SSHExternalURL,

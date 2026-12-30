@@ -55,9 +55,13 @@ func (h *handler) fetchUpstreamService(ctx context.Context, u *packages.Upstream
 			}
 			switch {
 			case strings.HasPrefix(res.Type, "PackageBaseAddress") && svc.PackageBaseAddress == "":
-				svc.PackageBaseAddress = strings.TrimRight(res.ID, "/")
+				if err := packages.ValidateUpstreamDownloadURL(res.ID); err == nil {
+					svc.PackageBaseAddress = strings.TrimRight(res.ID, "/")
+				}
 			case strings.HasPrefix(res.Type, "RegistrationsBaseUrl") && svc.RegistrationsBaseURL == "":
-				svc.RegistrationsBaseURL = strings.TrimRight(res.ID, "/")
+				if err := packages.ValidateUpstreamDownloadURL(res.ID); err == nil {
+					svc.RegistrationsBaseURL = strings.TrimRight(res.ID, "/")
+				}
 			}
 		}
 		if svc.PackageBaseAddress == "" {
@@ -227,7 +231,7 @@ func (h *handler) fillPackageFromUpstream(ctx context.Context, u *packages.Upstr
 	return err
 }
 
-func (h *handler) handleUpstreamRegistration(w http.ResponseWriter, r *http.Request, u *packages.Upstream, lowerID, fileRaw string) {
+func (h *handler) handleUpstreamRegistration(w http.ResponseWriter, r *http.Request, u *packages.Upstream, lowerID string, segs []string) {
 	svc, err := h.fetchUpstreamService(r.Context(), u)
 	if err != nil {
 		h.writeUpstreamError(w, r, u.Name, "registration-service", lowerID, err)
@@ -237,10 +241,15 @@ func (h *handler) handleUpstreamRegistration(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
-	targetURL := fmt.Sprintf("%s/%s/%s", svc.RegistrationsBaseURL, url.PathEscape(lowerID), fileRaw)
+	escapedSegs := make([]string, len(segs))
+	for i, seg := range segs {
+		escapedSegs[i] = url.PathEscape(seg)
+	}
+	escapedTail := strings.Join(escapedSegs, "/")
+	targetURL := fmt.Sprintf("%s/%s/%s", svc.RegistrationsBaseURL, url.PathEscape(lowerID), escapedTail)
 	raw, err := fetchUpstreamBytes(r.Context(), u, targetURL, maxIndexBytes)
 	if err != nil {
-		h.writeUpstreamError(w, r, u.Name, "registration", lowerID+"/"+fileRaw, err)
+		h.writeUpstreamError(w, r, u.Name, "registration", lowerID+"/"+strings.Join(segs, "/"), err)
 		return
 	}
 

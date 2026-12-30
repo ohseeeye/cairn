@@ -100,7 +100,7 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:        deps,
 		upstreams:   m.upstreams,
-		tarballURLs: make(map[string]string),
+		tarballURLs: make(map[string]upstreamTarballRef),
 	}
 }
 
@@ -205,13 +205,18 @@ type indexedVersionEntry struct {
 	Integrity string         `json:"integrity"`
 }
 
+type upstreamTarballRef struct {
+	URL  string
+	SHA1 string
+}
+
 type handler struct {
 	deps        packages.Deps
 	upstreams   []*packages.Upstream
 	indexCache  packages.TTLCache[string, []byte]
 	fillFlight  packages.Singleflight[string, struct{}]
 	tarballMu   sync.RWMutex
-	tarballURLs map[string]string // upstreamName+"\x00"+pkgName+"\x00"+filename -> upstream tarball URL
+	tarballURLs map[string]upstreamTarballRef // upstreamName+"\x00"+pkgName+"\x00"+filename -> upstream tarball ref
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -375,6 +380,20 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request, pkgName 
 
 		shasum := att.Blob.SHA1
 		integrity := "sha512-" + base64.StdEncoding.EncodeToString(att.Blob.SHA512)
+		if existingDist, ok := meta["dist"].(map[string]any); ok {
+			if clientShasum, ok := existingDist["shasum"].(string); ok && strings.TrimSpace(clientShasum) != "" {
+				if !strings.EqualFold(strings.TrimSpace(clientShasum), shasum) {
+					writeNPMError(w, http.StatusBadRequest, fmt.Sprintf("tarball shasum mismatch for version %s", version))
+					return
+				}
+			}
+			if clientIntegrity, ok := existingDist["integrity"].(string); ok && strings.TrimSpace(clientIntegrity) != "" {
+				if !verifyNPMIntegrity(clientIntegrity, att.Blob) {
+					writeNPMError(w, http.StatusBadRequest, fmt.Sprintf("tarball integrity mismatch for version %s", version))
+					return
+				}
+			}
+		}
 		tarDesc := att.Blob.Descriptor
 		tarDesc.Annotations = map[string]string{
 			"org.opencontainers.image.title": tarballName,
@@ -653,6 +672,8 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 		return
 	}
 
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	// 1. Check local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -660,7 +681,7 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 		writeNPMError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	if idx != nil {
+	if idx != nil && !isCached {
 		for _, entry := range idx.Versions {
 			if entry.Tarball == filename && entry.Digest != "" {
 				h.serveTarballBlob(w, r, h.deps.Registry, repo, oci.Descriptor{
@@ -671,6 +692,9 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 				return
 			}
 		}
+		// Never fall through to public upstreams for a hosted package (prevents dependency confusion).
+		writeNPMError(w, http.StatusNotFound, "tarball not found")
+		return
 	}
 
 	// 2. Fall through to first matching upstream pull-through cache.
@@ -903,4 +927,29 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"total":   total,
 		"time":    time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+// verifyNPMIntegrity checks a client-supplied Subresource Integrity string
+// (space-separated tokens such as "sha512-<b64>" or "sha1-<b64>") against the
+// streamed tarball hashes. At least one recognized token must match.
+func verifyNPMIntegrity(sri string, blob packages.StreamedBlob) bool {
+	tokens := strings.Fields(sri)
+	if len(tokens) == 0 {
+		return true
+	}
+	wantSHA512 := "sha512-" + base64.StdEncoding.EncodeToString(blob.SHA512)
+	var wantSHA256 string
+	if raw, err := hex.DecodeString(blob.SHA256); err == nil {
+		wantSHA256 = "sha256-" + base64.StdEncoding.EncodeToString(raw)
+	}
+	var wantSHA1 string
+	if raw, err := hex.DecodeString(blob.SHA1); err == nil {
+		wantSHA1 = "sha1-" + base64.StdEncoding.EncodeToString(raw)
+	}
+	for _, tok := range tokens {
+		if tok == wantSHA512 || (wantSHA256 != "" && tok == wantSHA256) || (wantSHA1 != "" && tok == wantSHA1) {
+			return true
+		}
+	}
+	return false
 }

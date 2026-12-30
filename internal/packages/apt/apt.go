@@ -677,17 +677,32 @@ func (h *handler) handleDebDelete(w http.ResponseWriter, r *http.Request, dist, 
 		return
 	}
 
-	_ = h.updatePackageIndex(r.Context(), pkgRepo, pkgName, func(idx *PackageIndex) error {
+	stillReferenced := false
+	if err := h.updatePackageIndex(r.Context(), pkgRepo, pkgName, func(idx *PackageIndex) error {
 		next := make([]PackageBinaryEntry, 0, len(idx.Binaries))
+		stillReferenced = false
 		for _, b := range idx.Binaries {
 			if b.Dist == dist && b.Component == comp && b.Version == version && b.Architecture == arch {
 				continue
+			}
+			if b.Version == version && b.Architecture == arch {
+				stillReferenced = true
 			}
 			next = append(next, b)
 		}
 		idx.Binaries = next
 		return nil
-	})
+	}); err != nil {
+		h.deps.Logger.ErrorContext(r.Context(), "apt: update package index on deb delete", "repo", pkgRepo, "error", err)
+		http.Error(w, "failed to update package index: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !stillReferenced {
+		tag := EncodeAPTTag(version + "-" + arch)
+		if err := h.deps.Registry.DeleteTag(r.Context(), pkgRepo, tag); err != nil && !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) {
+			h.deps.Logger.WarnContext(r.Context(), "apt: delete orphaned deb version tag", "repo", pkgRepo, "tag", tag, "error", err)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1200,17 +1215,32 @@ func (h *handler) handleSourceDelete(w http.ResponseWriter, r *http.Request, dis
 		return
 	}
 
-	_ = h.updatePackageIndex(r.Context(), pkgRepo, sourceName, func(idx *PackageIndex) error {
+	stillReferenced := false
+	if err := h.updatePackageIndex(r.Context(), pkgRepo, sourceName, func(idx *PackageIndex) error {
 		next := make([]PackageSourceEntry, 0, len(idx.Sources))
+		stillReferenced = false
 		for _, s := range idx.Sources {
 			if s.Dist == dist && s.Component == comp && s.Version == version {
 				continue
+			}
+			if s.Version == version {
+				stillReferenced = true
 			}
 			next = append(next, s)
 		}
 		idx.Sources = next
 		return nil
-	})
+	}); err != nil {
+		h.deps.Logger.ErrorContext(r.Context(), "apt: update package index on source delete", "repo", pkgRepo, "error", err)
+		http.Error(w, "failed to update package index: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !stillReferenced {
+		tag := EncodeAPTTag(version + "-source")
+		if err := h.deps.Registry.DeleteTag(r.Context(), pkgRepo, tag); err != nil && !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) {
+			h.deps.Logger.WarnContext(r.Context(), "apt: delete orphaned source version tag", "repo", pkgRepo, "tag", tag, "error", err)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -3,13 +3,13 @@ package ui
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"html"
 	"html/template"
 	"io"
+	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -38,6 +38,8 @@ const (
 	commitsPerPage      = 30
 	maxCompareCommits   = 100
 	maxBaseAncestorWalk = 4096
+	maxGitArchiveFiles  = 50_000
+	maxGitArchiveBytes  = 512 << 20 // 512 MiB uncompressed archive cap
 )
 
 type gitRefOption struct {
@@ -274,11 +276,16 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 
 	// Create new Git repository form/action: /git/-/new
 	if rest == "-/new" {
+		if !h.opts.GitEnabled {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			h.renderGitNewRepo(w, r, p, http.StatusOK, "", "main", false, "")
 		case http.MethodPost:
 			h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 				h.handleGitNewRepoSubmit(w, r, p)
 			})).ServeHTTP(w, r)
 		default:
@@ -302,6 +309,7 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 			return
 		}
 		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 			h.handleGitManagePost(w, r, p, ociRepo, displayName, actionPath)
 		})).ServeHTTP(w, r)
 		return
@@ -688,7 +696,7 @@ func formatSSHCloneURL(sshExternalURL, sshListen, httpBaseURL, displayName strin
 	return fmt.Sprintf("ssh://git@%s:%s/%s.git", host, port, displayName)
 }
 
-func (h *handler) commitSummaryFrom(r *http.Request, c *object.Commit, basePath string) gitCommitSummary {
+func (h *handler) commitSummaryFrom(r *http.Request, objStore *gitpkg.ObjectStore, c *object.Commit, basePath string) gitCommitSummary {
 	msg := strings.TrimSpace(c.Message)
 	subject, body, _ := strings.Cut(msg, "\n")
 	body = strings.TrimSpace(body)
@@ -697,7 +705,12 @@ func (h *handler) commitSummaryFrom(r *http.Request, c *object.Commit, basePath 
 		parents = append(parents, ph.String())
 	}
 	hashStr := c.Hash.String()
-	sig := gitpkg.VerifyCommitSignature(r.Context(), c, h.opts.KeyStore)
+	var sig gitpkg.SignatureInfo
+	if objStore != nil {
+		sig = gitpkg.VerifyCommitObjectSignature(r.Context(), objStore, c.Hash, h.opts.KeyStore)
+	} else {
+		sig = gitpkg.VerifyCommitSignature(r.Context(), c, h.opts.KeyStore)
+	}
 	return gitCommitSummary{
 		Hash:       hashStr,
 		ShortHash:  hashStr[:min(8, len(hashStr))],
@@ -845,7 +858,7 @@ func (h *handler) renderGitTree(
 		}
 	}
 
-	headSum := h.commitSummaryFrom(r, commit, header.BasePath)
+	headSum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
 	base := h.baseData(r, p, displayName, "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
@@ -1005,27 +1018,31 @@ func (h *handler) serveGitRaw(
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 
-	ext := strings.ToLower(path.Ext(subPath))
-	ct := ""
-	switch ext {
-	case ".svg":
-		ct = "image/svg+xml"
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif":
-		ct = mime.TypeByExtension(ext)
-	case ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs":
-		ct = "text/plain; charset=utf-8"
-	default:
-		ct = "text/plain; charset=utf-8"
-	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", safeRawContentType(subPath))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
 	_, _ = io.Copy(w, br)
+}
+
+// safeRawContentType maps a raw repository or archive file path to a safe
+// Content-Type: only inline image types are served as images; HTML, JS, XML,
+// and all other content are forced to text/plain; charset=utf-8 to prevent
+// stored XSS on Cairn's origin.
+func safeRawContentType(filename string) string {
+	ext := strings.ToLower(path.Ext(filename))
+	switch ext {
+	case ".svg":
+		return "image/svg+xml"
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif":
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			return ct
+		}
+		return "application/octet-stream"
+	default:
+		return "text/plain; charset=utf-8"
+	}
 }
 
 func (h *handler) renderGitCommits(
@@ -1064,7 +1081,7 @@ func (h *handler) renderGitCommits(
 			nextHash = cur.Hash.String()
 			break
 		}
-		commits = append(commits, h.commitSummaryFrom(r, cur, header.BasePath))
+		commits = append(commits, h.commitSummaryFrom(r, objStore, cur, header.BasePath))
 		if len(cur.ParentHashes) == 0 {
 			break
 		}
@@ -1129,7 +1146,7 @@ func (h *handler) renderGitCommitDetail(
 	}
 
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
-	sum := h.commitSummaryFrom(r, commit, header.BasePath)
+	sum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
 	data := gitCommitDetailPageData{
 		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
 		Repo:         header,
@@ -1270,7 +1287,7 @@ func (h *handler) collectCompareCommits(r *http.Request, objStore *gitpkg.Object
 	})
 	out := make([]gitCommitSummary, 0, len(rawCommits))
 	for _, c := range rawCommits {
-		out = append(out, h.commitSummaryFrom(r, c, basePath))
+		out = append(out, h.commitSummaryFrom(r, objStore, c, basePath))
 	}
 	return out, trimmed
 }
@@ -1597,7 +1614,7 @@ func (h *handler) renderGitRefs(
 			row.TarGzURL = header.BasePath + "/-/archive/" + esc + ".tar.gz"
 			row.ZipURL = header.BasePath + "/-/archive/" + esc + ".zip"
 			if tagObj, err := object.GetTag(objStore, plumbing.NewHash(oidHex)); err == nil {
-				sig := gitpkg.VerifyTagSignature(r.Context(), tagObj, h.opts.KeyStore)
+				sig := gitpkg.VerifyTagObjectSignature(r.Context(), objStore, tagObj.Hash, h.opts.KeyStore)
 				row.SigStatus = string(sig.Status)
 				row.SigFormat = sig.Format
 				row.SigSigner = sig.Signer
@@ -1648,17 +1665,25 @@ func (h *handler) serveGitArchive(
 	}
 
 	repoBase := path.Base(displayName)
-	safeRef := strings.NewReplacer("/", "-", "\\", "-", " ", "_").Replace(ref)
+	safeRef := strings.NewReplacer("/", "-", "\\", "-", " ", "_", "\r", "", "\n", "").Replace(ref)
 	prefix := repoBase + "-" + safeRef
 	filename := prefix + "." + format
 	modTime := commit.Author.When.UTC()
 	if modTime.IsZero() {
 		modTime = time.Unix(0, 0).UTC()
 	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disposition == "" {
+		disposition = `attachment; filename="archive.` + format + `"`
+	}
+
+	var fileCount int
+	var totalBytes int64
+	ctx := r.Context()
 
 	if format == "tar.gz" {
 		w.Header().Set("Content-Type", "application/gzip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", disposition)
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
 			return
@@ -1666,8 +1691,35 @@ func (h *handler) serveGitArchive(
 		gw := gzip.NewWriter(w)
 		tw := tar.NewWriter(gw)
 		_ = tree.Files().ForEach(func(f *object.File) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if f.Mode == filemode.Submodule {
 				return nil
+			}
+			fileCount++
+			if fileCount > maxGitArchiveFiles {
+				return errors.New("git archive file count limit exceeded")
+			}
+			if f.Mode == filemode.Symlink {
+				target, err := f.Contents()
+				if err != nil {
+					return err
+				}
+				totalBytes += int64(len(target))
+				if totalBytes > maxGitArchiveBytes {
+					return errors.New("git archive size limit exceeded")
+				}
+				return tw.WriteHeader(&tar.Header{
+					Name:     prefix + "/" + f.Name,
+					Typeflag: tar.TypeSymlink,
+					Linkname: target,
+					Mode:     0o777,
+					ModTime:  modTime,
+				})
+			}
+			if f.Size < 0 || totalBytes+f.Size > maxGitArchiveBytes {
+				return errors.New("git archive size limit exceeded")
 			}
 			hdr := &tar.Header{
 				Name:    prefix + "/" + f.Name,
@@ -1678,14 +1730,6 @@ func (h *handler) serveGitArchive(
 			if f.Mode == filemode.Executable {
 				hdr.Mode = 0o755
 			}
-			if f.Mode == filemode.Symlink {
-				if target, err := f.Contents(); err == nil {
-					hdr.Typeflag = tar.TypeSymlink
-					hdr.Linkname = target
-					hdr.Size = 0
-					return tw.WriteHeader(hdr)
-				}
-			}
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
@@ -1693,8 +1737,9 @@ func (h *handler) serveGitArchive(
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(tw, fr)
+			n, copyErr := io.Copy(tw, io.LimitReader(fr, f.Size))
 			_ = fr.Close()
+			totalBytes += n
 			return copyErr
 		})
 		_ = tw.Close()
@@ -1702,17 +1747,49 @@ func (h *handler) serveGitArchive(
 		return
 	}
 
-	// Stream ZIP archive.
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	// Stream ZIP archive directly to the HTTP response without buffering in memory.
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", disposition)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	zw := zip.NewWriter(w)
 	_ = tree.Files().ForEach(func(f *object.File) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if f.Mode == filemode.Submodule {
 			return nil
+		}
+		fileCount++
+		if fileCount > maxGitArchiveFiles {
+			return errors.New("git archive file count limit exceeded")
 		}
 		fh := &zip.FileHeader{
 			Name:     prefix + "/" + f.Name,
 			Method:   zip.Deflate,
 			Modified: modTime,
+		}
+		if f.Mode == filemode.Symlink {
+			target, err := f.Contents()
+			if err != nil {
+				return err
+			}
+			totalBytes += int64(len(target))
+			if totalBytes > maxGitArchiveBytes {
+				return errors.New("git archive size limit exceeded")
+			}
+			fh.SetMode(fs.ModeSymlink | 0o777)
+			fw, err := zw.CreateHeader(fh)
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(fw, target)
+			return err
+		}
+		if f.Size < 0 || totalBytes+f.Size > maxGitArchiveBytes {
+			return errors.New("git archive size limit exceeded")
 		}
 		if f.Mode == filemode.Executable {
 			fh.SetMode(0o755)
@@ -1727,20 +1804,10 @@ func (h *handler) serveGitArchive(
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(fw, fr)
+		n, copyErr := io.Copy(fw, io.LimitReader(fr, f.Size))
 		_ = fr.Close()
+		totalBytes += n
 		return copyErr
 	})
-	if err := zw.Close(); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, "failed to create zip archive", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(buf.Bytes())
+	_ = zw.Close()
 }

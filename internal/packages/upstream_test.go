@@ -266,3 +266,59 @@ func TestStalledUpstreamBodyUnblocksSingleflight(t *testing.T) {
 		t.Fatalf("got %q; want recovered-payload", string(got))
 	}
 }
+
+func TestUpstreamSSRFGuard(t *testing.T) {
+	// Local loopback server acting as a target that a public upstream must NOT reach.
+	localSecret := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("internal-secret"))
+	}))
+	defer localSecret.Close()
+
+	// 1. Public-IP upstream (allowPrivate=false) blocks loopback, private, and IMDS/link-local.
+	pubUpstreams, err := OpenUpstreams("npm", []config.PackageUpstream{
+		{
+			Name: "public-reg",
+			URL:  "https://93.184.216.34",
+		},
+	}, func(string) (oci.Registry, error) { return ocimem.New(), nil })
+	if err != nil {
+		t.Fatalf("OpenUpstreams(public): %v", err)
+	}
+	pubU := pubUpstreams[0]
+
+	for _, target := range []string{
+		localSecret.URL + "/secret.tgz",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:127.0.0.1]/secret",
+		"file:///etc/passwd",
+		"ftp://example.com/pkg.tgz",
+	} {
+		_, err := FetchUpstreamBytes(t.Context(), pubU, target, 1<<20, "")
+		if !errors.Is(err, ErrUpstreamSSRFBlocked) {
+			t.Fatalf("FetchUpstreamBytes(%q) err = %v; want ErrUpstreamSSRFBlocked", target, err)
+		}
+		if IsNetworkError(err) {
+			t.Fatalf("SSRF block for %q must not be classified as retryable network error", target)
+		}
+	}
+
+	// 2. Local httptest upstream (127.0.0.1 -> 127.0.0.1) still succeeds, while IMDS remains blocked.
+	localUpstreams, err := OpenUpstreams("npm", []config.PackageUpstream{
+		{
+			Name: "local-reg",
+			URL:  localSecret.URL,
+		},
+	}, func(string) (oci.Registry, error) { return ocimem.New(), nil })
+	if err != nil {
+		t.Fatalf("OpenUpstreams(local): %v", err)
+	}
+	localU := localUpstreams[0]
+	got, err := FetchUpstreamBytes(t.Context(), localU, localSecret.URL+"/pkg.tgz", 1<<20, "")
+	if err != nil || string(got) != "internal-secret" {
+		t.Fatalf("local-to-local fetch = (%q, %v); want (internal-secret, nil)", string(got), err)
+	}
+	_, err = FetchUpstreamBytes(t.Context(), localU, "http://169.254.169.254/latest/meta-data/", 1<<20, "")
+	if !errors.Is(err, ErrUpstreamSSRFBlocked) {
+		t.Fatalf("IMDS must remain blocked even when allowPrivate=true; got %v", err)
+	}
+}

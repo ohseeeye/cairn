@@ -127,8 +127,19 @@ func TestExternalBaseURL(t *testing.T) {
 	}
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "pkg.example.com")
+	// Untrusted remote IP (default httptest 192.0.2.1:1234) must not poison ExternalBaseURL.
+	if got := ExternalBaseURL(req, ""); got != "http://internal:5000" {
+		t.Fatalf("untrusted forwarded URL = %q; want http://internal:5000", got)
+	}
+	// Loopback proxy peer is trusted.
+	req.RemoteAddr = "127.0.0.1:4242"
 	if got := ExternalBaseURL(req, ""); got != "https://pkg.example.com" {
 		t.Fatalf("forwarded URL = %q", got)
+	}
+	// Invalid X-Forwarded-Host with path/credentials is rejected.
+	req.Header.Set("X-Forwarded-Host", "evil.example/inject@host")
+	if got := ExternalBaseURL(req, ""); got != "https://internal:5000" {
+		t.Fatalf("malformed forwarded host = %q; want https://internal:5000", got)
 	}
 	tlsReq := httptest.NewRequest(http.MethodGet, "https://direct.example.com/pkg/go/x", nil)
 	tlsReq.TLS = &tls.ConnectionState{}

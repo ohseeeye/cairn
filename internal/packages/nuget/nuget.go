@@ -734,13 +734,19 @@ func (h *handler) routeFlatContainer(w http.ResponseWriter, r *http.Request, res
 }
 
 func (h *handler) handleFlatVersions(w http.ResponseWriter, r *http.Request, lowerID, repo string) {
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "nuget: load local index", "repo", repo, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if idx != nil && len(idx.Versions) > 0 {
+	if idx != nil && !isCached {
+		if len(idx.Versions) == 0 {
+			http.NotFound(w, r)
+			return
+		}
 		versions := make([]string, 0, len(idx.Versions))
 		for _, v := range idx.Versions {
 			versions = append(versions, v.LowerVersion)
@@ -757,13 +763,15 @@ func (h *handler) handleFlatVersions(w http.ResponseWriter, r *http.Request, low
 }
 
 func (h *handler) handleFlatArtifact(w http.ResponseWriter, r *http.Request, lowerID, repo, lowerVer string, isNuspec bool) {
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "nuget: load local index for artifact", "repo", repo, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if idx != nil {
+	if idx != nil && !isCached {
 		for _, v := range idx.Versions {
 			if v.LowerVersion == lowerVer {
 				if isNuspec && v.NuspecDigest != "" {
@@ -784,6 +792,9 @@ func (h *handler) handleFlatArtifact(w http.ResponseWriter, r *http.Request, low
 				}
 			}
 		}
+		// Never fall through to public upstreams for a hosted package.
+		http.NotFound(w, r)
+		return
 	}
 
 	if u := matchUpstreamNuGet(h.upstreams, lowerID); u != nil {
@@ -810,8 +821,8 @@ func (h *handler) serveBlob(w http.ResponseWriter, r *http.Request, reg oci.Regi
 }
 
 func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest string) {
-	idRaw, fileRaw, ok := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
-	if !ok || idRaw == "" || fileRaw == "" || strings.Contains(fileRaw, "/") {
+	idRaw, tailRaw, ok := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
+	if !ok || idRaw == "" || tailRaw == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -825,9 +836,30 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	rawSegs := strings.Split(tailRaw, "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, rawSeg := range rawSegs {
+		seg, err := url.PathUnescape(rawSeg)
+		if err != nil || !isValidRegistrationSegment(seg) {
+			http.Error(w, "invalid registration path", http.StatusBadRequest)
+			return
+		}
+		segs = append(segs, seg)
+	}
+	// Allow either <leaf>.json (1 segment) or page/<lower>/<upper>.json (3 segments).
+	validShape := (len(segs) == 1 && strings.HasSuffix(segs[0], ".json") && len(segs[0]) > len(".json")) ||
+		(len(segs) == 3 && segs[0] == "page" && strings.HasSuffix(segs[2], ".json") && len(segs[2]) > len(".json"))
+	if !validShape {
+		http.NotFound(w, r)
+		return
+	}
+
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
+
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -835,17 +867,22 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if idx == nil || len(idx.Versions) == 0 {
+	if idx == nil || isCached {
 		if u := matchUpstreamNuGet(h.upstreams, lowerID); u != nil {
-			h.handleUpstreamRegistration(w, r, u, lowerID, fileRaw)
+			h.handleUpstreamRegistration(w, r, u, lowerID, segs)
 			return
 		}
 		http.NotFound(w, r)
 		return
 	}
+	if len(idx.Versions) == 0 || len(segs) != 1 {
+		http.NotFound(w, r)
+		return
+	}
 
+	fileName := segs[0]
 	base := packages.ExternalBaseURL(r, h.deps.ExternalURL) + h.deps.MountPrefix
-	if fileRaw == "index.json" {
+	if fileName == "index.json" {
 		items := make([]map[string]any, 0, len(idx.Versions))
 		for _, v := range idx.Versions {
 			items = append(items, buildRegistrationLeafItem(base, lowerID, v))
@@ -872,12 +909,7 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 		return
 	}
 
-	if verRaw, ok := strings.CutSuffix(fileRaw, ".json"); ok && verRaw != "" {
-		ver, err := url.PathUnescape(verRaw)
-		if err != nil {
-			http.Error(w, "invalid version", http.StatusBadRequest)
-			return
-		}
+	if ver, ok := strings.CutSuffix(fileName, ".json"); ok && ver != "" {
 		lowerVer := strings.ToLower(ver)
 		for _, v := range idx.Versions {
 			if v.LowerVersion == lowerVer {
@@ -896,6 +928,19 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 	}
 
 	http.NotFound(w, r)
+}
+
+func isValidRegistrationSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	for i := range len(seg) {
+		c := seg[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	return true
 }
 
 func nupkgPublicURL(base, lowerID, lowerVer string) string {

@@ -288,7 +288,11 @@ func computeMergePlan(
 	}
 
 	var baseCommit *object.Commit
-	if bases, mbErr := targetCommit.MergeBase(sourceCommit); mbErr == nil && len(bases) > 0 {
+	bases, mbErr := targetCommit.MergeBase(sourceCommit)
+	if mbErr != nil {
+		return nil, nil, nil, MergeCheck{}, fmt.Errorf("compute merge base: %w", mbErr)
+	}
+	if len(bases) > 0 {
 		baseCommit = bases[0]
 		check.MergeBaseSHA = baseCommit.Hash.String()
 	}

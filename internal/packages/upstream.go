@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,6 +22,10 @@ import (
 // ErrUpstreamNotFound indicates an authoritative 404 or 410 response from an
 // upstream package registry.
 var ErrUpstreamNotFound = errors.New("upstream package not found")
+
+// ErrUpstreamSSRFBlocked indicates an upstream URL or resolved IP address was
+// rejected by the SSRF network guard.
+var ErrUpstreamSSRFBlocked = errors.New("upstream address blocked by SSRF policy")
 
 // UpstreamStatusError records an unexpected HTTP status returned by an upstream
 // package registry.
@@ -41,7 +46,7 @@ func IsNetworkError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrUpstreamNotFound) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrUpstreamNotFound) || errors.Is(err, ErrUpstreamSSRFBlocked) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var statusErr *UpstreamStatusError
@@ -209,8 +214,7 @@ func OpenUpstreams(ecosystem string, cfgs []config.PackageUpstream, newCache con
 		if err != nil {
 			return nil, fmt.Errorf("packages.%s upstream %s: open cache: %w", ecosystem, u.Name, err)
 		}
-		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-		baseTransport.ResponseHeaderTimeout = 30 * time.Second
+		baseTransport := NewSafeUpstreamTransport(u.AllowPrivateNetworks || upstreamURLAllowsPrivate(u.URL))
 		var rt http.RoundTripper = baseTransport
 		if password != "" || token != "" {
 			var host string
@@ -232,11 +236,150 @@ func OpenUpstreams(ecosystem string, cfgs []config.PackageUpstream, newCache con
 			Exclude:         append([]string(nil), u.Exclude...),
 			IndexTTL:        ttl,
 			FallbackOnError: u.FallbackOnError,
-			Client:          &http.Client{Transport: rt},
-			Cache:           cache,
+			Client: &http.Client{
+				Transport:     rt,
+				CheckRedirect: upstreamCheckRedirect,
+			},
+			Cache: cache,
 		})
 	}
 	return out, nil
+}
+
+// ValidateUpstreamDownloadURL verifies that rawURL is an absolute http or https
+// URL with a non-empty hostname and no ASCII control characters.
+func ValidateUpstreamDownloadURL(rawURL string) error {
+	if rawURL == "" {
+		return fmt.Errorf("%w: empty upstream URL", ErrUpstreamSSRFBlocked)
+	}
+	for i := range len(rawURL) {
+		if rawURL[i] < 0x20 || rawURL[i] == 0x7f {
+			return fmt.Errorf("%w: upstream URL contains control character", ErrUpstreamSSRFBlocked)
+		}
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("%w: invalid upstream URL: %v", ErrUpstreamSSRFBlocked, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("%w: unsupported scheme %q", ErrUpstreamSSRFBlocked, parsed.Scheme)
+	}
+	if parsed.Hostname() == "" {
+		return fmt.Errorf("%w: upstream URL missing hostname", ErrUpstreamSSRFBlocked)
+	}
+	return nil
+}
+
+func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return ValidateUpstreamDownloadURL(req.URL.String())
+}
+
+// NewSafeUpstreamTransport returns an *http.Transport whose DialContext
+// validates every resolved IP address against SSRF policies and dials the
+// verified IP literal directly to prevent DNS rebinding.
+func NewSafeUpstreamTransport(allowPrivate bool) *http.Transport {
+	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	// Disable ambient HTTP(S)_PROXY forwarding so target host IP validation
+	// in DialContext cannot be bypassed via a local/internal proxy.
+	baseTransport.Proxy = nil
+	baseTransport.ResponseHeaderTimeout = 30 * time.Second
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		var addrs []netip.Addr
+		if ip, err := netip.ParseAddr(host); err == nil {
+			addrs = []netip.Addr{ip.Unmap()}
+		} else {
+			resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(resolved) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+			}
+			addrs = make([]netip.Addr, 0, len(resolved))
+			for _, ip := range resolved {
+				addrs = append(addrs, ip.Unmap())
+			}
+		}
+		for _, ip := range addrs {
+			if isBlockedUpstreamIP(ip, allowPrivate) {
+				return nil, fmt.Errorf("%w: %s resolved to blocked IP %s", ErrUpstreamSSRFBlocked, host, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range addrs {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+	return baseTransport
+}
+
+func isBlockedUpstreamIP(ip netip.Addr, allowPrivate bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if !allowPrivate && (ip.IsLoopback() || ip.IsPrivate()) {
+		return true
+	}
+	return false
+}
+
+// upstreamURLAllowsPrivate reports whether the configured upstream base URL
+// explicitly targets a loopback or private address (for example internal
+// corporate registries or local test servers). Link-local/IMDS addresses are
+// never treated as allowed.
+func upstreamURLAllowsPrivate(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if isBlockedUpstreamIP(ip, true) {
+			return false
+		}
+		return ip.IsLoopback() || ip.IsPrivate()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(addrs) == 0 {
+		return false
+	}
+	hasPrivate := false
+	for _, ip := range addrs {
+		ip = ip.Unmap()
+		if isBlockedUpstreamIP(ip, true) {
+			return false
+		}
+		if ip.IsLoopback() || ip.IsPrivate() {
+			hasPrivate = true
+		}
+	}
+	return hasPrivate
 }
 
 // Singleflight deduplicates concurrent work for the same key. Each caller can

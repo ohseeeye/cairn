@@ -206,6 +206,21 @@ type parsedPath struct {
 	rawRel       string // full original relative path
 }
 
+var mavenSegmentRE = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+
+func hasInvalidMavenChars(rel string) bool {
+	trimmed := strings.TrimPrefix(rel, "/")
+	if trimmed == "" {
+		return false
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(trimmed, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." || !mavenSegmentRE.MatchString(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseMavenPath(rel string, allowVersionDir bool) (parsedPath, bool) {
 	rel = strings.TrimPrefix(rel, "/")
 	if rel == "" || strings.HasSuffix(rel, "/") {
@@ -213,7 +228,7 @@ func parseMavenPath(rel string, allowVersionDir bool) (parsedPath, bool) {
 	}
 	parts := strings.Split(rel, "/")
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || !mavenSegmentRE.MatchString(seg) {
 			return parsedPath{}, false
 		}
 	}
@@ -330,6 +345,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		if hasInvalidMavenChars(rel) {
+			http.Error(w, "invalid maven path", http.StatusBadRequest)
+			return
+		}
 		pp, ok := parseMavenPath(rel, false)
 		if !ok {
 			http.NotFound(w, r)
@@ -346,6 +365,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handlePut(w, r, pp)
 
 	case http.MethodDelete:
+		if hasInvalidMavenChars(rel) {
+			http.Error(w, "invalid maven path", http.StatusBadRequest)
+			return
+		}
 		h.handleDelete(w, r, rel)
 
 	default:
@@ -536,14 +559,28 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request, pp parsedPat
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 
+	var hostedIdx *PackageIndex
+	if !isCached {
+		idx, _, err := h.readIndex(r.Context(), repo)
+		if err == nil {
+			hostedIdx = idx
+		} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) {
+			h.deps.Logger.ErrorContext(r.Context(), "maven: load local index", "repo", repo, "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+	}
+
 	switch pp.kind {
 	case kindArtifactMetadata:
-		if !isCached {
-			if idx, _, err := h.readIndex(r.Context(), repo); err == nil && len(idx.Versions) > 0 {
-				xmlBytes := buildArtifactMetadataXML(idx)
+		if hostedIdx != nil {
+			if len(hostedIdx.Versions) > 0 {
+				xmlBytes := buildArtifactMetadataXML(hostedIdx)
 				writeBytesOrChecksum(w, r, xmlBytes, "application/xml; charset=utf-8", pp.checksumAlgo, "no-cache")
 				return
 			}
+			http.NotFound(w, r)
+			return
 		}
 		if u := h.matchUpstream(pp.groupID, pp.artifactID); u != nil {
 			h.handleUpstreamMetadata(w, r, u, pp)
@@ -552,14 +589,14 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request, pp parsedPat
 		http.NotFound(w, r)
 
 	case kindSnapshotMetadata:
-		if !isCached {
-			if idx, _, err := h.readIndex(r.Context(), repo); err == nil {
-				if v := findVersion(idx, pp.version); v != nil && len(v.Files) > 0 {
-					xmlBytes := buildSnapshotMetadataXML(idx, v)
-					writeBytesOrChecksum(w, r, xmlBytes, "application/xml; charset=utf-8", pp.checksumAlgo, "no-cache")
-					return
-				}
+		if hostedIdx != nil {
+			if v := findVersion(hostedIdx, pp.version); v != nil && len(v.Files) > 0 {
+				xmlBytes := buildSnapshotMetadataXML(hostedIdx, v)
+				writeBytesOrChecksum(w, r, xmlBytes, "application/xml; charset=utf-8", pp.checksumAlgo, "no-cache")
+				return
 			}
+			http.NotFound(w, r)
+			return
 		}
 		if u := h.matchUpstream(pp.groupID, pp.artifactID); u != nil {
 			h.handleUpstreamMetadata(w, r, u, pp)
@@ -568,23 +605,24 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request, pp parsedPat
 		http.NotFound(w, r)
 
 	case kindArtifactFile:
-		if !isCached {
-			if idx, _, err := h.readIndex(r.Context(), repo); err == nil {
-				if fe, ok := findFile(idx, pp.version, pp.filename); ok {
-					if pp.checksumAlgo != "" {
-						sum := checksumForEntry(fe, pp.checksumAlgo)
-						writeText(w, r, sum, "public, max-age=31536000, immutable")
-						return
-					}
-					if served, err := serveBlobFile(w, r, h.deps.Registry, repo, oci.Descriptor{Digest: fe.Digest, Size: fe.Size}, pp.filename, !strings.HasSuffix(pp.version, "-SNAPSHOT")); err != nil {
-						h.deps.Logger.ErrorContext(r.Context(), "maven: serve hosted artifact", "repo", repo, "file", pp.filename, "error", err)
-						http.Error(w, "internal server error", http.StatusInternalServerError)
-						return
-					} else if served {
-						return
-					}
+		if hostedIdx != nil {
+			if fe, ok := findFile(hostedIdx, pp.version, pp.filename); ok {
+				if pp.checksumAlgo != "" {
+					sum := checksumForEntry(fe, pp.checksumAlgo)
+					writeText(w, r, sum, "public, max-age=31536000, immutable")
+					return
+				}
+				if served, err := serveBlobFile(w, r, h.deps.Registry, repo, oci.Descriptor{Digest: fe.Digest, Size: fe.Size}, pp.filename, !strings.HasSuffix(pp.version, "-SNAPSHOT")); err != nil {
+					h.deps.Logger.ErrorContext(r.Context(), "maven: serve hosted artifact", "repo", repo, "file", pp.filename, "error", err)
+					http.Error(w, "internal server error", http.StatusInternalServerError)
+					return
+				} else if served {
+					return
 				}
 			}
+			// Never fall through to public upstreams for a hosted Maven coordinate.
+			http.NotFound(w, r)
+			return
 		}
 		if u := h.matchUpstream(pp.groupID, pp.artifactID); u != nil {
 			h.handleUpstreamFile(w, r, u, repo, pp)

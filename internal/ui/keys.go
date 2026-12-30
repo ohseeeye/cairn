@@ -139,6 +139,7 @@ func (h *handler) handleAddKey(w http.ResponseWriter, r *http.Request, p auth.Pr
 		http.Error(w, "management actions are disabled", http.StatusForbidden)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -188,6 +189,7 @@ func (h *handler) handleDeleteKey(w http.ResponseWriter, r *http.Request, p auth
 		http.Error(w, "management actions are disabled", http.StatusForbidden)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return

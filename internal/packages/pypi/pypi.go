@@ -1030,6 +1030,8 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 		return
 	}
 
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
 	// 1. Check local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -1037,7 +1039,7 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if idx != nil {
+	if idx != nil && !isCached {
 		for _, f := range idx.Files {
 			if f.Filename == filename && f.Digest != "" {
 				h.serveFileBlob(w, r, h.deps.Registry, repo, oci.Descriptor{
@@ -1048,6 +1050,9 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 				return
 			}
 		}
+		// Never fall through to public upstreams for a hosted package (prevents dependency confusion).
+		http.NotFound(w, r)
+		return
 	}
 
 	// 2. Fall through to first matching upstream pull-through cache.

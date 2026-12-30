@@ -113,6 +113,7 @@ func TestNPMHostedEndToEnd(t *testing.T) {
 
 	// GET full packument verifies both versions, dynamic tarball URL, shasum, integrity, and readme.
 	req = httptest.NewRequest(http.MethodGet, "http://cairn.example/pkg/npm/@acme%2Fsdk", nil)
+	req.RemoteAddr = "127.0.0.1:4242"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "pkg.acme.dev")
 	rec = httptest.NewRecorder()
@@ -394,5 +395,124 @@ func TestNPMRepoMappingFallback(t *testing.T) {
 	rs, err := RepoForPackage("@acme/foo._bar")
 	if err != nil || !strings.HasPrefix(rs, "acme/foo-bar-h") || !strings.HasSuffix(rs, "/npm") {
 		t.Fatalf("RepoForPackage(@acme/foo._bar) = (%q, %v)", rs, err)
+	}
+}
+
+func TestNPMDependencyConfusionAndChecksums(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/badsum":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "badsum",
+				"versions": map[string]any{
+					"1.0.0": map[string]any{
+						"name":    "badsum",
+						"version": "1.0.0",
+						"dist": map[string]any{
+							"tarball": "http://" + r.Host + "/badsum/-/badsum-1.0.0.tgz",
+							"shasum":  "0000000000000000000000000000000000000000",
+						},
+					},
+				},
+			})
+		case "/badsum/-/badsum-1.0.0.tgz":
+			_, _ = w.Write([]byte("tampered-tarball-bytes"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	localStore, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = localStore.Close() })
+	cacheStore, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cacheStore.Close() })
+	upstreams, err := packages.OpenUpstreams("npm", []config.PackageUpstream{
+		{Name: "npmjs", URL: upstreamSrv.URL, Match: []string{"**"}},
+	}, func(string) (oci.Registry, error) {
+		return cacheStore, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := packages.NewRouter(packages.Deps{
+		Registry: localStore,
+	}, NewWithOptions(&Options{Upstreams: upstreams}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Hosted publish with mismatched dist.shasum is rejected with 400.
+	badPayload, _ := json.Marshal(map[string]any{
+		"name": "acme-pkg",
+		"versions": map[string]any{
+			"1.0.0": map[string]any{
+				"name":    "acme-pkg",
+				"version": "1.0.0",
+				"dist": map[string]any{
+					"shasum": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+				},
+			},
+		},
+		"_attachments": map[string]any{
+			"acme-pkg-1.0.0.tgz": map[string]any{
+				"data": base64.StdEncoding.EncodeToString([]byte("real-tgz-bytes")),
+			},
+		},
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://cairn.example/pkg/npm/acme-pkg", bytes.NewReader(badPayload)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched shasum publish = %d; want 400", rec.Code)
+	}
+
+	// 2. Publish valid acme-pkg@1.0.0, then request acme-pkg-9.9.9.tgz -> 404 with 0 upstream hits.
+	goodPayload, _ := json.Marshal(map[string]any{
+		"name": "acme-pkg",
+		"versions": map[string]any{
+			"1.0.0": map[string]any{
+				"name":    "acme-pkg",
+				"version": "1.0.0",
+			},
+		},
+		"_attachments": map[string]any{
+			"acme-pkg-1.0.0.tgz": map[string]any{
+				"data": base64.StdEncoding.EncodeToString([]byte("real-tgz-bytes")),
+			},
+		},
+	})
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://cairn.example/pkg/npm/acme-pkg", bytes.NewReader(goodPayload)))
+	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("valid publish = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.example/pkg/npm/acme-pkg/-/acme-pkg-9.9.9.tgz", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing hosted tarball = %d; want 404", rec.Code)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("hosted package version miss leaked to upstream (%d hits)", upstreamHits.Load())
+	}
+
+	// 3. Upstream tarball with mismatched dist.shasum fails with 502.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.example/pkg/npm/badsum", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET badsum packument = %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.example/pkg/npm/badsum/-/badsum-1.0.0.tgz", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("tampered upstream tarball = %d; want 502", rec.Code)
 	}
 }

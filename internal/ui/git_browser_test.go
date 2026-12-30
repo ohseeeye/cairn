@@ -325,6 +325,7 @@ func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
 		Catalog:     reg,
 		Labels:      labels,
 		AllowManage: true,
+		GitEnabled:  true,
 		ExternalURL: "https://cairn.example.com",
 	})
 	if err != nil {
@@ -638,10 +639,15 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 		t.Fatalf("MR #1 missing rendered markdown comment")
 	}
 
-	// 5. Merge MR #1 (merge commit + delete source branch).
+	// 5. Merge MR #1 (merge commit + delete source branch) with matching head_sha.
+	headSHA1 := extractHiddenInput(t, body, "head_sha")
+	if len(headSHA1) != 40 {
+		t.Fatalf("MR #1 merge form missing 40-char hidden head_sha; got %q", headSHA1)
+	}
 	rec = postForm("/git/acme/mrtest/-/mrs/1/merge", url.Values{
 		"method":        {"merge"},
 		"delete_source": {"1"},
+		"head_sha":      {headSHA1},
 	})
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
 		t.Fatalf("POST merge = %d loc=%q", rec.Code, rec.Header().Get("Location"))
@@ -689,5 +695,135 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 	}
 	if rec = get("/git/acme/mrtest/-/mrs/2"); !strings.Contains(rec.Body.String(), "Merge conflict") {
 		t.Fatalf("MR #2 not reopened properly")
+	}
+}
+
+func extractHiddenInput(t *testing.T, htmlBody, name string) string {
+	t.Helper()
+	needle := `name="` + name + `" value="`
+	idx := strings.Index(htmlBody, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := htmlBody[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+func TestGitMergeRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	uiHandler, err := ui.New(ui.Options{
+		Registry:      reg,
+		Catalog:       reg,
+		MergeRequests: reg,
+		AllowManage:   true,
+		GitEnabled:    true,
+		ExternalURL:   "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gitHTTP)
+	defer srv.Close()
+
+	work := t.TempDir()
+	runGitCmd(t, work, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(work, "base.txt"), []byte("base\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "base")
+	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/toctou.git")
+	runGitCmd(t, work, "push", "-u", "origin", "main")
+
+	runGitCmd(t, work, "checkout", "-b", "feature/toctou")
+	writeTestFile(t, filepath.Join(work, "reviewed.txt"), []byte("reviewed\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Reviewed commit")
+	headSHA1 := runGitCmd(t, work, "rev-parse", "HEAD")
+	runGitCmd(t, work, "push", "origin", "feature/toctou")
+
+	postForm := func(h http.Handler, path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cairn.example.com"+path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Open MR #1 at headSHA1.
+	rec := postForm(uiHandler, "/git/acme/toctou/-/mrs/new", url.Values{
+		"source_branch": {"feature/toctou"},
+		"target_branch": {"main"},
+		"title":         {"TOCTOU test MR"},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("create MR = %d", rec.Code)
+	}
+
+	// Attacker pushes unreviewed commit headSHA2 to source branch before reviewer clicks Merge.
+	writeTestFile(t, filepath.Join(work, "backdoor.txt"), []byte("unreviewed\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Unreviewed commit")
+	headSHA2 := runGitCmd(t, work, "rev-parse", "HEAD")
+	runGitCmd(t, work, "push", "origin", "feature/toctou")
+	if headSHA1 == headSHA2 {
+		t.Fatal("expected distinct head SHAs")
+	}
+
+	// Submitting stale form with head_sha=headSHA1 MUST be rejected without merging headSHA2.
+	rec = postForm(uiHandler, "/git/acme/toctou/-/mrs/1/merge", url.Values{
+		"method":   {"merge"},
+		"head_sha": {headSHA1},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("stale head_sha merge = %d loc=%q; want 303 with err=", rec.Code, rec.Header().Get("Location"))
+	}
+	// Verify MR is still open and main does NOT contain backdoor.txt.
+	mr, err := reg.GetMergeRequest(t.Context(), "acme/toctou/git", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mr.State != storage.MRStateOpen {
+		t.Fatalf("MR state = %q; want open after stale head_sha rejection", mr.State)
+	}
+	if mr.HeadSHA != headSHA2 {
+		t.Fatalf("MR HeadSHA = %q; want refreshed %q", mr.HeadSHA, headSHA2)
+	}
+
+	// With RequireSignedPushes=true, non-fast-forward merge methods (merge / squash) are rejected.
+	signedUI, err := ui.New(ui.Options{
+		Registry:      reg,
+		Catalog:       reg,
+		MergeRequests: reg,
+		AllowManage:   true,
+		GitEnabled:    true,
+		ExternalURL:   "https://cairn.example.com",
+		Status:        ui.StatusInfo{RequireSignedPushes: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = postForm(signedUI, "/git/acme/toctou/-/mrs/1/merge", url.Values{
+		"method":   {"merge"},
+		"head_sha": {headSHA2},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("merge commit under require_signed_pushes = %d loc=%q; want 303 with err=", rec.Code, rec.Header().Get("Location"))
+	}
+	mr, _ = reg.GetMergeRequest(t.Context(), "acme/toctou/git", 1)
+	if mr.State != storage.MRStateOpen {
+		t.Fatalf("MR merged despite require_signed_pushes blocking merge commit")
 	}
 }

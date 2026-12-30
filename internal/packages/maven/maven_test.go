@@ -465,14 +465,15 @@ func TestMavenUpstreamPullThroughAndExclude(t *testing.T) {
 		t.Fatalf("jarHits = %d; want 1", jarHits.Load())
 	}
 
+	otherBefore := otherHits.Load()
 	wantJarSHA1 := sha1.Sum(jarBytes)
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/maven/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar.sha1", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != hex.EncodeToString(wantJarSHA1[:]) {
 		t.Fatalf("cached jar .sha1 = %d %q", rec.Code, rec.Body.String())
 	}
-	if otherHits.Load() != 0 {
-		t.Fatalf("expected cached jar .sha1 to avoid upstream; got %d otherHits", otherHits.Load())
+	if otherHits.Load() != otherBefore {
+		t.Fatalf("expected cached jar .sha1 to avoid upstream; got %d extra otherHits", otherHits.Load()-otherBefore)
 	}
 
 	if !labels.IsCached("org.slf4j/slf4j-api/maven") {
@@ -480,5 +481,84 @@ func TestMavenUpstreamPullThroughAndExclude(t *testing.T) {
 	}
 	if got := labels.LookupLabels("org.slf4j/slf4j-api/maven")[storage.LabelUpstream]; got != "central" {
 		t.Fatalf("upstream label = %q; want central", got)
+	}
+}
+
+func TestMavenPathSanitizationHostedIsolationAndChecksum(t *testing.T) {
+	var upstreamHits atomic.Int32
+	jarBytes := makeTestJAR(t, map[string]string{"A.class": "ok"})
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/org/tampered/lib/1.0.0/lib-1.0.0.jar":
+			_, _ = w.Write(jarBytes)
+		case "/org/tampered/lib/1.0.0/lib-1.0.0.jar.sha256":
+			_, _ = w.Write([]byte("0000000000000000000000000000000000000000000000000000000000000000"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	raw := ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true})
+	labels, err := storage.NewCachedLabelStore(storage.NewOCILabelStore(raw), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosted := storage.NewHostedRegistry(raw, labels)
+	newCache := func(namespace string) (oci.Registry, error) {
+		name, id := storage.ParseUpstreamCacheNamespace(namespace)
+		return storage.NewCacheRegistry(raw, labels, name, id), nil
+	}
+	upstreams, err := packages.OpenUpstreams(maven.ModuleName, []config.PackageUpstream{
+		{Name: "central", URL: upstreamSrv.URL, Match: []string{"**"}},
+	}, newCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := packages.NewRouter(packages.Deps{
+		Registry: hosted,
+		Labels:   labels,
+	}, maven.NewWithOptions(&maven.Options{Upstreams: upstreams}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Encoded query/fragment characters (%3F / %23) in version or filename return 400 with 0 upstream hits.
+	for _, badPath := range []string{
+		"/pkg/maven/com/acme/lib/1.0%3Ffoo=bar/lib-1.0.jar",
+		"/pkg/maven/com/acme/lib/1.0.0/lib-1.0.0.jar%23frag",
+		"/pkg/maven/com/acme/lib/1.0.0/bad%25name.jar",
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d; want 400", badPath, rec.Code)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("invalid maven paths hit upstream %d times; want 0", upstreamHits.Load())
+	}
+
+	// 2. Hosted coordinate must never fall through to upstream on version/file miss.
+	putRec := httptest.NewRecorder()
+	router.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "/pkg/maven/com/acme/priv/1.0.0/priv-1.0.0.jar", bytes.NewReader(jarBytes)))
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT hosted jar = %d; want 201", putRec.Code)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/maven/com/acme/priv/9.9.9/priv-9.9.9.jar", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET missing version of hosted coord = %d; want 404", rec.Code)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("hosted coordinate version miss leaked to upstream (%d hits)", upstreamHits.Load())
+	}
+
+	// 3. Upstream checksum mismatch returns 502 and does not serve corrupted bytes.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg/maven/org/tampered/lib/1.0.0/lib-1.0.0.jar", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("tampered upstream jar = %d; want 502", rec.Code)
 	}
 }

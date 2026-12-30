@@ -2,6 +2,7 @@ package git
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,51 @@ import (
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
+
+const maxUploadPackReqBytes = 8 << 20 // 8 MiB post-decompression cap for upload-pack negotiation
+
+var errRequestBodyTooLarge = errors.New("request body exceeds maximum size")
+
+type strictLimitReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (l *strictLimitReader) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, errRequestBodyTooLarge
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+type writeTracker struct {
+	w       http.ResponseWriter
+	wrote   bool
+	headers func()
+}
+
+func (t *writeTracker) Write(p []byte) (int, error) {
+	if !t.wrote {
+		t.wrote = true
+		if t.headers != nil {
+			t.headers()
+		}
+	}
+	return t.w.Write(p)
+}
 
 // MountPrefix is the URL path prefix under which Git Smart HTTP endpoints are
 // served (for example /git/acme/app.git/info/refs).
@@ -194,20 +240,38 @@ func (h *HTTPHandler) handleUploadPack(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	defer closeBody()
+	limitedBody := &strictLimitReader{r: body, remaining: maxUploadPackReqBytes}
 
 	baseURL := packages.ExternalBaseURL(r, h.externalURL)
 	protoVer := parseGitProtocolVersion(r.Header.Get("Git-Protocol"))
-	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
+	tracker := &writeTracker{
+		w: w,
+		headers: func() {
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+		},
+	}
 
 	uploadOpts := &UploadPackOptions{
 		BundleURI: func(b BundleEntry) string {
 			return fmt.Sprintf("%s/git/%s.git/bundle/%s", baseURL, displayName, b.Digest)
 		},
 	}
-	if err := h.service.UploadPackWithOptions(r.Context(), ociRepo, protoVer, true, body, w, uploadOpts); err != nil {
+	if err := h.service.UploadPackWithOptions(r.Context(), ociRepo, protoVer, true, limitedBody, tracker, uploadOpts); err != nil {
 		h.logger.Error("git upload-pack failed", "repo", ociRepo, "proto", protoVer, "error", err)
+		if !tracker.wrote {
+			if errors.Is(err, errRequestBodyTooLarge) {
+				http.Error(w, "upload-pack request exceeds size limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "invalid upload-pack request", http.StatusBadRequest)
+			return
+		}
+		return
+	}
+	if !tracker.wrote {
+		tracker.headers()
 	}
 }
 
@@ -287,7 +351,8 @@ func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if _, ok := packages.Authorize(w, r, h.auth, ociRepo, auth.ActionPush, nil); !ok {
+	principal, ok := packages.Authorize(w, r, h.auth, ociRepo, auth.ActionPush, nil)
+	if !ok {
 		return
 	}
 
@@ -297,12 +362,13 @@ func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer closeBody()
+	limitedBody := &strictLimitReader{r: body, remaining: maxPackBytes + (4 << 20)}
 
 	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	if err := h.service.ReceivePack(r.Context(), ociRepo, displayName, body, w); err != nil {
+	if err := h.service.ReceivePack(r.Context(), ociRepo, displayName, principal, limitedBody, w); err != nil {
 		h.logger.Error("git receive-pack failed", "repo", ociRepo, "error", err)
 	}
 }

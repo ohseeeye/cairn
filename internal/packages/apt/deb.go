@@ -149,7 +149,11 @@ func readControlFromTar(memberName string, r io.Reader) ([]byte, error) {
 		tarStream = xr
 		closeFn = func() {}
 	case "control.tar.zst":
-		zr, err := zstd.NewReader(r)
+		zr, err := zstd.NewReader(r,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxMemory(64<<20),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("open control.tar.zst: %w", err)
 		}

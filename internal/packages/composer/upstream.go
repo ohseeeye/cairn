@@ -66,6 +66,9 @@ func (h *handler) rewriteUpstreamMetadata(upstreamName, pkgName, baseURL string,
 		if origURL == "" {
 			continue
 		}
+		if err := packages.ValidateUpstreamDownloadURL(origURL); err != nil {
+			continue
+		}
 		shasum, _ := dist["shasum"].(string)
 		distType, _ := dist["type"].(string)
 		if distType != "" && distType != "zip" {
