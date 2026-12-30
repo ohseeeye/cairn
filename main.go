@@ -347,6 +347,7 @@ func runServe(args []string, stderr io.Writer) error {
 	if cfg.Packages != nil {
 		gitCfg = cfg.Packages.Git
 	}
+	var gitStore *gitpkg.Store
 	if gitCfg.IsEnabled() {
 		requireSigned := gitCfg != nil && gitCfg.RequireSignedPushes
 		gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
@@ -357,6 +358,7 @@ func runServe(args []string, stderr io.Writer) error {
 			RequireSignedPushes: requireSigned,
 			Logger:              slog.Default(),
 		})
+		gitStore = gitHTTP.Store()
 		srvOpts.GitHandler = gitHTTP
 
 		if rt.SSHListen != "" {
@@ -416,10 +418,16 @@ func runServe(args []string, stderr io.Writer) error {
 		// main exits on failure. In particular, do not close the SQLite pool
 		// underneath handlers still unwinding after a forced shutdown.
 		stop()
+		if gitStore != nil {
+			gitStore.Close()
+		}
 		return err
 	}
 	stop()
 	bgWG.Wait()
+	if gitStore != nil {
+		gitStore.Close()
+	}
 	return st.closeBackends()
 }
 

@@ -1,14 +1,18 @@
 package git
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 )
+
+const maxTagPeelHops = 16
 
 type shallowResult struct {
 	Shallows   []plumbing.Hash
@@ -33,15 +37,7 @@ func collectObjects(
 		clientShallowSet[h] = true
 	}
 
-	// 1. Mark objects reachable from known haves as excluded.
 	excluded := make(map[plumbing.Hash]bool)
-	for _, h := range haves {
-		if err := markReachable(store, h, excluded, clientShallowSet, true); err != nil {
-			return nil, shallowResult{}, err
-		}
-	}
-
-	// 2. Collect reachable objects from wants.
 	collectedSet := make(map[plumbing.Hash]bool)
 	var collected []plumbing.Hash
 	addObj := func(h plumbing.Hash) bool {
@@ -57,6 +53,12 @@ func collectObjects(
 
 	if depth > 0 {
 		// Depth-limited BFS for shallow clones / fetches.
+		for _, h := range haves {
+			if err := markReachable(store, h, excluded, clientShallowSet, true); err != nil {
+				return nil, shallowResult{}, err
+			}
+		}
+
 		type qItem struct {
 			h plumbing.Hash
 			d int
@@ -121,34 +123,16 @@ func collectObjects(
 				sres.Unshallows = append(sres.Unshallows, h)
 			}
 		}
-	} else {
-		// Full reachability walk.
-		visited := make(map[plumbing.Hash]bool)
-		var walkCommit func(h plumbing.Hash) error
-		walkCommit = func(h plumbing.Hash) error {
-			if excluded[h] || visited[h] {
-				return nil
-			}
-			visited[h] = true
-			c, err := object.GetCommit(store, h)
-			if err != nil {
-				return err
-			}
-			addObj(h)
-			if err := walkTree(store, c.TreeHash, excluded, addObj); err != nil {
-				return err
-			}
-			if clientShallowSet[h] {
-				return nil
-			}
-			for _, p := range c.ParentHashes {
-				if err := walkCommit(p); err != nil {
-					return err
-				}
-			}
-			return nil
+	} else if len(haves) > 0 {
+		// Bounded incremental commit-graph painting ordered by committer
+		// timestamp so a 1-commit fetch stops at the have boundary without
+		// walking tens of thousands of historical commits and trees to root.
+		if err := collectIncremental(store, wants, haves, clientShallowSet, excluded, addObj); err != nil {
+			return nil, shallowResult{}, err
 		}
-
+	} else {
+		// Full iterative reachability walk (no haves).
+		var wantCommits []plumbing.Hash
 		for _, w := range wants {
 			obj, err := store.EncodedObject(plumbing.AnyObject, w)
 			if err != nil {
@@ -159,8 +143,34 @@ func collectObjects(
 				return nil, shallowResult{}, err
 			}
 			if !target.IsZero() {
-				if err := walkCommit(target); err != nil {
-					return nil, shallowResult{}, err
+				wantCommits = append(wantCommits, target)
+			}
+		}
+
+		visited := make(map[plumbing.Hash]bool)
+		stack := wantCommits
+		for len(stack) > 0 {
+			h := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if excluded[h] || visited[h] {
+				continue
+			}
+			visited[h] = true
+			c, err := object.GetCommit(store, h)
+			if err != nil {
+				return nil, shallowResult{}, err
+			}
+			addObj(h)
+			if err := walkTree(store, c.TreeHash, excluded, addObj); err != nil {
+				return nil, shallowResult{}, err
+			}
+			if clientShallowSet[h] {
+				continue
+			}
+			for i := len(c.ParentHashes) - 1; i >= 0; i-- {
+				p := c.ParentHashes[i]
+				if !excluded[p] && !visited[p] {
+					stack = append(stack, p)
 				}
 			}
 		}
@@ -186,7 +196,286 @@ func collectObjects(
 	return collected, sres, nil
 }
 
-// collectNonCommitOrPeel handles want objects of any Git type:
+const (
+	paintWant uint8 = 1 << iota
+	paintHave
+	paintPopped
+)
+
+type commitNode struct {
+	hash   plumbing.Hash
+	commit *object.Commit
+	when   int64 // Committer.When.UnixNano()
+	flags  uint8
+	inHeap bool
+}
+
+type commitPQ []*commitNode
+
+func (pq commitPQ) Len() int { return len(pq) }
+func (pq commitPQ) Less(i, j int) bool {
+	if pq[i].when != pq[j].when {
+		return pq[i].when > pq[j].when // max-heap: newest committer timestamp first
+	}
+	return pq[i].hash.String() > pq[j].hash.String()
+}
+func (pq commitPQ) Swap(i, j int) { pq[i], pq[j] = pq[j], pq[i] }
+func (pq *commitPQ) Push(x any)   { *pq = append(*pq, x.(*commitNode)) }
+func (pq *commitPQ) Pop() any {
+	old := *pq
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*pq = old[:n-1]
+	return item
+}
+
+// collectIncremental paints commits from wants vs haves in reverse committer-date
+// order, stopping once all interesting want frontiers have been dominated by
+// haves (plus a 24h clock-slop safety margin). Only trees of boundary have
+// commits are marked excluded, avoiding O(history) tree walks on small fetches.
+func collectIncremental(
+	store storer.EncodedObjectStorer,
+	wants []plumbing.Hash,
+	haves []plumbing.Hash,
+	clientShallowSet map[plumbing.Hash]bool,
+	excluded map[plumbing.Hash]bool,
+	addObj func(plumbing.Hash) bool,
+) error {
+	nodes := make(map[plumbing.Hash]*commitNode)
+	var pq commitPQ
+	interestingInPQ := 0
+	var minWantTime int64
+	hasWantTime := false
+
+	getNode := func(h plumbing.Hash, allowMissing bool) (*commitNode, error) {
+		if n, ok := nodes[h]; ok {
+			return n, nil
+		}
+		c, err := object.GetCommit(store, h)
+		if err != nil {
+			if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		n := &commitNode{
+			hash:   h,
+			commit: c,
+			when:   c.Committer.When.UnixNano(),
+		}
+		nodes[h] = n
+		return n, nil
+	}
+
+	enqueue := func(n *commitNode, flag uint8) {
+		wasInteresting := n.inHeap && (n.flags&paintWant != 0) && (n.flags&paintHave == 0)
+		n.flags |= flag
+		if !n.inHeap && (n.flags&paintPopped == 0) {
+			n.inHeap = true
+			heap.Push(&pq, n)
+		}
+		isInteresting := n.inHeap && (n.flags&paintWant != 0) && (n.flags&paintHave == 0)
+		if !wasInteresting && isInteresting {
+			interestingInPQ++
+		} else if wasInteresting && !isInteresting {
+			interestingInPQ--
+		}
+	}
+
+	// 1. Seed haves (peeling tags, marking non-commit haves directly).
+	var boundaryHaveTrees []plumbing.Hash
+	for _, h := range haves {
+		cur := h
+		for range maxTagPeelHops {
+			obj, err := store.EncodedObject(plumbing.AnyObject, cur)
+			if err != nil {
+				if errors.Is(err, plumbing.ErrObjectNotFound) {
+					cur = plumbing.ZeroHash
+					break
+				}
+				return err
+			}
+			excluded[cur] = true
+			switch obj.Type() {
+			case plumbing.CommitObject:
+				n, err := getNode(cur, true)
+				if err != nil {
+					return err
+				}
+				if n != nil {
+					enqueue(n, paintHave)
+					boundaryHaveTrees = append(boundaryHaveTrees, n.commit.TreeHash)
+				}
+				cur = plumbing.ZeroHash
+			case plumbing.TreeObject:
+				if err := markTree(store, cur, excluded, true); err != nil {
+					return err
+				}
+				cur = plumbing.ZeroHash
+			case plumbing.TagObject:
+				tag, err := object.DecodeTag(store, obj)
+				if err != nil {
+					return err
+				}
+				cur = tag.Target
+			default:
+				cur = plumbing.ZeroHash
+			}
+			if cur.IsZero() {
+				break
+			}
+		}
+	}
+
+	// 2. Seed wants (peeling tags, collecting non-commit wants directly).
+	var pendingNonCommitWants []plumbing.EncodedObject
+	for _, w := range wants {
+		if excluded[w] {
+			continue
+		}
+		obj, err := store.EncodedObject(plumbing.AnyObject, w)
+		if err != nil {
+			return err
+		}
+		if obj.Type() == plumbing.CommitObject {
+			n, err := getNode(w, false)
+			if err != nil {
+				return err
+			}
+			if !hasWantTime || n.when < minWantTime {
+				minWantTime = n.when
+				hasWantTime = true
+			}
+			enqueue(n, paintWant)
+		} else {
+			pendingNonCommitWants = append(pendingNonCommitWants, obj)
+		}
+	}
+
+	// Handle tag/tree/blob wants after haves are marked.
+	for _, obj := range pendingNonCommitWants {
+		target, err := collectNonCommitOrPeel(store, obj, addObj)
+		if err != nil {
+			return err
+		}
+		if !target.IsZero() && !excluded[target] {
+			n, err := getNode(target, false)
+			if err != nil {
+				return err
+			}
+			if !hasWantTime || n.when < minWantTime {
+				minWantTime = n.when
+				hasWantTime = true
+			}
+			enqueue(n, paintWant)
+		}
+	}
+
+	// 3. Paint commits in reverse committer-timestamp order.
+	const clockSlop = int64(24 * time.Hour)
+	var wantCommits []*object.Commit
+	for pq.Len() > 0 {
+		if interestingInPQ == 0 {
+			if !hasWantTime || pq[0].when < minWantTime-clockSlop {
+				break
+			}
+		}
+		n := heap.Pop(&pq).(*commitNode)
+		n.inHeap = false
+		wasInteresting := (n.flags&paintWant != 0) && (n.flags&paintHave == 0)
+		if wasInteresting {
+			interestingInPQ--
+		}
+		n.flags |= paintPopped
+
+		if n.flags&paintHave != 0 {
+			excluded[n.hash] = true
+			boundaryHaveTrees = append(boundaryHaveTrees, n.commit.TreeHash)
+			if clientShallowSet[n.hash] {
+				continue
+			}
+			// Propagate paintHave to parents; if any already-popped want commit
+			// turns out to be reachable from have (due to clock skew), we also
+			// mark it excluded below.
+			for _, p := range n.commit.ParentHashes {
+				pn, err := getNode(p, true)
+				if err != nil {
+					return err
+				}
+				if pn == nil {
+					continue
+				}
+				if pn.flags&paintHave == 0 {
+					if pn.flags&paintPopped != 0 {
+						// Clock-skew correction: mark popped commit and its ancestors as have.
+						propagateHaveToPopped(pn, nodes, excluded)
+					} else {
+						enqueue(pn, paintHave)
+					}
+				}
+			}
+			continue
+		}
+
+		// Pure want commit.
+		if !hasWantTime || n.when < minWantTime {
+			minWantTime = n.when
+			hasWantTime = true
+		}
+		wantCommits = append(wantCommits, n.commit)
+		if clientShallowSet[n.hash] {
+			continue
+		}
+		for _, p := range n.commit.ParentHashes {
+			pn, err := getNode(p, false)
+			if err != nil {
+				return err
+			}
+			if pn.flags&paintPopped == 0 {
+				enqueue(pn, paintWant)
+			}
+		}
+	}
+
+	// 4. Mark trees of boundary have commits as excluded, then emit surviving want commits and their trees.
+	for _, th := range boundaryHaveTrees {
+		if err := markTree(store, th, excluded, true); err != nil {
+			return err
+		}
+	}
+	for _, c := range wantCommits {
+		if excluded[c.Hash] {
+			continue
+		}
+		addObj(c.Hash)
+		if err := walkTree(store, c.TreeHash, excluded, addObj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func propagateHaveToPopped(start *commitNode, nodes map[plumbing.Hash]*commitNode, excluded map[plumbing.Hash]bool) {
+	stack := []*commitNode{start}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.flags&paintHave != 0 {
+			continue
+		}
+		cur.flags |= paintHave
+		excluded[cur.hash] = true
+		for _, p := range cur.commit.ParentHashes {
+			if pn, ok := nodes[p]; ok && pn.flags&paintHave == 0 {
+				stack = append(stack, pn)
+			}
+		}
+	}
+}
+
+// collectNonCommitOrPeel handles want objects of any Git type iteratively
+// (peeling nested annotated tags up to maxTagPeelHops):
 //   - Commit: returns its hash for commit-graph traversal
 //   - Tag: records the tag chain and returns the peeled commit (or walks tree/blob)
 //   - Tree: walks the tree and returns ZeroHash
@@ -196,31 +485,35 @@ func collectNonCommitOrPeel(
 	obj plumbing.EncodedObject,
 	addObj func(plumbing.Hash) bool,
 ) (plumbing.Hash, error) {
-	switch obj.Type() {
-	case plumbing.CommitObject:
-		return obj.Hash(), nil
-	case plumbing.BlobObject:
-		addObj(obj.Hash())
-		return plumbing.ZeroHash, nil
-	case plumbing.TreeObject:
-		if err := walkTree(store, obj.Hash(), nil, addObj); err != nil {
-			return plumbing.ZeroHash, err
+	cur := obj
+	for range maxTagPeelHops {
+		switch cur.Type() {
+		case plumbing.CommitObject:
+			return cur.Hash(), nil
+		case plumbing.BlobObject:
+			addObj(cur.Hash())
+			return plumbing.ZeroHash, nil
+		case plumbing.TreeObject:
+			if err := walkTree(store, cur.Hash(), nil, addObj); err != nil {
+				return plumbing.ZeroHash, err
+			}
+			return plumbing.ZeroHash, nil
+		case plumbing.TagObject:
+			addObj(cur.Hash())
+			tag, err := object.DecodeTag(store, cur)
+			if err != nil {
+				return plumbing.ZeroHash, err
+			}
+			nextObj, err := store.EncodedObject(plumbing.AnyObject, tag.Target)
+			if err != nil {
+				return plumbing.ZeroHash, err
+			}
+			cur = nextObj
+		default:
+			return plumbing.ZeroHash, fmt.Errorf("unsupported git object type %s", cur.Type())
 		}
-		return plumbing.ZeroHash, nil
-	case plumbing.TagObject:
-		addObj(obj.Hash())
-		tag, err := object.DecodeTag(store, obj)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		nextObj, err := store.EncodedObject(plumbing.AnyObject, tag.Target)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		return collectNonCommitOrPeel(store, nextObj, addObj)
-	default:
-		return plumbing.ZeroHash, fmt.Errorf("unsupported git object type %s", obj.Type())
 	}
+	return plumbing.ZeroHash, fmt.Errorf("tag nesting exceeds %d hops", maxTagPeelHops)
 }
 
 func walkTree(
@@ -229,27 +522,33 @@ func walkTree(
 	excluded map[plumbing.Hash]bool,
 	addObj func(plumbing.Hash) bool,
 ) error {
-	if excluded != nil && excluded[treeHash] {
-		return nil
-	}
-	if !addObj(treeHash) {
-		return nil
-	}
-	tree, err := object.GetTree(store, treeHash)
-	if err != nil {
-		return err
-	}
-	for _, entry := range tree.Entries {
-		switch entry.Mode {
-		case filemode.Submodule:
-			// Gitlink entries point to external repositories, not local objects.
+	stack := []plumbing.Hash{treeHash}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if excluded != nil && excluded[h] {
 			continue
-		case filemode.Dir:
-			if err := walkTree(store, entry.Hash, excluded, addObj); err != nil {
-				return err
+		}
+		if !addObj(h) {
+			continue
+		}
+		tree, err := object.GetTree(store, h)
+		if err != nil {
+			return err
+		}
+		for i := len(tree.Entries) - 1; i >= 0; i-- {
+			entry := tree.Entries[i]
+			switch entry.Mode {
+			case filemode.Submodule:
+				// Gitlink entries point to external repositories, not local objects.
+				continue
+			case filemode.Dir:
+				if excluded == nil || !excluded[entry.Hash] {
+					stack = append(stack, entry.Hash)
+				}
+			default:
+				addObj(entry.Hash)
 			}
-		default:
-			addObj(entry.Hash)
 		}
 	}
 	return nil
@@ -257,73 +556,104 @@ func walkTree(
 
 func markReachable(
 	store storer.EncodedObjectStorer,
-	h plumbing.Hash,
+	root plumbing.Hash,
 	seen map[plumbing.Hash]bool,
 	stopCommits map[plumbing.Hash]bool,
 	allowMissing bool,
 ) error {
-	if seen[h] {
-		return nil
-	}
-	obj, err := store.EncodedObject(plumbing.AnyObject, h)
-	if err != nil {
-		if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
-			return nil
+	stack := []plumbing.Hash{root}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[h] {
+			continue
 		}
-		return err
-	}
-	seen[h] = true
-	switch obj.Type() {
-	case plumbing.CommitObject:
-		c, err := object.DecodeCommit(store, obj)
+		obj, err := store.EncodedObject(plumbing.AnyObject, h)
 		if err != nil {
+			if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
+				continue
+			}
 			return err
 		}
-		if err := markTree(store, c.TreeHash, seen, allowMissing); err != nil {
-			return err
-		}
-		if stopCommits[h] {
-			return nil
-		}
-		for _, p := range c.ParentHashes {
-			if err := markReachable(store, p, seen, stopCommits, allowMissing); err != nil {
+		seen[h] = true
+		switch obj.Type() {
+		case plumbing.CommitObject:
+			c, err := object.DecodeCommit(store, obj)
+			if err != nil {
 				return err
 			}
+			if err := markTree(store, c.TreeHash, seen, allowMissing); err != nil {
+				return err
+			}
+			if stopCommits[h] {
+				continue
+			}
+			for _, p := range c.ParentHashes {
+				if !seen[p] {
+					stack = append(stack, p)
+				}
+			}
+		case plumbing.TreeObject:
+			if err := markTree(store, h, seen, allowMissing); err != nil {
+				return err
+			}
+		case plumbing.TagObject:
+			cur := obj
+			for range maxTagPeelHops {
+				tag, err := object.DecodeTag(store, cur)
+				if err != nil {
+					return err
+				}
+				if seen[tag.Target] {
+					break
+				}
+				nextObj, err := store.EncodedObject(plumbing.AnyObject, tag.Target)
+				if err != nil {
+					if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
+						break
+					}
+					return err
+				}
+				if nextObj.Type() == plumbing.TagObject {
+					seen[tag.Target] = true
+					cur = nextObj
+					continue
+				}
+				stack = append(stack, tag.Target)
+				break
+			}
 		}
-	case plumbing.TreeObject:
-		return markTree(store, h, seen, allowMissing)
-	case plumbing.TagObject:
-		tag, err := object.DecodeTag(store, obj)
-		if err != nil {
-			return err
-		}
-		return markReachable(store, tag.Target, seen, stopCommits, allowMissing)
 	}
 	return nil
 }
 
 func markTree(store storer.EncodedObjectStorer, treeHash plumbing.Hash, seen map[plumbing.Hash]bool, allowMissing bool) error {
-	if seen[treeHash] {
-		return nil
-	}
-	tree, err := object.GetTree(store, treeHash)
-	if err != nil {
-		if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
-			return nil
-		}
-		return err
-	}
-	seen[treeHash] = true
-	for _, entry := range tree.Entries {
-		switch entry.Mode {
-		case filemode.Submodule:
+	stack := []plumbing.Hash{treeHash}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[h] {
 			continue
-		case filemode.Dir:
-			if err := markTree(store, entry.Hash, seen, allowMissing); err != nil {
-				return err
+		}
+		tree, err := object.GetTree(store, h)
+		if err != nil {
+			if allowMissing && errors.Is(err, plumbing.ErrObjectNotFound) {
+				continue
 			}
-		default:
-			seen[entry.Hash] = true
+			return err
+		}
+		seen[h] = true
+		for _, entry := range tree.Entries {
+			switch entry.Mode {
+			case filemode.Submodule:
+				continue
+			case filemode.Dir:
+				if !seen[entry.Hash] {
+					stack = append(stack, entry.Hash)
+				}
+			default:
+				seen[entry.Hash] = true
+			}
 		}
 	}
 	return nil
@@ -334,7 +664,7 @@ func markTree(store storer.EncodedObjectStorer, treeHash plumbing.Hash, seen map
 func peelTag(store storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, bool) {
 	cur := h
 	isTag := false
-	for range 16 {
+	for range maxTagPeelHops {
 		obj, err := store.EncodedObject(plumbing.TagObject, cur)
 		if err != nil {
 			if isTag {
@@ -352,19 +682,28 @@ func peelTag(store storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, 
 	return plumbing.ZeroHash, false
 }
 
-// verifyConnectivity checks that every pushed non-zero OID exists in combined
-// and that all newly introduced commits/trees/tags reference existing objects.
+// verifyConnectivity checks iteratively that every pushed non-zero OID exists
+// in combined and that all newly introduced commits/trees/tags reference
+// existing objects.
 func verifyConnectivity(combined storer.EncodedObjectStorer, existing storer.EncodedObjectStorer, newOIDs []plumbing.Hash) error {
 	checked := make(map[plumbing.Hash]bool)
-	var checkObj func(h plumbing.Hash) error
-	checkObj = func(h plumbing.Hash) error {
+	stack := make([]plumbing.Hash, 0, len(newOIDs))
+	for _, oid := range newOIDs {
+		if !oid.IsZero() {
+			stack = append(stack, oid)
+		}
+	}
+
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		if checked[h] {
-			return nil
+			continue
 		}
 		// Any object already committed in earlier packs is already verified.
 		if existing != nil && existing.HasEncodedObject(h) == nil {
 			checked[h] = true
-			return nil
+			continue
 		}
 		obj, err := combined.EncodedObject(plumbing.AnyObject, h)
 		if err != nil {
@@ -377,12 +716,12 @@ func verifyConnectivity(combined storer.EncodedObjectStorer, existing storer.Enc
 			if err != nil {
 				return fmt.Errorf("corrupt commit %s: %w", h, err)
 			}
-			if err := checkObj(c.TreeHash); err != nil {
-				return err
+			if !checked[c.TreeHash] {
+				stack = append(stack, c.TreeHash)
 			}
 			for _, p := range c.ParentHashes {
-				if err := checkObj(p); err != nil {
-					return err
+				if !checked[p] {
+					stack = append(stack, p)
 				}
 			}
 		case plumbing.TreeObject:
@@ -395,8 +734,8 @@ func verifyConnectivity(combined storer.EncodedObjectStorer, existing storer.Enc
 					continue
 				}
 				if entry.Mode == filemode.Dir {
-					if err := checkObj(entry.Hash); err != nil {
-						return err
+					if !checked[entry.Hash] {
+						stack = append(stack, entry.Hash)
 					}
 				} else if !checked[entry.Hash] {
 					if err := combined.HasEncodedObject(entry.Hash); err != nil {
@@ -410,17 +749,9 @@ func verifyConnectivity(combined storer.EncodedObjectStorer, existing storer.Enc
 			if err != nil {
 				return fmt.Errorf("corrupt tag %s: %w", h, err)
 			}
-			return checkObj(tag.Target)
-		}
-		return nil
-	}
-
-	for _, oid := range newOIDs {
-		if oid.IsZero() {
-			continue
-		}
-		if err := checkObj(oid); err != nil {
-			return err
+			if !checked[tag.Target] {
+				stack = append(stack, tag.Target)
+			}
 		}
 	}
 	return nil
