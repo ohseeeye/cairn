@@ -13,8 +13,29 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          files="$(gofmt -l .)"
+          if [[ -n "$files" ]]; then
+            echo "Run gofmt on these files:"
+            echo "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: CGO_ENABLED=0 go build -o /dev/null .
+      - run: go test -race -count=1 ./...
+
   tag:
     name: Auto-tag
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write

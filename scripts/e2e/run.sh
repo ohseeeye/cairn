@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Repeatable end-to-end test harness running real package manager CLIs
-# (go, npm, pip/twine, cargo, dotnet) and OCI checks inside Docker containers
-# against a live Cairn binary.
+# (go, npm, pip/twine, cargo, dotnet, composer, maven, rubygems, generic, apt, git)
+# and OCI checks inside Docker containers against a live Cairn binary.
 #
 # Usage:
 #   ./scripts/e2e/run.sh                           # open + auth suites
@@ -41,6 +41,8 @@ NODE_IMAGE="${E2E_NODE_IMAGE:-node:22-alpine}"
 PYTHON_IMAGE="${E2E_PYTHON_IMAGE:-python:3.13}"
 RUST_IMAGE="${E2E_RUST_IMAGE:-rust:1-slim}"
 DOTNET_IMAGE="${E2E_DOTNET_IMAGE:-mcr.microsoft.com/dotnet/sdk:8.0}"
+COMPOSER_IMAGE="${E2E_COMPOSER_IMAGE:-composer:2}"
+RUBY_IMAGE="${E2E_RUBY_IMAGE:-ruby:3.3-slim}"
 
 # Fall back to locally cached alpine tag if alpine:latest isn't present.
 if ! docker image inspect "$ALPINE_IMAGE" >/dev/null 2>&1; then
@@ -153,14 +155,18 @@ run_open_suite() {
   local cname="${RUN_ID}-open"
   start_cairn "$cname" "" "$WORK_DIR/data-open"
 
-  if should_run go;    then run_suite_container "open/go"    "$GO_IMAGE"     "$SCRIPT_DIR/suites/go.sh"; fi
-  if should_run npm;   then run_suite_container "open/npm"   "$NODE_IMAGE"   "$SCRIPT_DIR/suites/npm.sh"; fi
-  if should_run pypi;  then run_suite_container "open/pypi"  "$PYTHON_IMAGE" "$SCRIPT_DIR/suites/pypi.sh"; fi
-  if should_run cargo; then run_suite_container "open/cargo" "$RUST_IMAGE"   "$SCRIPT_DIR/suites/cargo.sh"; fi
-  if should_run nuget; then run_suite_container "open/nuget" "$DOTNET_IMAGE" "$SCRIPT_DIR/suites/nuget.sh"; fi
-  if should_run apt;   then run_suite_container "open/apt"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/apt.sh"; fi
-  if should_run git;   then run_suite_container "open/git"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/git.sh"; fi
-  if should_run oci;   then run_suite_container "open/oci"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/oci.sh"; fi
+  if should_run go;       then run_suite_container "open/go"       "$GO_IMAGE"       "$SCRIPT_DIR/suites/go.sh"; fi
+  if should_run npm;      then run_suite_container "open/npm"      "$NODE_IMAGE"     "$SCRIPT_DIR/suites/npm.sh"; fi
+  if should_run pypi;     then run_suite_container "open/pypi"     "$PYTHON_IMAGE"   "$SCRIPT_DIR/suites/pypi.sh"; fi
+  if should_run cargo;    then run_suite_container "open/cargo"    "$RUST_IMAGE"     "$SCRIPT_DIR/suites/cargo.sh"; fi
+  if should_run nuget;    then run_suite_container "open/nuget"    "$DOTNET_IMAGE"   "$SCRIPT_DIR/suites/nuget.sh"; fi
+  if should_run composer; then run_suite_container "open/composer" "$COMPOSER_IMAGE" "$SCRIPT_DIR/suites/composer.sh"; fi
+  if should_run maven;    then run_suite_container "open/maven"    "$GO_IMAGE"       "$SCRIPT_DIR/suites/maven.sh"; fi
+  if should_run rubygems; then run_suite_container "open/rubygems" "$RUBY_IMAGE"     "$SCRIPT_DIR/suites/rubygems.sh"; fi
+  if should_run generic;  then run_suite_container "open/generic"  "$GO_IMAGE"       "$SCRIPT_DIR/suites/generic.sh"; fi
+  if should_run apt;      then run_suite_container "open/apt"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/apt.sh"; fi
+  if should_run git;      then run_suite_container "open/git"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/git.sh"; fi
+  if should_run oci;      then run_suite_container "open/oci"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/oci.sh"; fi
 
   stop_cairn "$cname"
 }
@@ -205,7 +211,7 @@ auth:
     - name: release-bot
       token_hash: "$rw_hash"
       permissions:
-        - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi", "**/apt", "example.com/acme/**"]
+        - match: ["acme/**", "**/cargo", "**/nuget", "**/pypi", "**/composer", "**/maven", "**/rubygems", "**/generic", "**/apt", "example.com/acme/**"]
           actions: ["pull", "push", "delete"]
     - name: ci-reader
       token_hash: "$ro_hash"
@@ -218,14 +224,18 @@ EOF
   local cname="${RUN_ID}-auth"
   start_cairn "$cname" "$WORK_DIR/cairn-auth.yaml" "$WORK_DIR/data-auth"
 
-  if should_run go;    then run_suite_container "auth/go"    "$GO_IMAGE"     "$SCRIPT_DIR/suites/go.sh"    "$WORK_DIR/auth.env"; fi
-  if should_run npm;   then run_suite_container "auth/npm"   "$NODE_IMAGE"   "$SCRIPT_DIR/suites/npm.sh"   "$WORK_DIR/auth.env"; fi
-  if should_run pypi;  then run_suite_container "auth/pypi"  "$PYTHON_IMAGE" "$SCRIPT_DIR/suites/pypi.sh"  "$WORK_DIR/auth.env"; fi
-  if should_run cargo; then run_suite_container "auth/cargo" "$RUST_IMAGE"   "$SCRIPT_DIR/suites/cargo.sh" "$WORK_DIR/auth.env"; fi
-  if should_run nuget; then run_suite_container "auth/nuget" "$DOTNET_IMAGE" "$SCRIPT_DIR/suites/nuget.sh" "$WORK_DIR/auth.env"; fi
-  if should_run apt;   then run_suite_container "auth/apt"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/apt.sh"   "$WORK_DIR/auth.env"; fi
-  if should_run git;   then run_suite_container "auth/git"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/git.sh"   "$WORK_DIR/auth.env"; fi
-  if should_run oci;   then run_suite_container "auth/oci"   "$GO_IMAGE"     "$SCRIPT_DIR/suites/oci.sh"   "$WORK_DIR/auth.env"; fi
+  if should_run go;       then run_suite_container "auth/go"       "$GO_IMAGE"       "$SCRIPT_DIR/suites/go.sh"       "$WORK_DIR/auth.env"; fi
+  if should_run npm;      then run_suite_container "auth/npm"      "$NODE_IMAGE"     "$SCRIPT_DIR/suites/npm.sh"      "$WORK_DIR/auth.env"; fi
+  if should_run pypi;     then run_suite_container "auth/pypi"     "$PYTHON_IMAGE"   "$SCRIPT_DIR/suites/pypi.sh"     "$WORK_DIR/auth.env"; fi
+  if should_run cargo;    then run_suite_container "auth/cargo"    "$RUST_IMAGE"     "$SCRIPT_DIR/suites/cargo.sh"    "$WORK_DIR/auth.env"; fi
+  if should_run nuget;    then run_suite_container "auth/nuget"    "$DOTNET_IMAGE"   "$SCRIPT_DIR/suites/nuget.sh"    "$WORK_DIR/auth.env"; fi
+  if should_run composer; then run_suite_container "auth/composer" "$COMPOSER_IMAGE" "$SCRIPT_DIR/suites/composer.sh" "$WORK_DIR/auth.env"; fi
+  if should_run maven;    then run_suite_container "auth/maven"    "$GO_IMAGE"       "$SCRIPT_DIR/suites/maven.sh"    "$WORK_DIR/auth.env"; fi
+  if should_run rubygems; then run_suite_container "auth/rubygems" "$RUBY_IMAGE"     "$SCRIPT_DIR/suites/rubygems.sh" "$WORK_DIR/auth.env"; fi
+  if should_run generic;  then run_suite_container "auth/generic"  "$GO_IMAGE"       "$SCRIPT_DIR/suites/generic.sh"  "$WORK_DIR/auth.env"; fi
+  if should_run apt;      then run_suite_container "auth/apt"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/apt.sh"      "$WORK_DIR/auth.env"; fi
+  if should_run git;      then run_suite_container "auth/git"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/git.sh"      "$WORK_DIR/auth.env"; fi
+  if should_run oci;      then run_suite_container "auth/oci"      "$GO_IMAGE"       "$SCRIPT_DIR/suites/oci.sh"      "$WORK_DIR/auth.env"; fi
 
   stop_cairn "$cname"
 }
