@@ -25,11 +25,22 @@ const (
 	// cairn-internal/labels on S3/memory backends) that must not be exposed
 	// via /v2, /pkg, /git, or user catalogs.
 	InternalRepoPrefix = "cairn-internal/"
+
+	// StagingRepoPrefix marks temporary upload staging repositories (such as
+	// cairn-staging/uploads) used internally by /pkg handlers. Staging repos are
+	// writable by internal package handlers on HostedRegistry, but hidden from
+	// /v2 HTTP callers, catalogs, and UI views.
+	StagingRepoPrefix = "cairn-staging/"
 )
 
 // IsInternalRepo reports whether repo is a reserved Cairn internal metadata repository.
 func IsInternalRepo(repo string) bool {
 	return repo == "cairn-internal" || strings.HasPrefix(repo, InternalRepoPrefix)
+}
+
+// IsStagingRepo reports whether repo is a reserved Cairn upload staging repository.
+func IsStagingRepo(repo string) bool {
+	return repo == "cairn-staging" || strings.HasPrefix(repo, StagingRepoPrefix)
 }
 
 // IsSystemLabelKey reports whether key is managed automatically by Cairn and

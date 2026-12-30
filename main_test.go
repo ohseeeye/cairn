@@ -1,10 +1,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,8 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/config"
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -290,7 +295,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		t.Fatalf("expected SQLite backend to implement storage.GarbageCollector")
 	}
 
-	router, err := buildPackageRouter(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, st.newCache, nil)
+	router, err := buildPackageRouter(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, st.newCache, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +328,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 	}
 
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}
@@ -332,6 +337,128 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+p, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("UI GET %s = %d; want 200", p, rec.Code)
+		}
+	}
+}
+
+func buildTestNupkg(t *testing.T, id, version string) []byte {
+	t.Helper()
+	nuspec := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>%s</id>
+    <version>%s</version>
+    <authors>Acme</authors>
+    <description>Test package</description>
+  </metadata>
+</package>`, id, version)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(id + ".nuspec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(nuspec)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCatchAllOCIUpstreamDoesNotHijackHostedPackagesGitOrUI(t *testing.T) {
+	rt := runtimeSettings{
+		Storage:       "sqlite",
+		DataDir:       t.TempDir(),
+		ExternalURL:   "https://cairn.example.com",
+		UIEnabled:     true,
+		UIAllowManage: true,
+	}
+	cfg := config.Config{
+		Version: 1,
+		Upstreams: []config.Upstream{
+			{
+				Name:  "catchall",
+				Match: []string{"**"},
+				Host:  "127.0.0.1:1", // Unreachable: any accidental upstream call fails immediately.
+			},
+		},
+	}
+
+	st, err := openRegistry(rt, cfg)
+	if err != nil {
+		t.Fatalf("openRegistry: %v", err)
+	}
+	defer func() { _ = st.closeBackends() }()
+
+	if st.hosted == nil || st.registry == nil {
+		t.Fatal("expected non-nil st.hosted and st.registry")
+	}
+
+	// 1. Hosted package staged upload (NuGet stages via cairn-staging/uploads -> MountBlob -> CleanupStagedBlob)
+	// must work on st.hosted without touching the catch-all OCI upstream.
+	pkgRouter, err := buildPackageRouter(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, st.newCache, nil)
+	if err != nil {
+		t.Fatalf("buildPackageRouter: %v", err)
+	}
+	nupkg := buildTestNupkg(t, "Acme.Sdk", "1.0.0")
+	putRec := httptest.NewRecorder()
+	putReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:5000/pkg/nuget/api/v2/package", bytes.NewReader(nupkg))
+	pkgRouter.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT NuGet package = %d %q; want 201", putRec.Code, putRec.Body.String())
+	}
+	getRec := httptest.NewRecorder()
+	pkgRouter.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000/pkg/nuget/v3-flatcontainer/acme.sdk/1.0.0/acme.sdk.1.0.0.nupkg", nil))
+	if getRec.Code != http.StatusOK || !bytes.Equal(getRec.Body.Bytes(), nupkg) {
+		t.Fatalf("GET NuGet package = %d len=%d; want 200 len=%d", getRec.Code, getRec.Body.Len(), len(nupkg))
+	}
+
+	// 2. Git Smart HTTP handler wired to st.hosted must advertise refs without hitting the OCI upstream.
+	gitHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
+		Registry:    st.hosted,
+		ExternalURL: rt.ExternalURL,
+	})
+	gitRec := httptest.NewRecorder()
+	gitHandler.ServeHTTP(gitRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000/git/acme/demo.git/info/refs?service=git-receive-pack", nil))
+	if gitRec.Code != http.StatusOK {
+		t.Fatalf("GET git info/refs = %d %q; want 200", gitRec.Code, gitRec.Body.String())
+	}
+
+	// 3. UI Git repo creation wired to st.hosted must succeed without hitting the OCI upstream.
+	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
+	if err != nil {
+		t.Fatalf("buildUIHandler: %v", err)
+	}
+	form := url.Values{
+		"name":           {"acme/ui-demo"},
+		"default_branch": {"main"},
+	}
+	uiCreateRec := httptest.NewRecorder()
+	uiCreateReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5000/git/-/new", strings.NewReader(form.Encode()))
+	uiCreateReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiHandler.ServeHTTP(uiCreateRec, uiCreateReq)
+	if uiCreateRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /git/-/new = %d %q; want 303", uiCreateRec.Code, uiCreateRec.Body.String())
+	}
+
+	// 4. Verify cairn-staging/uploads is absent from Repositories and Catalog.
+	for repo, err := range st.hosted.Repositories(t.Context(), "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if storage.IsStagingRepo(repo) {
+			t.Fatalf("st.hosted.Repositories leaked staging repo %q", repo)
+		}
+	}
+	for summary, err := range st.catalog.Catalog(t.Context(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if storage.IsStagingRepo(summary.Name) {
+			t.Fatalf("st.catalog.Catalog leaked staging repo %q", summary.Name)
 		}
 	}
 }

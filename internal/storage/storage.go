@@ -23,6 +23,12 @@ const (
 	ManifestTagsAnnotation = "org.ohseeeye.distribution.manifest.tags"
 )
 
+// EmptyRepoPruner is optionally implemented by storage backends (such as SQLite)
+// that can remove an empty repository record once temporary staged blobs are deleted.
+type EmptyRepoPruner interface {
+	PruneEmptyRepository(ctx context.Context, repo string) error
+}
+
 // CatalogSearch provides filtered repository catalog queries returning
 // structured repository summaries.
 type CatalogSearch interface {

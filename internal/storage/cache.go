@@ -18,7 +18,7 @@ import (
 //   - Isolates upstream identity changes (upstreamID) so switching private
 //     upstream credentials never serves stale cached entries from another account.
 //   - Stamps origin=cached, upstream=<name>, upstream_id=<id> on cached writes.
-//   - Preserves ociserver.Redirecter when sparse implements it (e.g. ocis3).
+//   - Preserves oci.TagHistory and ociserver.Redirecter when sparse implements them.
 func NewCacheRegistry(sparse oci.Registry, labels *CachedLabelStore, upstreamName, upstreamID string) oci.Registry {
 	base := &cacheRegistry{
 		Registry:     sparse,
@@ -26,10 +26,30 @@ func NewCacheRegistry(sparse oci.Registry, labels *CachedLabelStore, upstreamNam
 		upstreamName: upstreamName,
 		upstreamID:   upstreamID,
 	}
-	if rd, ok := sparse.(ociserver.Redirecter); ok {
-		return &cacheRedirectRegistry{cacheRegistry: base, redirecter: rd}
+	history, hasHistory := sparse.(oci.TagHistory)
+	redirecter, hasRedirecter := sparse.(ociserver.Redirecter)
+	switch {
+	case hasHistory && hasRedirecter:
+		return &cacheFullRegistry{cacheRegistry: base, history: history, redirecter: redirecter}
+	case hasHistory:
+		return &cacheHistoryRegistry{cacheRegistry: base, history: history}
+	case hasRedirecter:
+		return &cacheRedirectRegistry{cacheRegistry: base, redirecter: redirecter}
+	default:
+		return base
 	}
-	return base
+}
+
+type cacheHistoryRegistry struct {
+	*cacheRegistry
+	history oci.TagHistory
+}
+
+func (c *cacheHistoryRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
+	if !c.canReadCached(ctx, repo) {
+		return func(func(oci.Descriptor, error) bool) {}
+	}
+	return c.history.TagHistory(ctx, repo, tag, params)
 }
 
 type cacheRedirectRegistry struct {
@@ -38,7 +58,33 @@ type cacheRedirectRegistry struct {
 }
 
 func (c *cacheRedirectRegistry) Redirect(r *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
-	if IsInternalRepo(repo) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
+		return false, "", nil
+	}
+	if r != nil && !c.canReadCached(r.Context(), repo) {
+		return false, "", nil
+	}
+	return c.redirecter.Redirect(r, desc, repo)
+}
+
+type cacheFullRegistry struct {
+	*cacheRegistry
+	history    oci.TagHistory
+	redirecter ociserver.Redirecter
+}
+
+func (c *cacheFullRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
+	if !c.canReadCached(ctx, repo) {
+		return func(func(oci.Descriptor, error) bool) {}
+	}
+	return c.history.TagHistory(ctx, repo, tag, params)
+}
+
+func (c *cacheFullRegistry) Redirect(r *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
+		return false, "", nil
+	}
+	if r != nil && !c.canReadCached(r.Context(), repo) {
 		return false, "", nil
 	}
 	return c.redirecter.Redirect(r, desc, repo)
@@ -80,7 +126,7 @@ func (c *cacheRegistry) hasAnyTag(ctx context.Context, repo string) bool {
 }
 
 func (c *cacheRegistry) canReadCached(ctx context.Context, repo string) bool {
-	if IsInternalRepo(repo) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
 		return false
 	}
 	if c.labels == nil {
@@ -102,7 +148,7 @@ func (c *cacheRegistry) canReadCached(ctx context.Context, repo string) bool {
 }
 
 func (c *cacheRegistry) canWriteCached(ctx context.Context, repo string) bool {
-	if IsInternalRepo(repo) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
 		return false
 	}
 	if c.labels == nil {
@@ -194,6 +240,23 @@ func (c *cacheRegistry) PushBlobChunked(ctx context.Context, repo string, chunkS
 	return c.Registry.PushBlobChunked(ctx, repo, chunkSize)
 }
 
+func (c *cacheRegistry) PushBlobChunkedResume(ctx context.Context, repo, id string, offset int64, chunkSize int) (oci.BlobWriter, error) {
+	if !c.canWriteCached(ctx, repo) {
+		return nil, oci.ErrDenied
+	}
+	return c.Registry.PushBlobChunkedResume(ctx, repo, id, offset, chunkSize)
+}
+
+func (c *cacheRegistry) MountBlob(ctx context.Context, fromRepo, toRepo string, digest oci.Digest) (oci.Descriptor, error) {
+	if !c.canReadCached(ctx, fromRepo) {
+		return oci.Descriptor{}, oci.ErrNameUnknown
+	}
+	if !c.canWriteCached(ctx, toRepo) {
+		return oci.Descriptor{}, oci.ErrDenied
+	}
+	return c.Registry.MountBlob(ctx, fromRepo, toRepo, digest)
+}
+
 func (c *cacheRegistry) PushManifest(ctx context.Context, repo string, contents []byte, mediaType string, params *oci.PushManifestParameters) (oci.TaggedDescriptor, error) {
 	if !c.canWriteCached(ctx, repo) {
 		return oci.TaggedDescriptor{}, oci.ErrDenied
@@ -213,18 +276,46 @@ func (c *cacheRegistry) Tags(ctx context.Context, repo string, params *oci.TagsP
 	return c.Registry.Tags(ctx, repo, params)
 }
 
+func (c *cacheRegistry) Referrers(ctx context.Context, repo string, digest oci.Digest, params *oci.ReferrersParameters) iter.Seq2[oci.Descriptor, error] {
+	if !c.canReadCached(ctx, repo) {
+		return func(func(oci.Descriptor, error) bool) {}
+	}
+	return c.Registry.Referrers(ctx, repo, digest, params)
+}
+
 // NewHostedRegistry wraps the strict hosted backend so that:
-//   - Reserved _cairn/* metadata repositories are completely invisible/inaccessible
+//   - Reserved cairn-internal/* metadata repositories are completely invisible/inaccessible
 //     to external /v2, /pkg, and /git callers.
+//   - Temporary cairn-staging/* repositories are omitted from repository listings.
 //   - Pushing a manifest into a previously cached repo clears its system cache
 //     labels (promoting it cleanly to a hosted repository).
-//   - Preserves ociserver.Redirecter when base implements it (e.g. ocis3).
+//   - Preserves oci.TagHistory, ociserver.Redirecter, and EmptyRepoPruner when base implements them.
 func NewHostedRegistry(base oci.Registry, labels *CachedLabelStore) oci.Registry {
 	hr := &hostedRegistry{Registry: base, labels: labels}
-	if rd, ok := base.(ociserver.Redirecter); ok {
-		return &hostedRedirectRegistry{hostedRegistry: hr, redirecter: rd}
+	history, hasHistory := base.(oci.TagHistory)
+	redirecter, hasRedirecter := base.(ociserver.Redirecter)
+	switch {
+	case hasHistory && hasRedirecter:
+		return &hostedFullRegistry{hostedRegistry: hr, history: history, redirecter: redirecter}
+	case hasHistory:
+		return &hostedHistoryRegistry{hostedRegistry: hr, history: history}
+	case hasRedirecter:
+		return &hostedRedirectRegistry{hostedRegistry: hr, redirecter: redirecter}
+	default:
+		return hr
 	}
-	return hr
+}
+
+type hostedHistoryRegistry struct {
+	*hostedRegistry
+	history oci.TagHistory
+}
+
+func (h *hostedHistoryRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
+	if IsInternalRepo(repo) {
+		return oci.ErrorSeq[oci.Descriptor](oci.ErrNameUnknown)
+	}
+	return h.history.TagHistory(ctx, repo, tag, params)
 }
 
 type hostedRedirectRegistry struct {
@@ -233,7 +324,27 @@ type hostedRedirectRegistry struct {
 }
 
 func (h *hostedRedirectRegistry) Redirect(r *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
+		return false, "", nil
+	}
+	return h.redirecter.Redirect(r, desc, repo)
+}
+
+type hostedFullRegistry struct {
+	*hostedRegistry
+	history    oci.TagHistory
+	redirecter ociserver.Redirecter
+}
+
+func (h *hostedFullRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
 	if IsInternalRepo(repo) {
+		return oci.ErrorSeq[oci.Descriptor](oci.ErrNameUnknown)
+	}
+	return h.history.TagHistory(ctx, repo, tag, params)
+}
+
+func (h *hostedFullRegistry) Redirect(r *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
 		return false, "", nil
 	}
 	return h.redirecter.Redirect(r, desc, repo)
@@ -311,6 +422,23 @@ func (h *hostedRegistry) PushBlobChunked(ctx context.Context, repo string, chunk
 	return h.Registry.PushBlobChunked(ctx, repo, chunkSize)
 }
 
+func (h *hostedRegistry) PushBlobChunkedResume(ctx context.Context, repo, id string, offset int64, chunkSize int) (oci.BlobWriter, error) {
+	if h.isWriteProtected(repo) {
+		return nil, oci.ErrDenied
+	}
+	return h.Registry.PushBlobChunkedResume(ctx, repo, id, offset, chunkSize)
+}
+
+func (h *hostedRegistry) MountBlob(ctx context.Context, fromRepo, toRepo string, digest oci.Digest) (oci.Descriptor, error) {
+	if IsInternalRepo(fromRepo) {
+		return oci.Descriptor{}, oci.ErrNameUnknown
+	}
+	if h.isWriteProtected(toRepo) {
+		return oci.Descriptor{}, oci.ErrDenied
+	}
+	return h.Registry.MountBlob(ctx, fromRepo, toRepo, digest)
+}
+
 func (h *hostedRegistry) PushManifest(ctx context.Context, repo string, contents []byte, mediaType string, params *oci.PushManifestParameters) (oci.TaggedDescriptor, error) {
 	if h.isWriteProtected(repo) {
 		return oci.TaggedDescriptor{}, oci.ErrDenied
@@ -346,6 +474,30 @@ func (h *hostedRegistry) DeleteTag(ctx context.Context, repo, name string) error
 	return h.Registry.DeleteTag(ctx, repo, name)
 }
 
+func (h *hostedRegistry) Tags(ctx context.Context, repo string, params *oci.TagsParameters) iter.Seq2[string, error] {
+	if IsInternalRepo(repo) {
+		return oci.ErrorSeq[string](oci.ErrNameUnknown)
+	}
+	return h.Registry.Tags(ctx, repo, params)
+}
+
+func (h *hostedRegistry) Referrers(ctx context.Context, repo string, digest oci.Digest, params *oci.ReferrersParameters) iter.Seq2[oci.Descriptor, error] {
+	if IsInternalRepo(repo) {
+		return oci.ErrorSeq[oci.Descriptor](oci.ErrNameUnknown)
+	}
+	return h.Registry.Referrers(ctx, repo, digest, params)
+}
+
+func (h *hostedRegistry) PruneEmptyRepository(ctx context.Context, repo string) error {
+	if h.isWriteProtected(repo) {
+		return oci.ErrDenied
+	}
+	if pruner, ok := h.Registry.(EmptyRepoPruner); ok {
+		return pruner.PruneEmptyRepository(ctx, repo)
+	}
+	return nil
+}
+
 func (h *hostedRegistry) Repositories(ctx context.Context, startAfter string) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		for name, err := range h.Registry.Repositories(ctx, startAfter) {
@@ -353,7 +505,7 @@ func (h *hostedRegistry) Repositories(ctx context.Context, startAfter string) it
 				yield("", err)
 				return
 			}
-			if IsInternalRepo(name) {
+			if IsInternalRepo(name) || IsStagingRepo(name) {
 				continue
 			}
 			if !yield(name, nil) {

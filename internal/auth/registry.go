@@ -48,7 +48,7 @@ func (s *scopedRegistry) principal(ctx context.Context) (Principal, bool) {
 		return p, true
 	}
 	if s.auth.anonymous != nil {
-		return *s.auth.anonymous, true
+		return s.auth.attachLabels(*s.auth.anonymous), true
 	}
 	return Principal{}, false
 }

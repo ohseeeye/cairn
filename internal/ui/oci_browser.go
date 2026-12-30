@@ -218,7 +218,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
 			}
-			if storage.IsInternalRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
+			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
@@ -251,7 +251,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				http.Error(w, "failed to load repositories", http.StatusInternalServerError)
 				return
 			}
-			if storage.IsInternalRepo(repoName) {
+			if storage.IsInternalRepo(repoName) || storage.IsStagingRepo(repoName) {
 				continue
 			}
 			if qLower != "" && !strings.Contains(strings.ToLower(repoName), qLower) {
@@ -385,6 +385,10 @@ func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.P
 }
 
 func (h *handler) authorizeOCIPull(w http.ResponseWriter, r *http.Request, p auth.Principal, repo string) bool {
+	if storage.IsInternalRepo(repo) || storage.IsStagingRepo(repo) {
+		http.NotFound(w, r)
+		return false
+	}
 	if p.Can(repo, auth.ActionPull) {
 		return true
 	}
@@ -1016,6 +1020,10 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 	}
 	repo := rest[:idx]
 	action := rest[idx+1:]
+	if storage.IsInternalRepo(repo) || storage.IsStagingRepo(repo) {
+		http.NotFound(w, r)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return

@@ -192,6 +192,9 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 		var candidates []repoRow
 		if err := rows(conn, sb.String(), func(s *sqlite.Stmt) error {
 			name := s.ColumnText(1)
+			if storage.IsInternalRepo(name) || storage.IsStagingRepo(name) {
+				return nil
+			}
 			if p.Prefix != "" && !strings.HasPrefix(name, p.Prefix) {
 				return nil
 			}

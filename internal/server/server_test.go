@@ -510,3 +510,56 @@ func TestHealthzAndReadyzEndpoints(t *testing.T) {
 		t.Fatalf("GET /healthz during unready = %d; want 200", rec.Code)
 	}
 }
+
+func TestStagingRepoBlockedOnV2(t *testing.T) {
+	openHandler, err := newHandler(ocimem.New(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const dummyDigest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v2/cairn-staging/uploads/tags/list"},
+		{http.MethodGet, "/v2/cairn-staging/uploads/blobs/" + dummyDigest},
+		{http.MethodPost, "/v2/acme/app/blobs/uploads/?mount=" + dummyDigest + "&from=cairn-staging/uploads"},
+	} {
+		rec := httptest.NewRecorder()
+		openHandler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("open mode %s %s = %d; want 404", tc.method, tc.target, rec.Code)
+		}
+	}
+
+	hash, err := auth.HashBcrypt("s3cr3t", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator, err := auth.NewBasicAuthenticator("my-registry", []auth.User{
+		{Username: "admin", PasswordHash: hash},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authHandler, err := newHandler(ocimem.New(), &Options{Authorizer: authenticator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v2/cairn-staging/uploads/tags/list"},
+		{http.MethodPost, "/v2/acme/app/blobs/uploads/?mount=" + dummyDigest + "&from=cairn-staging/uploads"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req.SetBasicAuth("admin", "s3cr3t")
+		rec := httptest.NewRecorder()
+		authHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusForbidden {
+			t.Errorf("auth mode %s %s = %d; want 404 or 403", tc.method, tc.target, rec.Code)
+		}
+	}
+}

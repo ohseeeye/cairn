@@ -108,7 +108,7 @@ func (m MirrorsConfig) Validate() error {
 				return fmt.Errorf("%s: invalid src repository %q", rLabel, r.Src)
 			}
 			dst := r.EffectiveDst()
-			if !ociref.IsValidRepository(dst) || len(dst) > 255 || storage.IsInternalRepo(dst) {
+			if !ociref.IsValidRepository(dst) || len(dst) > 255 || storage.IsInternalRepo(dst) || storage.IsStagingRepo(dst) {
 				return fmt.Errorf("%s: invalid dst repository %q", rLabel, dst)
 			}
 			if prev, dup := dstOwners[dst]; dup {

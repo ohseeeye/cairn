@@ -467,7 +467,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
-			if storage.IsInternalRepo(summary.Name) || isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
+			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
@@ -508,7 +508,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if err != nil {
 				return nil, err
 			}
-			if storage.IsInternalRepo(repoName) || isInternalAPTDistRepo(repoName, nil) {
+			if storage.IsInternalRepo(repoName) || storage.IsStagingRepo(repoName) || isInternalAPTDistRepo(repoName, nil) {
 				continue
 			}
 			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil)

@@ -6,11 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociserver"
 )
 
 func TestOCILabelStoreAndCombinedCacheGuards(t *testing.T) {
@@ -123,5 +127,186 @@ func TestOCILabelStoreAndCombinedCacheGuards(t *testing.T) {
 		if err := storage.ValidateLabelValue(bad); err == nil {
 			t.Errorf("accepted invalid label value %q", bad)
 		}
+	}
+}
+
+type fakeRedirectRegistry struct {
+	*sqlite.Registry
+}
+
+func (f *fakeRedirectRegistry) Redirect(_ *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	return true, "https://redirect.example.test/" + repo + "/" + string(desc.Digest), nil
+}
+
+func TestHostedAndCacheRegistryCompositionAndGuards(t *testing.T) {
+	ctx := t.Context()
+	raw, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+
+	labels, err := storage.NewCachedLabelStore(storage.NewOCILabelStore(raw), 0)
+	if err != nil {
+		t.Fatalf("NewCachedLabelStore: %v", err)
+	}
+
+	hosted := storage.NewHostedRegistry(raw, labels)
+
+	// Optional interfaces on SQLite must be preserved through hostedRegistry.
+	if _, ok := hosted.(oci.TagHistory); !ok {
+		t.Fatal("NewHostedRegistry dropped oci.TagHistory")
+	}
+	pruner, ok := hosted.(storage.EmptyRepoPruner)
+	if !ok {
+		t.Fatal("NewHostedRegistry dropped storage.EmptyRepoPruner")
+	}
+
+	// Push a dummy blob + manifest to acme/app so it is a real hosted repo.
+	cfg := []byte(`{"architecture":"amd64"}`)
+	sum := sha256.Sum256(cfg)
+	cfgDesc := oci.Descriptor{
+		MediaType: "application/vnd.oci.image.config.v1+json",
+		Digest:    oci.Digest("sha256:" + hex.EncodeToString(sum[:])),
+		Size:      int64(len(cfg)),
+	}
+	if _, err := hosted.PushBlob(ctx, "acme/app", cfgDesc, bytes.NewReader(cfg)); err != nil {
+		t.Fatalf("PushBlob acme/app: %v", err)
+	}
+	mRaw, _ := json.Marshal(oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		Config:        &cfgDesc,
+	})
+	mDesc, err := hosted.PushManifest(ctx, "acme/app", mRaw, oci.MediaTypeImageManifest, &oci.PushManifestParameters{Tags: []string{"v1"}})
+	if err != nil {
+		t.Fatalf("PushManifest acme/app: %v", err)
+	}
+
+	// Verify TagHistory works on hosted repo and is blocked on internal repo.
+	var histCount int
+	for _, err := range hosted.(oci.TagHistory).TagHistory(ctx, "acme/app", "v1", nil) {
+		if err != nil {
+			t.Fatalf("TagHistory(acme/app): %v", err)
+		}
+		histCount++
+	}
+	if histCount == 0 {
+		t.Fatal("expected at least 1 tag history entry for acme/app:v1")
+	}
+	for _, err := range hosted.(oci.TagHistory).TagHistory(ctx, storage.InternalRepoPrefix+"labels", "_index", nil) {
+		if !errors.Is(err, oci.ErrNameUnknown) {
+			t.Fatalf("TagHistory(internal) = %v; want ErrNameUnknown", err)
+		}
+	}
+
+	// hostedRegistry guards Tags, Referrers, PushBlobChunkedResume, and MountBlob on internal repo.
+	for _, err := range hosted.Tags(ctx, storage.InternalRepoPrefix+"labels", nil) {
+		if !errors.Is(err, oci.ErrNameUnknown) {
+			t.Fatalf("hosted.Tags(internal) = %v; want ErrNameUnknown", err)
+		}
+	}
+	for _, err := range hosted.Referrers(ctx, storage.InternalRepoPrefix+"labels", mDesc.Digest, nil) {
+		if !errors.Is(err, oci.ErrNameUnknown) {
+			t.Fatalf("hosted.Referrers(internal) = %v; want ErrNameUnknown", err)
+		}
+	}
+	if _, err := hosted.PushBlobChunkedResume(ctx, storage.InternalRepoPrefix+"labels", "sess", 0, 0); !errors.Is(err, oci.ErrDenied) {
+		t.Fatalf("hosted.PushBlobChunkedResume(internal) = %v; want ErrDenied", err)
+	}
+	if _, err := hosted.MountBlob(ctx, storage.InternalRepoPrefix+"labels", "acme/app", cfgDesc.Digest); !errors.Is(err, oci.ErrNameUnknown) {
+		t.Fatalf("hosted.MountBlob(from internal) = %v; want ErrNameUnknown", err)
+	}
+	if _, err := hosted.MountBlob(ctx, "acme/app", storage.InternalRepoPrefix+"labels", cfgDesc.Digest); !errors.Is(err, oci.ErrDenied) {
+		t.Fatalf("hosted.MountBlob(to internal) = %v; want ErrDenied", err)
+	}
+
+	// hostedRegistry blocks MountBlob into a mirrored repo.
+	if err := labels.SetLabel(ctx, "mirror/app", storage.LabelOrigin, storage.OriginMirrored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hosted.MountBlob(ctx, "acme/app", "mirror/app", cfgDesc.Digest); !errors.Is(err, oci.ErrDenied) {
+		t.Fatalf("hosted.MountBlob(to mirrored) = %v; want ErrDenied", err)
+	}
+
+	// Staging repo can be written/mounted/pruned internally through hosted,
+	// yet never appears in hosted.Repositories or sqlite.Catalog.
+	stagingRepo := "cairn-staging/uploads"
+	if _, err := hosted.PushBlob(ctx, stagingRepo, cfgDesc, bytes.NewReader(cfg)); err != nil {
+		t.Fatalf("PushBlob(staging): %v", err)
+	}
+	for repo, err := range hosted.Repositories(ctx, "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if storage.IsStagingRepo(repo) {
+			t.Fatalf("hosted.Repositories leaked staging repo %q", repo)
+		}
+	}
+	for summary, err := range raw.Catalog(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if storage.IsStagingRepo(summary.Name) {
+			t.Fatalf("sqlite.Catalog leaked staging repo %q", summary.Name)
+		}
+	}
+	if _, err := hosted.MountBlob(ctx, stagingRepo, "acme/promoted", cfgDesc.Digest); err != nil {
+		t.Fatalf("MountBlob(staging -> acme/promoted): %v", err)
+	}
+	if err := hosted.DeleteBlob(ctx, stagingRepo, cfgDesc.Digest); err != nil {
+		t.Fatalf("DeleteBlob(staging): %v", err)
+	}
+	if err := pruner.PruneEmptyRepository(ctx, stagingRepo); err != nil {
+		t.Fatalf("PruneEmptyRepository(staging): %v", err)
+	}
+
+	// Verify Redirecter + TagHistory preservation and guards on both hosted and cache wrappers.
+	withRedirect := &fakeRedirectRegistry{Registry: raw}
+	hostedFull := storage.NewHostedRegistry(withRedirect, labels)
+	rdHosted, ok := hostedFull.(ociserver.Redirecter)
+	if !ok {
+		t.Fatal("NewHostedRegistry dropped ociserver.Redirecter")
+	}
+	if _, ok := hostedFull.(oci.TagHistory); !ok {
+		t.Fatal("NewHostedRegistry full wrapper dropped oci.TagHistory")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v2/cairn-staging/uploads/blobs/"+string(cfgDesc.Digest), nil)
+	if ok, _, _ := rdHosted.Redirect(req, cfgDesc, stagingRepo); ok {
+		t.Fatal("hosted Redirect unexpectedly allowed staging repo")
+	}
+	if ok, _, _ := rdHosted.Redirect(req, cfgDesc, storage.InternalRepoPrefix+"labels"); ok {
+		t.Fatal("hosted Redirect unexpectedly allowed internal repo")
+	}
+	if ok, target, err := rdHosted.Redirect(req, cfgDesc, "acme/app"); err != nil || !ok || target == "" {
+		t.Fatalf("hosted Redirect(acme/app) = (%t, %q, %v); want redirect", ok, target, err)
+	}
+
+	cacheFull := storage.NewCacheRegistry(withRedirect, labels, "dockerhub", "id-1")
+	if _, ok := cacheFull.(oci.TagHistory); !ok {
+		t.Fatal("NewCacheRegistry dropped oci.TagHistory")
+	}
+	rdCache, ok := cacheFull.(ociserver.Redirecter)
+	if !ok {
+		t.Fatal("NewCacheRegistry dropped ociserver.Redirecter")
+	}
+	// cacheFull must block writes/mounts/resumes/referrers/redirects targeting hosted repo "acme/app".
+	if _, err := cacheFull.PushBlobChunkedResume(ctx, "acme/app", "sess", 0, 0); !errors.Is(err, oci.ErrDenied) {
+		t.Fatalf("cache.PushBlobChunkedResume(hosted) = %v; want ErrDenied", err)
+	}
+	if _, err := cacheFull.MountBlob(ctx, "acme/app", "library/app", cfgDesc.Digest); !errors.Is(err, oci.ErrNameUnknown) {
+		t.Fatalf("cache.MountBlob(from hosted) = %v; want ErrNameUnknown", err)
+	}
+	if _, err := cacheFull.MountBlob(ctx, "library/app", "acme/app", cfgDesc.Digest); !errors.Is(err, oci.ErrDenied) {
+		t.Fatalf("cache.MountBlob(to hosted) = %v; want ErrDenied", err)
+	}
+	for range cacheFull.Referrers(ctx, "acme/app", mDesc.Digest, nil) {
+		t.Fatal("cache.Referrers yielded results for hosted repo")
+	}
+	if ok, _, _ := rdCache.Redirect(req, cfgDesc, "acme/app"); ok {
+		t.Fatal("cache Redirect unexpectedly allowed hosted repo")
+	}
+	if ok, _, _ := rdCache.Redirect(req, cfgDesc, stagingRepo); ok {
+		t.Fatal("cache Redirect unexpectedly allowed staging repo")
 	}
 }

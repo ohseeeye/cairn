@@ -299,8 +299,8 @@ func (r *OCIRunner) syncTarget(ctx context.Context, t OCITarget) TargetStatus {
 }
 
 func (r *OCIRunner) checkDestinationSafe(ctx context.Context, dst, mirrorName string) error {
-	if storage.IsInternalRepo(dst) {
-		return errors.New("cannot mirror into internal repository")
+	if storage.IsInternalRepo(dst) || storage.IsStagingRepo(dst) {
+		return errors.New("cannot mirror into reserved repository")
 	}
 	if r.labels == nil {
 		return nil

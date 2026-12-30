@@ -125,3 +125,62 @@ func TestScopeRegistryEnforcesPermissions(t *testing.T) {
 		t.Fatalf("admin DeleteTag(secret/app): %v", err)
 	}
 }
+
+func TestScopeRegistryAnonymousLabelABAC(t *testing.T) {
+	raw := ocimem.New()
+	seedRepo(t, raw, "team/app", "v1")
+	seedRepo(t, raw, "private/app", "v1")
+
+	hash, err := HashBcrypt("pw", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewAuthenticator(AuthenticatorOptions{
+		Users: []User{
+			{Username: "admin", PasswordHash: hash},
+		},
+		AnonymousPermissions: []Permission{
+			{
+				Labels:  map[string]string{"visibility": "public"},
+				Actions: []Action{ActionPull},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SetLabelLookup is intentionally called AFTER NewAuthenticator to verify
+	// scopedRegistry attaches the current label lookup dynamically to anonymous principals.
+	a.SetLabelLookup(func(repo string) map[string]string {
+		if repo == "team/app" {
+			return map[string]string{"visibility": "public"}
+		}
+		return nil
+	})
+
+	scoped := a.ScopeRegistry(raw)
+
+	// Anonymous call without a pre-attached context principal must read team/app
+	// via label ABAC and be denied on private/app.
+	br, err := scoped.GetTag(t.Context(), "team/app", "v1")
+	if err != nil {
+		t.Fatalf("anonymous GetTag(team/app, v1) = %v; want nil", err)
+	}
+	_ = br.Close()
+
+	if _, err := scoped.GetTag(t.Context(), "private/app", "v1"); !errors.Is(err, oci.ErrUnauthorized) {
+		t.Fatalf("anonymous GetTag(private/app, v1) = %v; want ErrUnauthorized", err)
+	}
+
+	var repos []string
+	for repo, err := range scoped.Repositories(t.Context(), "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		repos = append(repos, repo)
+	}
+	if !slices.Equal(repos, []string{"team/app"}) {
+		t.Fatalf("anonymous Repositories = %v; want [team/app]", repos)
+	}
+}

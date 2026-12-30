@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -71,6 +72,10 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			return
 		}
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
+			if isBlockedV2StagingRequest(r) {
+				http.NotFound(w, r)
+				return
+			}
 			ociHandler.ServeHTTP(w, r)
 			return
 		}
@@ -88,6 +93,17 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 		}
 		http.NotFound(w, r)
 	}), nil
+}
+
+func isBlockedV2StagingRequest(r *http.Request) bool {
+	if storage.IsStagingRepo(r.URL.Query().Get("from")) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/v2/")
+	if !ok || rest == "" {
+		return false
+	}
+	return storage.IsStagingRepo(rest)
 }
 
 func isGitSmartHTTPPath(path string) bool {
