@@ -49,6 +49,13 @@ type catalogPageData struct {
 	Tabs           []filterTab
 	Items          []catalogItem
 	TotalCount     int
+	FilteredCount  int
+	Page           int
+	TotalPages     int
+	ShowingStart   int
+	ShowingEnd     int
+	PrevPageURL    string
+	NextPageURL    string
 	CanCreateGit   bool
 	FlashMsg       string
 	FlashErr       string
@@ -529,6 +536,16 @@ const catalogContentHTML = `
       </div>
     {{end}}
   </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.FilteredCount}}</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
 {{else}}
   <div class="card empty">
     <h2>{{if .Query}}No matching repositories or packages{{else}}Registry is empty{{end}}</h2>

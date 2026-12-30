@@ -67,15 +67,27 @@ type GCStatus struct {
 // GCRunner periodically invokes a [GarbageCollector] in the background until
 // its context is canceled.
 type GCRunner struct {
-	collector GarbageCollector
-	interval  time.Duration
-	opts      GCOptions
-	logger    *slog.Logger
+	collector  GarbageCollector
+	interval   time.Duration
+	opts       GCOptions
+	logger     *slog.Logger
+	afterSweep func(context.Context, GCStats)
 
 	mu      sync.RWMutex
 	runs    int64
 	hasLast bool
 	last    GCStats
+}
+
+// SetAfterSweep registers a callback invoked after each successful non-dry-run
+// GC sweep (for example, to refresh an in-memory label cache).
+func (r *GCRunner) SetAfterSweep(fn func(context.Context, GCStats)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.afterSweep = fn
+	r.mu.Unlock()
 }
 
 // NewGCRunner constructs a background GC runnable. Zero interval defaults to
@@ -159,7 +171,12 @@ func (r *GCRunner) RunOnce(ctx context.Context) (GCStats, error) {
 	r.runs++
 	r.hasLast = true
 	r.last = stats
+	afterSweep := r.afterSweep
 	r.mu.Unlock()
+
+	if err == nil && !stats.DryRun && afterSweep != nil {
+		afterSweep(ctx, stats)
+	}
 	return stats, err
 }
 

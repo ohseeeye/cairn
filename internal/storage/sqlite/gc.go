@@ -192,7 +192,18 @@ WHERE created_at < ?
 			if err := execute(conn, "DELETE FROM repository WHERE id=?", er.id); err != nil {
 				return err
 			}
-			if err := execute(conn, "DELETE FROM repo_labels WHERE repo=?", er.name); err != nil {
+			// Preserve admin-configured user labels (such as visibility=public or
+			// project=...) on pruned empty repos; delete labels only when every
+			// remaining label on the repo is an automatic system label.
+			const deleteSystemOnlyLabelsSQL = `
+DELETE FROM repo_labels
+WHERE repo = ?
+  AND NOT EXISTS (
+    SELECT 1 FROM repo_labels rl2
+    WHERE rl2.repo = repo_labels.repo
+      AND rl2.label_key NOT IN (?, ?, ?)
+  )`
+			if err := execute(conn, deleteSystemOnlyLabelsSQL, er.name, storage.LabelOrigin, storage.LabelUpstream, storage.LabelUpstreamID); err != nil {
 				return err
 			}
 		}

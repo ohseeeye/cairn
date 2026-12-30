@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -48,10 +50,17 @@ type ociRepoListRow struct {
 
 type ociReposPageData struct {
 	basePageData
-	Query      string
-	Scope      string // "all", "oci", "backing", "cached"
-	Rows       []ociRepoListRow
-	TotalCount int
+	Query         string
+	Scope         string // "all", "oci", "backing", "cached"
+	Rows          []ociRepoListRow
+	TotalCount    int
+	FilteredCount int
+	Page          int
+	TotalPages    int
+	ShowingStart  int
+	ShowingEnd    int
+	PrevPageURL   string
+	NextPageURL   string
 }
 
 type ociTagRow struct {
@@ -75,6 +84,13 @@ type ociTagsPageData struct {
 	PullSnippet   string
 	Tags          []ociTagRow
 	InternalTags  []ociTagRow
+	TotalTags     int
+	Page          int
+	TotalPages    int
+	ShowingStart  int
+	ShowingEnd    int
+	PrevPageURL   string
+	NextPageURL   string
 	CanPush       bool
 	CanDelete     bool
 	IsCached      bool
@@ -305,14 +321,54 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 		}
 	}
 
+	const pageSize = 50
+	totalFiltered := len(filtered)
+	page, totalPages, start, end := paginateBounds(r.URL.Query().Get("page"), totalFiltered, pageSize)
+	pageRows := filtered[start:end]
+	prevPageURL, nextPageURL := "", ""
+	if page > 1 {
+		prevPageURL = ociReposPageURL(scope, q, page-1)
+	}
+	if page < totalPages {
+		nextPageURL = ociReposPageURL(scope, q, page+1)
+	}
+	showingStart := 0
+	if totalFiltered > 0 {
+		showingStart = start + 1
+	}
+
 	data := ociReposPageData{
-		basePageData: h.baseData(r, p, "OCI Explorer", "oci"),
-		Query:        q,
-		Scope:        scope,
-		Rows:         filtered,
-		TotalCount:   len(allRows),
+		basePageData:  h.baseData(r, p, "OCI Explorer", "oci"),
+		Query:         q,
+		Scope:         scope,
+		Rows:          pageRows,
+		TotalCount:    len(allRows),
+		FilteredCount: totalFiltered,
+		Page:          page,
+		TotalPages:    totalPages,
+		ShowingStart:  showingStart,
+		ShowingEnd:    end,
+		PrevPageURL:   prevPageURL,
+		NextPageURL:   nextPageURL,
 	}
 	renderTemplate(w, r, ociReposTmpl, data)
+}
+
+func ociReposPageURL(scope, q string, page int) string {
+	v := url.Values{}
+	if scope != "" && scope != "all" {
+		v.Set("scope", scope)
+	}
+	if q != "" {
+		v.Set("q", q)
+	}
+	if page > 1 {
+		v.Set("page", strconv.Itoa(page))
+	}
+	if len(v) == 0 {
+		return "/_oci"
+	}
+	return "/_oci?" + v.Encode()
 }
 
 func (h *handler) handleOCIPath(w http.ResponseWriter, r *http.Request, p auth.Principal, rawPath string) {
@@ -386,53 +442,166 @@ func (h *handler) authorizeOCIPull(w http.ResponseWriter, r *http.Request, p aut
 	return false
 }
 
+func isInternalOCITag(tag string) bool {
+	return tag == "_index" || tag == "_refs" || tag == "_staged" || strings.HasPrefix(tag, "_comp_")
+}
+
 func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p auth.Principal, repo string) {
 	ctx := r.Context()
-	var tagNames []string
-	for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
-		if err != nil {
-			if errors.Is(err, oci.ErrNameUnknown) {
+	const tagsPageSize = 50
+
+	var (
+		userTags      []ociTagRow
+		internalTags  []ociTagRow
+		artifactTypes []string
+		totalUserTags int
+		page          = 1
+		totalPages    = 1
+		showingStart  int
+		showingEnd    int
+	)
+
+	if h.opts.Manifests != nil {
+		// Indexed SQLite path: fetch all tagged manifests in one query instead of
+		// issuing N sequential GetTag reads.
+		tagged := true
+		var allUserTags []ociTagRow
+		atSeen := make(map[string]struct{})
+		for desc, err := range h.opts.Manifests.Manifests(ctx, repo, &storage.ManifestSearchParameters{Tagged: &tagged}) {
+			if err != nil {
+				if errors.Is(err, oci.ErrNameUnknown) {
+					http.NotFound(w, r)
+					return
+				}
+				if errors.Is(err, oci.ErrDenied) {
+					http.Error(w, "access denied", http.StatusForbidden)
+					return
+				}
+				http.Error(w, "failed to list tags", http.StatusInternalServerError)
+				return
+			}
+			var tags []string
+			if rawTags := desc.Annotations[storage.ManifestTagsAnnotation]; rawTags != "" {
+				_ = json.Unmarshal([]byte(rawTags), &tags)
+			}
+			if desc.ArtifactType != "" {
+				if _, ok := atSeen[desc.ArtifactType]; !ok {
+					atSeen[desc.ArtifactType] = struct{}{}
+					artifactTypes = append(artifactTypes, desc.ArtifactType)
+				}
+			}
+			typeLabel := shortMediaType(desc.MediaType)
+			if desc.ArtifactType != "" {
+				typeLabel = shortMediaType(desc.ArtifactType)
+			}
+			for _, tag := range tags {
+				row := ociTagRow{
+					Tag:          tag,
+					Digest:       string(desc.Digest),
+					ShortDigest:  shortDigest(desc.Digest),
+					ArtifactType: desc.ArtifactType,
+					TypeLabel:    typeLabel,
+					Size:         formatBytes(desc.Size),
+					DetailURL:    "/_oci/" + repo + ":" + url.PathEscape(tag),
+					IsInternal:   isInternalOCITag(tag),
+				}
+				if row.IsInternal {
+					internalTags = append(internalTags, row)
+				} else {
+					allUserTags = append(allUserTags, row)
+				}
+			}
+		}
+		if len(allUserTags) == 0 && len(internalTags) == 0 {
+			if r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
 				http.NotFound(w, r)
 				return
 			}
-			if errors.Is(err, oci.ErrDenied) {
-				http.Error(w, "access denied", http.StatusForbidden)
+		}
+		slices.SortFunc(allUserTags, func(a, b ociTagRow) int { return strings.Compare(a.Tag, b.Tag) })
+		slices.SortFunc(internalTags, func(a, b ociTagRow) int { return strings.Compare(a.Tag, b.Tag) })
+		totalUserTags = len(allUserTags)
+		var start, end int
+		page, totalPages, start, end = paginateBounds(r.URL.Query().Get("page"), totalUserTags, tagsPageSize)
+		userTags = allUserTags[start:end]
+		if totalUserTags > 0 {
+			showingStart = start + 1
+			showingEnd = end
+		}
+	} else {
+		var userTagNames, internalTagNames []string
+		for tag, err := range h.scopedReg.Tags(ctx, repo, nil) {
+			if err != nil {
+				if errors.Is(err, oci.ErrNameUnknown) {
+					http.NotFound(w, r)
+					return
+				}
+				if errors.Is(err, oci.ErrDenied) {
+					http.Error(w, "access denied", http.StatusForbidden)
+					return
+				}
+				http.Error(w, "failed to list tags", http.StatusInternalServerError)
 				return
 			}
-			http.Error(w, "failed to list tags", http.StatusInternalServerError)
-			return
+			if isInternalOCITag(tag) {
+				internalTagNames = append(internalTagNames, tag)
+			} else {
+				userTagNames = append(userTagNames, tag)
+			}
 		}
-		tagNames = append(tagNames, tag)
-	}
-	if len(tagNames) == 0 {
-		// Still allow viewing an empty/deleted repo if flash message is present; otherwise 404.
-		if r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
-			http.NotFound(w, r)
-			return
+		if len(userTagNames) == 0 && len(internalTagNames) == 0 {
+			// Still allow viewing an empty/deleted repo if flash message is present; otherwise 404.
+			if r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		totalUserTags = len(userTagNames)
+		var start, end int
+		page, totalPages, start, end = paginateBounds(r.URL.Query().Get("page"), totalUserTags, tagsPageSize)
+		pageTagNames := userTagNames[start:end]
+		if totalUserTags > 0 {
+			showingStart = start + 1
+			showingEnd = end
+		}
+
+		// Inspect only the current page's user tags + internal tags with bounded 8-way concurrency.
+		userTags = make([]ociTagRow, len(pageTagNames))
+		internalTags = make([]ociTagRow, len(internalTagNames))
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for i, tag := range pageTagNames {
+			wg.Add(1)
+			go func(idx int, t string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				userTags[idx] = h.inspectTagRow(ctx, repo, t)
+			}(i, tag)
+		}
+		for i, tag := range internalTagNames {
+			wg.Add(1)
+			go func(idx int, t string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				internalTags[idx] = h.inspectTagRow(ctx, repo, t)
+			}(i, tag)
+		}
+		wg.Wait()
+
+		for _, row := range userTags {
+			if row.ArtifactType != "" {
+				artifactTypes = append(artifactTypes, row.ArtifactType)
+			}
+		}
+		for _, row := range internalTags {
+			if row.ArtifactType != "" {
+				artifactTypes = append(artifactTypes, row.ArtifactType)
+			}
 		}
 	}
 
-	var userTags, internalTags []ociTagRow
-	for _, tag := range tagNames {
-		row := h.inspectTagRow(ctx, repo, tag)
-		if row.IsInternal {
-			internalTags = append(internalTags, row)
-		} else {
-			userTags = append(userTags, row)
-		}
-	}
-
-	var artifactTypes []string
-	for _, row := range userTags {
-		if row.ArtifactType != "" {
-			artifactTypes = append(artifactTypes, row.ArtifactType)
-		}
-	}
-	for _, row := range internalTags {
-		if row.ArtifactType != "" {
-			artifactTypes = append(artifactTypes, row.ArtifactType)
-		}
-	}
 	ecoKey, ecoLabel, displayName := classifyRepository(repo, artifactTypes, nil, len(userTags)+len(internalTags) > 0)
 	forgeURL := ""
 	if ecoKey == "git" {
@@ -447,6 +616,19 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
 	}
 
+	baseTagsURL := "/_oci/" + repo + "/tags/list"
+	prevPageURL, nextPageURL := "", ""
+	if page > 1 {
+		if page == 2 {
+			prevPageURL = baseTagsURL
+		} else {
+			prevPageURL = baseTagsURL + "?page=" + strconv.Itoa(page-1)
+		}
+	}
+	if page < totalPages {
+		nextPageURL = baseTagsURL + "?page=" + strconv.Itoa(page+1)
+	}
+
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
 	isMirrored := h.isMirrored(repo)
 	data := ociTagsPageData{
@@ -458,6 +640,13 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		PullSnippet:   pullSnippet,
 		Tags:          userTags,
 		InternalTags:  internalTags,
+		TotalTags:     totalUserTags,
+		Page:          page,
+		TotalPages:    totalPages,
+		ShowingStart:  showingStart,
+		ShowingEnd:    showingEnd,
+		PrevPageURL:   prevPageURL,
+		NextPageURL:   nextPageURL,
 		CanPush:       h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionPush),
 		CanDelete:     h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionDelete),
 		IsCached:      isCached,
@@ -466,7 +655,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		IsPublic:      isPublic,
 		UserLabels:    userLabels,
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
-		CurrentURL:    "/_oci/" + repo + "/tags/list",
+		CurrentURL:    baseTagsURL,
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
 	}
@@ -477,7 +666,7 @@ func (h *handler) inspectTagRow(ctx context.Context, repo, tag string) ociTagRow
 	row := ociTagRow{
 		Tag:        tag,
 		DetailURL:  "/_oci/" + repo + ":" + url.PathEscape(tag),
-		IsInternal: tag == "_index" || tag == "_refs",
+		IsInternal: isInternalOCITag(tag),
 	}
 	mr, err := h.scopedReg.GetTag(ctx, repo, tag)
 	if err != nil {

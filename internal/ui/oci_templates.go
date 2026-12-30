@@ -62,6 +62,16 @@ const ociReposContentHTML = `
       </tbody>
     </table>
   </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.FilteredCount}}</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
 {{else}}
   <div class="card empty">
     <h2>No OCI repositories found</h2>
@@ -90,7 +100,7 @@ const ociTagsContentHTML = `
   <div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
-      <span class="badge badge-tag">{{len .Tags}} {{if eq (len .Tags) 1}}tag{{else}}tags{{end}}</span>
+      <span class="badge badge-tag">{{.TotalTags}} {{if eq .TotalTags 1}}tag{{else}}tags{{end}}</span>
       {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
       {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
       {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
@@ -201,6 +211,16 @@ const ociTagsContentHTML = `
       </tbody>
     </table>
   </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:-8px 0 20px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.TotalTags}} tags</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
 {{else if not .InternalTags}}
   <div class="card empty" style="margin-bottom:20px;">
     <h2>No tags remaining</h2>

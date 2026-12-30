@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -348,6 +349,22 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 
 	sortCatalogItems(filtered, selectedSort)
 
+	const pageSize = 50
+	totalFiltered := len(filtered)
+	page, totalPages, start, end := paginateBounds(r.URL.Query().Get("page"), totalFiltered, pageSize)
+	pageItems := filtered[start:end]
+	prevPageURL, nextPageURL := "", ""
+	if page > 1 {
+		prevPageURL = catalogPageURL(selectedType, selectedOrigin, q, labelFilter, selectedSort, page-1)
+	}
+	if page < totalPages {
+		nextPageURL = catalogPageURL(selectedType, selectedOrigin, q, labelFilter, selectedSort, page+1)
+	}
+	showingStart := 0
+	if totalFiltered > 0 {
+		showingStart = start + 1
+	}
+
 	tabs := make([]filterTab, 0, len(allEcosystems)+1)
 	tabs = append(tabs, filterTab{
 		Key:    "all",
@@ -398,8 +415,15 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		SortTabs:       sortTabs,
 		HasCached:      cachedCount > 0 || mirroredCount > 0 || selectedOrigin != "all",
 		Tabs:           tabs,
-		Items:          filtered,
+		Items:          pageItems,
 		TotalCount:     len(items),
+		FilteredCount:  totalFiltered,
+		Page:           page,
+		TotalPages:     totalPages,
+		ShowingStart:   showingStart,
+		ShowingEnd:     end,
+		PrevPageURL:    prevPageURL,
+		NextPageURL:    nextPageURL,
 		CanCreateGit:   h.opts.AllowManage && h.opts.GitEnabled && (h.opts.Auth == nil || p.HasAnyAction(auth.ActionPush)),
 		FlashMsg:       r.URL.Query().Get("msg"),
 		FlashErr:       r.URL.Query().Get("err"),
@@ -408,6 +432,10 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 }
 
 func catalogFilterURL(ecoType, origin, q, label, sortBy string) string {
+	return catalogPageURL(ecoType, origin, q, label, sortBy, 1)
+}
+
+func catalogPageURL(ecoType, origin, q, label, sortBy string, page int) string {
 	v := url.Values{}
 	if ecoType != "" && ecoType != "all" {
 		v.Set("type", ecoType)
@@ -424,10 +452,30 @@ func catalogFilterURL(ecoType, origin, q, label, sortBy string) string {
 	if sortBy != "" && sortBy != "name" {
 		v.Set("sort", sortBy)
 	}
+	if page > 1 {
+		v.Set("page", strconv.Itoa(page))
+	}
 	if len(v) == 0 {
 		return "/"
 	}
 	return "/?" + v.Encode()
+}
+
+func paginateBounds(rawPage string, total, pageSize int) (page, totalPages, start, end int) {
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	totalPages = max(1, (total+pageSize-1)/pageSize)
+	page = 1
+	if n, err := strconv.Atoi(strings.TrimSpace(rawPage)); err == nil && n > 1 {
+		page = n
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	start = min((page-1)*pageSize, total)
+	end = min(start+pageSize, total)
+	return page, totalPages, start, end
 }
 
 func compareCatalogByName(a, b catalogItem) int {

@@ -116,15 +116,30 @@ func sortedMapKeys(m map[string]string) []string {
 	return keys
 }
 
+var queryAnnotationKeys = []string{
+	"org.opencontainers.image.title",
+	"org.opencontainers.image.description",
+	"org.ohseeeye.npm.package",
+	"org.ohseeeye.go.module",
+	"org.ohseeeye.cargo.crate",
+	"org.ohseeeye.nuget.id",
+	"org.ohseeeye.composer.package",
+	"org.ohseeeye.maven.group_id",
+	"org.ohseeeye.maven.artifact_id",
+	"org.ohseeeye.rubygems.gem",
+	"org.ohseeeye.generic.package",
+	"org.ohseeeye.apt.package",
+	"org.ohseeeye.git.repo",
+}
+
 func matchRepoQuery(summary storage.RepositorySummary, queryLower string) bool {
 	if strings.Contains(strings.ToLower(summary.Name), queryLower) {
 		return true
 	}
-	if title := summary.Annotations["org.opencontainers.image.title"]; title != "" && strings.Contains(strings.ToLower(title), queryLower) {
-		return true
-	}
-	if desc := summary.Annotations["org.opencontainers.image.description"]; desc != "" && strings.Contains(strings.ToLower(desc), queryLower) {
-		return true
+	for _, k := range queryAnnotationKeys {
+		if v := summary.Annotations[k]; v != "" && strings.Contains(strings.ToLower(v), queryLower) {
+			return true
+		}
 	}
 	return false
 }
@@ -204,51 +219,88 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 			return err
 		}
 
-		for _, cand := range candidates {
-			summary := storage.RepositorySummary{Name: cand.name}
+		// Fetch tag counts, latest timestamp, artifact types, and latest-tag
+		// annotations across candidates in at most 2 batched SQL queries per chunk
+		// instead of 4 per-repository queries.
+		const catalogBatchSize = 500
+		type repoMeta struct {
+			tagCount      int
+			updatedAt     time.Time
+			artifactTypes []string
+			annotations   map[string]string
+		}
+		metaByID := make(map[int64]*repoMeta, len(candidates))
+		for start := 0; start < len(candidates); start += catalogBatchSize {
+			end := min(start+catalogBatchSize, len(candidates))
+			chunk := candidates[start:end]
+			idArgs := make([]any, len(chunk))
+			for i, c := range chunk {
+				idArgs[i] = c.id
+			}
+			ph := placeholders(len(chunk))
 
-			var tagCount int64
-			var latestNano int64
-			if err := rows(conn, `SELECT count(*), coalesce(max(created_at), 0) FROM tag WHERE repository_id=?`, func(s *sqlite.Stmt) error {
-				tagCount = s.ColumnInt64(0)
-				latestNano = s.ColumnInt64(1)
+			// Batched query 1: tag count, max(created_at), and distinct artifact types.
+			q1 := `SELECT t.repository_id, count(*), coalesce(max(t.created_at), 0), coalesce(group_concat(DISTINCT NULLIF(m.artifact_type, '')), '')
+				FROM tag t
+				LEFT JOIN manifests m ON m.repository_id=t.repository_id AND m.digest=t.digest
+				WHERE t.repository_id IN (` + ph + `)
+				GROUP BY t.repository_id`
+			if err := rows(conn, q1, func(s *sqlite.Stmt) error {
+				rid := s.ColumnInt64(0)
+				rm := &repoMeta{
+					tagCount: int(s.ColumnInt64(1)),
+				}
+				if latestNano := s.ColumnInt64(2); latestNano > 0 {
+					rm.updatedAt = time.Unix(0, latestNano).UTC()
+				}
+				if rawTypes := s.ColumnText(3); rawTypes != "" {
+					types := strings.Split(rawTypes, ",")
+					slices.Sort(types)
+					rm.artifactTypes = types
+				}
+				metaByID[rid] = rm
 				return nil
-			}, cand.id); err != nil {
+			}, idArgs...); err != nil {
 				return err
 			}
-			summary.TagCount = int(tagCount)
-			if latestNano > 0 {
-				summary.UpdatedAt = time.Unix(0, latestNano).UTC()
+
+			// Batched query 2: annotations of each repository's newest tag.
+			q2 := `WITH latest AS (
+				SELECT repository_id, digest,
+				       ROW_NUMBER() OVER (PARTITION BY repository_id ORDER BY created_at DESC, name DESC) AS rn
+				FROM tag
+				WHERE repository_id IN (` + ph + `)
+			)
+			SELECT l.repository_id, ma.annotation_key, ma.annotation_value
+			FROM latest l
+			JOIN manifest_annotations ma
+			  ON ma.repository_id=l.repository_id AND ma.manifest=l.digest
+			WHERE l.rn=1`
+			if err := rows(conn, q2, func(s *sqlite.Stmt) error {
+				rid := s.ColumnInt64(0)
+				rm := metaByID[rid]
+				if rm == nil {
+					rm = &repoMeta{}
+					metaByID[rid] = rm
+				}
+				if rm.annotations == nil {
+					rm.annotations = make(map[string]string)
+				}
+				rm.annotations[s.ColumnText(1)] = s.ColumnText(2)
+				return nil
+			}, idArgs...); err != nil {
+				return err
 			}
+		}
 
-			if tagCount > 0 {
-				if err := rows(conn, `SELECT DISTINCT m.artifact_type FROM tag t JOIN manifests m ON m.repository_id=t.repository_id AND m.digest=t.digest WHERE t.repository_id=? AND m.artifact_type<>'' ORDER BY m.artifact_type ASC`, func(s *sqlite.Stmt) error {
-					summary.ArtifactTypes = append(summary.ArtifactTypes, s.ColumnText(0))
-					return nil
-				}, cand.id); err != nil {
-					return err
-				}
-
-				var latestDigest string
-				if err := rows(conn, `SELECT digest FROM tag WHERE repository_id=? ORDER BY created_at DESC, name DESC LIMIT 1`, func(s *sqlite.Stmt) error {
-					latestDigest = s.ColumnText(0)
-					return nil
-				}, cand.id); err != nil {
-					return err
-				}
-				if latestDigest != "" {
-					if err := rows(conn, `SELECT annotation_key, annotation_value FROM manifest_annotations WHERE repository_id=? AND manifest=?`, func(s *sqlite.Stmt) error {
-						if summary.Annotations == nil {
-							summary.Annotations = make(map[string]string)
-						}
-						summary.Annotations[s.ColumnText(0)] = s.ColumnText(1)
-						return nil
-					}, cand.id, latestDigest); err != nil {
-						return err
-					}
-				}
+		for _, cand := range candidates {
+			summary := storage.RepositorySummary{Name: cand.name}
+			if rm := metaByID[cand.id]; rm != nil {
+				summary.TagCount = rm.tagCount
+				summary.UpdatedAt = rm.updatedAt
+				summary.ArtifactTypes = rm.artifactTypes
+				summary.Annotations = rm.annotations
 			}
-
 			if queryLower != "" && !matchRepoQuery(summary, queryLower) {
 				continue
 			}

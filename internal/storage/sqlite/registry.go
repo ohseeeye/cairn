@@ -120,7 +120,7 @@ type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
 	// Manifest structure and descriptors are still validated. Default false.
 	AllowSparseManifests bool
-	// PoolSize defaults to four when zero. Negative values are invalid.
+	// PoolSize defaults to eight when zero. Negative values are invalid.
 	PoolSize int
 }
 
@@ -161,7 +161,7 @@ func New(dir string, opts *Options) (*Registry, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("directory must not be empty")
 	}
-	size := 4
+	size := 8
 	if opts != nil {
 		if opts.PoolSize < 0 {
 			return nil, fmt.Errorf("pool size must not be negative")
@@ -193,6 +193,9 @@ func New(dir string, opts *Options) (*Registry, error) {
 		PoolSize: size,
 		PrepareConn: func(conn *sqlite.Conn) error {
 			if err := execute(conn, "PRAGMA foreign_keys=ON"); err != nil {
+				return err
+			}
+			if err := execute(conn, "PRAGMA busy_timeout=5000"); err != nil {
 				return err
 			}
 			return execute(conn, "PRAGMA synchronous=FULL")

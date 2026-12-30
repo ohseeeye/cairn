@@ -169,9 +169,10 @@ file paths (`secret_access_key_file`, `session_token_file`) resolve beside the
 YAML file.
 
 When running multiple Cairn instances against `storage.s3` with `auth.basic`
-and the web UI enabled, note that `ociui` login sessions are currently stored
-in memory per instance — configure sticky sessions on your load balancer or
-disable the UI (`ui.enabled: false`). `/v2` OCI requests are stateless.
+and the web UI enabled, set `ui.session_secret_file` to a shared 32-byte key
+file so HMAC-signed login cookies verify across every replica (without it, each
+S3 instance generates an ephemeral secret and requires sticky sessions). `/v2`
+OCI requests are stateless.
 
 ### Server (`server`)
 
@@ -296,10 +297,10 @@ upstreams:
 ```
 
 Cache routes are read-only to downstream clients (`ocimiddleware.ReadOnly`) and
-each upstream uses dedicated sparse-capable cache storage (under
-`<data>/caches/<name>-<identity>/` for SQLite; `<prefix>/caches/<name>-<identity>/`
-in the same bucket for S3; ephemeral for memory). Relative `password_file`
-paths resolve beside the YAML file.
+share combined local storage (SQLite, S3, or memory) using sparse-capable cache
+views with `origin=cached`, `upstream=<name>`, and `upstream_id=<hash>` labels
+for deduplicated blobs and strict isolation from hosted repositories. Relative
+`password_file` paths resolve beside the YAML file.
 
 Optional per-upstream fields:
 
