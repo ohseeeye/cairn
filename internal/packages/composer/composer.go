@@ -424,7 +424,7 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, 
 	zipLayer.Annotations = map[string]string{
 		"org.opencontainers.image.title": zipFilename(pkgName, version),
 	}
-	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, packages.EncodeTag(version), ArtifactType, &metaDesc, []oci.Descriptor{zipLayer}, map[string]string{
+	if _, err := packages.PushImageManifest(r.Context(), h.deps.Registry, repo, packages.EncodeCacheTag("v", version), ArtifactType, &metaDesc, []oci.Descriptor{zipLayer}, map[string]string{
 		AnnotationPackage:                      pkgName,
 		AnnotationVersion:                      version,
 		"org.opencontainers.image.title":       pkgName,
@@ -613,7 +613,7 @@ func (h *handler) handleDistDownload(w http.ResponseWriter, r *http.Request, tai
 }
 
 func (h *handler) tryServeZip(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo, pkgName, version string) (bool, error) {
-	m, _, err := packages.ReadManifest(r.Context(), reg, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(r.Context(), reg, repo, packages.EncodeCacheTag("v", version))
 	if err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) || errors.Is(err, oci.ErrManifestInvalid) {
 			return false, nil
@@ -679,7 +679,7 @@ func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rawPkg, r
 		writeComposerError(w, http.StatusNotFound, "version not found")
 		return
 	}
-	_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeTag(version))
+	_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeCacheTag("v", version))
 	w.WriteHeader(http.StatusNoContent)
 }
 

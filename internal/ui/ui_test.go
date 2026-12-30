@@ -298,7 +298,7 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 				"example.com/acme/lib",
 				"v1.2.3",
 				"GOPROXY=https://cairn.example.com/pkg/go go get example.com/acme/lib@v1.2.3",
-				"/example.com/acme/lib/go/tags/list",
+				"/_oci/example.com/acme/lib/go/tags/list",
 			},
 		},
 		{
@@ -309,7 +309,7 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 				"Install and enjoy.",
 				"latest: 1.0.0",
 				"npm install @acme/sdk",
-				"/acme/sdk/npm/tags/list",
+				"/_oci/acme/sdk/npm/tags/list",
 			},
 		},
 		{
@@ -321,7 +321,7 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 				"bdist_wheel",
 				"&gt;=3.10",
 				"pip install --index-url https://cairn.example.com/pkg/pypi/simple/ acme-py",
-				"/acme-py/pypi/tags/list",
+				"/_oci/acme-py/pypi/tags/list",
 			},
 		},
 		{
@@ -333,7 +333,7 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 				"0.1.0",
 				"yanked",
 				"sparse&#43;https://cairn.example.com/pkg/cargo/index/",
-				"/acme-rs/cargo/tags/list",
+				"/_oci/acme-rs/cargo/tags/list",
 			},
 		},
 		{
@@ -345,7 +345,7 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 				"1.0.0",
 				"unlisted",
 				"dotnet nuget add source https://cairn.example.com/pkg/nuget/v3/index.json --name cairn",
-				"/acme.sdk/nuget/tags/list",
+				"/_oci/acme.sdk/nuget/tags/list",
 			},
 		},
 	}
@@ -390,13 +390,19 @@ func TestForgeUICatalogAndPackageDetails(t *testing.T) {
 		t.Errorf("GET /favicon.svg = %d (%q); want 200 image/svg+xml", rec.Code, rec.Header().Get("Content-Type"))
 	}
 
-	// Pass-through to ociui: /_oci and /acme/app/tags/list.
-	for _, p := range []string{"/_oci", "/acme/app/tags/list"} {
+	// Native OCI Explorer routes live under /_oci/...
+	for _, p := range []string{"/_oci", "/_oci/acme/app/tags/list"} {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+p, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s = %d; want 200", p, rec.Code)
 		}
+	}
+	// Legacy unprefixed root OCI paths return 404.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/acme/app/tags/list", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /acme/app/tags/list = %d; want 404", rec.Code)
 	}
 
 	// Fallback catalog without CatalogSearch (e.g. memory / S3 backend).
@@ -547,7 +553,7 @@ func TestForgeUIAuthSessionsAndScoping(t *testing.T) {
 		t.Errorf("bob GET restricted package = %d; want 403", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "https://cairn.example.com/acme/app/tags/list", nil)
+	req = httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/acme/app/tags/list", nil)
 	req.AddCookie(bobCookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -555,7 +561,7 @@ func TestForgeUIAuthSessionsAndScoping(t *testing.T) {
 		t.Errorf("bob GET restricted ociui repo leaked tag or missed denial: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "https://cairn.example.com/public/app/tags/list", nil)
+	req = httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/public/app/tags/list", nil)
 	req.AddCookie(bobCookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -855,9 +861,9 @@ func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
 
 	// Native manifest page shows image config summary and Browse Files button for tar layer.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered:v1", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/demo/layered:v1", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /demo/layered:v1 = %d; want 200", rec.Code)
+		t.Fatalf("GET /_oci/demo/layered:v1 = %d; want 200", rec.Code)
 	}
 	mBody := rec.Body.String()
 	for _, want := range []string{"linux/amd64", "/bin/sh", "/app", "Browse Files", string(layerDesc.Digest)} {
@@ -868,12 +874,12 @@ func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
 
 	// Browse tar layer directory and file inside Cairn layout.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "greeting.txt") {
 		t.Fatalf("GET layer dir /etc = %d; missing greeting.txt", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc/greeting.txt", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/demo/layered/-/layer/"+string(layerDesc.Digest)+"/etc/greeting.txt", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hello from container layer") {
 		t.Fatalf("GET layer file = %d; missing content", rec.Code)
 	}
@@ -884,8 +890,8 @@ func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/demo/layered:latest") {
-		t.Fatalf("retag = %d loc=%q; want 303 /demo/layered:latest", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/_oci/demo/layered:latest") {
+		t.Fatalf("retag = %d loc=%q; want 303 /_oci/demo/layered:latest", rec.Code, rec.Header().Get("Location"))
 	}
 
 	// Delete tag latest via clean Manage POST.
@@ -894,12 +900,12 @@ func TestNativeOCIInspectorLayersAndManage(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/demo/layered/tags/list") {
-		t.Fatalf("delete-tag = %d loc=%q; want 303 tags/list", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/_oci/demo/layered/tags/list") {
+		t.Fatalf("delete-tag = %d loc=%q; want 303 /_oci/demo/layered/tags/list", rec.Code, rec.Header().Get("Location"))
 	}
 	// Verify latest is gone while v1 remains.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/demo/layered:latest", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/_oci/demo/layered:latest", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("deleted tag still returned %d; want 404", rec.Code)
 	}
@@ -1011,7 +1017,7 @@ func TestUIHostedCachedOriginAndLabelsEditor(t *testing.T) {
 	}
 
 	// Admin (alice) toggles acme/app public and sets project=cairn.
-	for _, form := range []string{"op=toggle-public&next=/acme/app/tags/list", "op=set&key=project&value=cairn&next=/acme/app/tags/list"} {
+	for _, form := range []string{"op=toggle-public&next=/_oci/acme/app/tags/list", "op=set&key=project&value=cairn&next=/_oci/acme/app/tags/list"} {
 		req := asAlice(httptest.NewRequest(http.MethodPost, "https://cairn.example.com/_manage/acme/app/labels", strings.NewReader(form)))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec = httptest.NewRecorder()
@@ -1110,4 +1116,73 @@ func TestCatalogDefaultNameOrderingAndUpdatedSort(t *testing.T) {
 		t.Fatalf("fallback GET / = %d; want 200", rec.Code)
 	}
 	assertOrder(t, rec.Body.String(), "alpha/service", "middle/service", "zeta/service")
+}
+
+func TestOCIContainerSuffixClassificationAndNamespacedRoutes(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	// Push ordinary OCI container images whose repository names happen to end in /go and /git
+	// or start with git/. On SQLite (indexed catalog), they must be classified as OCI, not Go/Git.
+	pushOCIImage(t, reg, "myorg/go", "latest", "Container image named myorg/go")
+	pushOCIImage(t, reg, "myorg/git", "v1", "Container image named myorg/git")
+	pushOCIImage(t, reg, "git/runner", "v1", "Container image under git/ namespace")
+
+	h, err := ui.New(ui.Options{
+		Registry:    reg,
+		Catalog:     reg,
+		Manifests:   reg,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatalf("ui.New: %v", err)
+	}
+
+	// Catalog under ?type=oci must list all three container images with /_oci/... detail links.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/?type=oci", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?type=oci = %d; want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"/_oci/myorg/go/tags/list",
+		"/_oci/myorg/git/tags/list",
+		"/_oci/git/runner/tags/list",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /?type=oci missing %q", want)
+		}
+	}
+
+	// ?type=go and ?type=git must NOT misclassify myorg/go or myorg/git.
+	for _, q := range []string{"/?type=go", "/?type=git"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d; want 200", q, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "myorg/go") || strings.Contains(rec.Body.String(), "myorg/git") {
+			t.Errorf("GET %s misclassified OCI container image as non-OCI", q)
+		}
+	}
+
+	// Namespaced /_oci/<repo>/tags/list renders 200 OK while unprefixed root paths return 404.
+	for _, p := range []string{"/_oci/myorg/go/tags/list", "/_oci/myorg/git/tags/list", "/_oci/git/runner/tags/list", "/_oci/git/runner:v1"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d; want 200", p, rec.Code)
+		}
+	}
+	for _, legacy := range []string{"/myorg/go/tags/list", "/git/runner/tags/list", "/myorg/go:latest"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+legacy, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET legacy root path %s = %d; want 404", legacy, rec.Code)
+		}
+	}
 }

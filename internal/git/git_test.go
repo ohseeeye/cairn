@@ -1,11 +1,13 @@
 package git_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
@@ -24,6 +27,7 @@ import (
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestRepoForGit(t *testing.T) {
@@ -906,5 +910,167 @@ func TestConcurrentInitialStateUpdatesAndCompactionRefRace(t *testing.T) {
 	gotContent, err := os.ReadFile(filepath.Join(cloneDir, "b.txt"))
 	if err != nil || string(gotContent) != "beta-only-in-old-pack\n" {
 		t.Fatalf("cloned revived branch b.txt = (%q, %v); want beta-only-in-old-pack", string(gotContent), err)
+	}
+}
+
+func makePktLine(s string) []byte {
+	return []byte(fmt.Sprintf("%04x%s", len(s)+4, s))
+}
+
+func TestProtocolValidationSSHShutdownAndBundleRouting(t *testing.T) {
+	ctx := t.Context()
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	store := gitpkg.NewStore(reg)
+	svc := gitpkg.NewService(store)
+	ociRepo := "acme/validate/git"
+	mainOID := strings.Repeat("a", 40)
+	zeroOID := strings.Repeat("0", 40)
+	if _, err := store.UpdateState(ctx, ociRepo, "acme/validate", func(s *gitpkg.RepoState) error {
+		s.Head = "refs/heads/main"
+		s.Refs["refs/heads/main"] = mainOID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Malformed OIDs in ReceivePack must be rejected before IngestPack without touching _refs.
+	for _, badCmd := range []string{
+		"INVALID " + zeroOID + " refs/heads/main\x00report-status\n",
+		zeroOID + " " + strings.Repeat("a", 39) + "Z refs/heads/other\x00report-status\n",
+	} {
+		var reqBuf, respBuf bytes.Buffer
+		reqBuf.Write(makePktLine(badCmd))
+		reqBuf.WriteString("0000")
+		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", &reqBuf, &respBuf); err == nil {
+			t.Errorf("ReceivePack accepted malformed OID command %q", badCmd)
+		}
+	}
+
+	// 2. Deleting default branch (refs/heads/main) and pushing invalid ref (refs/heads/.hidden) must be rejected.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{
+			name: "delete default branch",
+			cmd:  mainOID + " " + zeroOID + " refs/heads/main\x00report-status\n",
+			want: "ng refs/heads/main cannot delete default branch",
+		},
+		{
+			name: "dot-prefixed ref component",
+			cmd:  zeroOID + " " + zeroOID + " refs/heads/.hidden\x00report-status\n",
+			want: "ng refs/heads/.hidden invalid ref name",
+		},
+		{
+			name: "non-heads-or-tags ref",
+			cmd:  zeroOID + " " + zeroOID + " refs/notes/commits\x00report-status\n",
+			want: "ng refs/notes/commits invalid ref name",
+		},
+	} {
+		var reqBuf, respBuf bytes.Buffer
+		reqBuf.Write(makePktLine(tc.cmd))
+		reqBuf.WriteString("0000")
+		if err := svc.ReceivePack(ctx, ociRepo, "acme/validate", &reqBuf, &respBuf); err != nil {
+			t.Fatalf("%s: ReceivePack unexpected error: %v", tc.name, err)
+		}
+		if !strings.Contains(respBuf.String(), tc.want) {
+			t.Errorf("%s: response = %q; want substring %q", tc.name, respBuf.String(), tc.want)
+		}
+	}
+	st, _, err := store.LoadState(ctx, ociRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Refs["refs/heads/main"] != mainOID || len(st.Refs) != 1 {
+		t.Fatalf("_refs corrupted after rejected pushes: %+v", st.Refs)
+	}
+
+	// 3. Malformed want/have OIDs in UploadPack (v1 & v2) must be rejected.
+	{
+		var reqBuf, respBuf bytes.Buffer
+		reqBuf.Write(makePktLine("command=fetch\n"))
+		reqBuf.WriteString("0001")
+		reqBuf.Write(makePktLine("want NOT-A-VALID-OID\n"))
+		reqBuf.Write(makePktLine("done\n"))
+		reqBuf.WriteString("0000")
+		if err := svc.UploadPack(ctx, ociRepo, 2, true, &reqBuf, &respBuf); err == nil {
+			t.Error("UploadPack v2 accepted invalid want OID")
+		}
+	}
+
+	// 4. Idle open SSH connection must NOT deadlock SSHServer.Serve during ctx cancellation.
+	hostKey, err := gitpkg.LoadOrCreateHostKey(filepath.Join(t.TempDir(), "host_ed25519"))
+	if err != nil {
+		t.Fatalf("LoadOrCreateHostKey: %v", err)
+	}
+	sshSrv, err := gitpkg.NewSSHServer(gitpkg.SSHOptions{
+		Service: svc,
+		HostKey: hostKey,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHServer: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- sshSrv.Serve(srvCtx, ln, 150*time.Millisecond)
+	}()
+
+	client, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
+		User:            "git",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(hostKey)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		srvCancel()
+		t.Fatalf("ssh.Dial: %v", err)
+	}
+	defer client.Close()
+
+	// Cancel server context while client remains completely idle.
+	startShutdown := time.Now()
+	srvCancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("SSHServer.Serve returned error: %v", err)
+		}
+		if elapsed := time.Since(startShutdown); elapsed > 2*time.Second {
+			t.Fatalf("SSHServer.Serve shutdown took too long: %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSHServer.Serve deadlocked on idle SSH connection during shutdown")
+	}
+
+	// 5. Smart HTTP /bundle/ routing must not hijack UI browser paths containing /bundle/.
+	for _, uiPath := range []string{
+		"/git/acme/bundle/-/blob/main/internal/bundle/loader.go",
+		"/git/acme/app/-/tree/main/bundle/foo",
+		"/git/acme/bundle/info/other",
+	} {
+		if gitpkg.IsSmartHTTPPath(uiPath) {
+			t.Errorf("IsSmartHTTPPath(%q) = true; want false", uiPath)
+		}
+	}
+	const validBundlePath = "/git/acme/bundle.git/bundle/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if !gitpkg.IsSmartHTTPPath(validBundlePath) {
+		t.Errorf("IsSmartHTTPPath(%q) = false; want true", validBundlePath)
+	}
+	httpHandler := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	rec := httptest.NewRecorder()
+	httpHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/git/acme/bundle/-/blob/main/internal/bundle/loader.go", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("HTTPHandler on UI /-/ path = %d; want 404", rec.Code)
 	}
 }

@@ -8,9 +8,9 @@
 //   - GET  /git/<repo>...                           Git code browser, diffs, commits & archives
 //   - GET  /status                                  Read-only registry status & upstreams
 //   - GET  /_oci                                    Native OCI Explorer repository index
-//   - GET  /<repo>/tags/list, /<repo>:<tag>, /<repo>@<digest>
+//   - GET  /_oci, /_oci/<repo>/tags/list, /_oci/<repo>:<tag>, /_oci/<repo>@<digest>
 //     Native OCI tag, manifest, layer & referrer inspector
-//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest}
+//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest,labels}
 //     CSRF-protected, permission-scoped OCI management
 //   - GET  /_login, POST /_login, POST /_logout     Browser session authentication
 package ui
@@ -191,10 +191,27 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handlePackageDetail(w, r, principal)
+	case strings.HasPrefix(r.URL.Path, "/_manage/"):
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/_manage/")
+		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.handleOCIManage(w, r, principal, rest)
+		})).ServeHTTP(w, r)
 	case r.URL.Path == "/_oci":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		h.handleOCIRepos(w, r, principal)
+	case strings.HasPrefix(r.URL.Path, "/_oci/"):
+		h.handleOCIPath(w, r, principal, strings.TrimPrefix(r.URL.Path, "/_oci/"))
 	default:
-		h.handleOCIPath(w, r, principal)
+		http.NotFound(w, r)
 	}
 }
 

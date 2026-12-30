@@ -130,7 +130,7 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 	// 3. Singleflight-stream upstream zip into u.Cache.
 	sfKey := u.Name + "\x00dist\x00" + repo + "\x00" + version
 	_, err := h.distSF.Do(r.Context(), sfKey, func(ctx context.Context) (oci.Descriptor, error) {
-		tag := packages.EncodeTag(version)
+		tag := packages.EncodeCacheTag("v", version)
 		if desc, err := u.Cache.ResolveTag(ctx, repo, tag); err == nil {
 			return desc, nil
 		}

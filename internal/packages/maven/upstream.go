@@ -113,7 +113,7 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 }
 
 func findCachedLayer(ctx context.Context, reg oci.Registry, repo, version, filename string) (oci.Descriptor, bool) {
-	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeCacheTag("v", version))
 	if err != nil {
 		return oci.Descriptor{}, false
 	}

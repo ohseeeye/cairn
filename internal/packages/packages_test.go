@@ -14,6 +14,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 type stubModule struct {
@@ -72,8 +73,13 @@ func TestEncodeDecodeTagRoundTrip(t *testing.T) {
 	}{
 		{"v1.2.3", "v1.2.3"},
 		{"v1.2.3-alpha.1", "v1.2.3-alpha.1"},
-		{"v2.0.0+incompatible", "v2.0.0_2b_incompatible"},
-		{"1.0.0+build_1", "1.0.0_2b_build_5f_1"},
+		{"v2.0.0+incompatible", "v2.0.0_x2b_incompatible"},
+		{"1.0.0+build_1", "1.0.0_x2b_build_x5f_1"},
+		{"1_2b_3", "1_x5f_2b_x5f_3"},
+		{"1!2.0.0", "1_x21_2.0.0"},
+		{"1.0.0~RC1", "1.0.0_x7e_RC1"},
+		{".leading", "_x2e_leading"},
+		{"-leading", "_x2d_leading"},
 		{"v0.0.0-20261226170000-abcdef123456", "v0.0.0-20261226170000-abcdef123456"},
 	}
 	for _, tc := range cases {
@@ -81,10 +87,34 @@ func TestEncodeDecodeTagRoundTrip(t *testing.T) {
 		if got != tc.encoded {
 			t.Errorf("EncodeTag(%q) = %q; want %q", tc.version, got, tc.encoded)
 		}
+		if !ociref.IsValidTag(got) {
+			t.Errorf("EncodeTag(%q) = %q is not a valid OCI tag", tc.version, got)
+		}
 		if back := DecodeTag(got); back != tc.version {
 			t.Errorf("DecodeTag(%q) = %q; want %q", got, back, tc.version)
 		}
 	}
+	// Long version falls back cleanly in EncodeCacheTag.
+	longVer := "1.0.0+" + fmt.Sprintf("%0140d", 1)
+	cached := EncodeCacheTag("v", longVer)
+	if !ociref.IsValidTag(cached) || len(cached) > 128 {
+		t.Fatalf("EncodeCacheTag(long) = %q (len=%d)", cached, len(cached))
+	}
+}
+
+func FuzzEncodeDecodeTag(f *testing.F) {
+	for _, seed := range []string{"v1.2.3", "1_2b_3", "v1.0.0+build_1", "1!2.0.0", "1.0.0~RC1", "_x5f_", ".dot", "-dash"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		enc := EncodeTag(s)
+		if dec := DecodeTag(enc); dec != s {
+			t.Fatalf("DecodeTag(EncodeTag(%q)) = %q (enc=%q)", s, dec, enc)
+		}
+		if len(enc) > 0 && len(enc) <= 128 && !ociref.IsValidTag(enc) {
+			t.Fatalf("EncodeTag(%q) = %q is not a valid OCI tag", s, enc)
+		}
+	})
 }
 
 func TestExternalBaseURL(t *testing.T) {

@@ -467,11 +467,11 @@ func TestHandlerPackagesRoutingCoexistsWithV2AndUI(t *testing.T) {
 		t.Fatalf("GET /pkg/go/... = %d %q (pkgHit=%t)", rec.Code, rec.Body.String(), pkgHit)
 	}
 
-	// OCI repo view for the same package (<module>/go/tags/list) hits UIHandler with zero collision.
+	// OCI repo view for the same package (/_oci/<module>/go/tags/list) hits UIHandler with zero collision.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/example.com/acme/lib/go/tags/list", nil))
-	if rec.Code != http.StatusOK || rec.Body.String() != "ui:/example.com/acme/lib/go/tags/list" {
-		t.Fatalf("GET /example.com/acme/lib/go/tags/list = %d %q", rec.Code, rec.Body.String())
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_oci/example.com/acme/lib/go/tags/list", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ui:/_oci/example.com/acme/lib/go/tags/list" {
+		t.Fatalf("GET /_oci/example.com/acme/lib/go/tags/list = %d %q", rec.Code, rec.Body.String())
 	}
 }
 

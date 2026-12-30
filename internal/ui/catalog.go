@@ -44,7 +44,7 @@ var allEcosystems = []ecosystemMeta{
 	{Key: "apt", Label: "APT", ArtifactType: apt.ArtifactType},
 }
 
-func classifyRepository(repo string, artifactTypes []string, annotations map[string]string) (ecoKey, ecoLabel, displayName string) {
+func classifyRepository(repo string, artifactTypes []string, annotations map[string]string, hasIndexedCatalog bool) (ecoKey, ecoLabel, displayName string) {
 	for _, at := range artifactTypes {
 		switch at {
 		case gitpkg.ArtifactType:
@@ -154,6 +154,10 @@ func classifyRepository(repo string, artifactTypes []string, annotations map[str
 			}
 			return "apt", "APT", name
 		}
+	}
+
+	if hasIndexedCatalog {
+		return "oci", "OCI", repo
 	}
 
 	// Suffix fallback when running on non-SQLite storage (memory / S3) without
@@ -470,8 +474,8 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations)
-			detailURL := "/" + summary.Name + "/tags/list"
+			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, true)
+			detailURL := "/_oci/" + summary.Name + "/tags/list"
 			if ecoKey == "git" {
 				detailURL = "/git/" + displayName
 			} else if ecoKey != "oci" {
@@ -494,7 +498,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				UpdatedAt:     summary.UpdatedAt,
 				UpdatedLabel:  formatUpdatedTime(summary.UpdatedAt),
 				DetailURL:     detailURL,
-				OCIURL:        "/" + summary.Name + "/tags/list",
+				OCIURL:        "/_oci/" + summary.Name + "/tags/list",
 				IsCached:      isCached,
 				IsMirrored:    h.isMirrored(summary.Name),
 				Upstream:      upstream,
@@ -511,11 +515,11 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if storage.IsInternalRepo(repoName) || storage.IsStagingRepo(repoName) || isInternalAPTDistRepo(repoName, nil) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil)
+			ecoKey, ecoLabel, displayName := classifyRepository(repoName, nil, nil, false)
 			if qLower != "" && !strings.Contains(strings.ToLower(repoName), qLower) && !strings.Contains(strings.ToLower(displayName), qLower) {
 				continue
 			}
-			detailURL := "/" + repoName + "/tags/list"
+			detailURL := "/_oci/" + repoName + "/tags/list"
 			if ecoKey == "git" {
 				detailURL = "/git/" + displayName
 			} else if ecoKey != "oci" {
@@ -528,7 +532,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				Ecosystem:   ecoKey,
 				EcoLabel:    ecoLabel,
 				DetailURL:   detailURL,
-				OCIURL:      "/" + repoName + "/tags/list",
+				OCIURL:      "/_oci/" + repoName + "/tags/list",
 				IsCached:    isCached,
 				IsMirrored:  h.isMirrored(repoName),
 				Upstream:    upstream,

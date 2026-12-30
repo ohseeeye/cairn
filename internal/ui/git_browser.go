@@ -616,7 +616,7 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		BasePath:      basePath,
 		CloneURL:      fmt.Sprintf("%s/git/%s.git", baseURL, displayName),
 		SSHCloneURL:   formatSSHCloneURL(h.opts.SSHExternalURL, h.opts.SSHListen, baseURL, displayName),
-		OCIURL:        "/" + ociRepo + "/tags/list",
+		OCIURL:        "/_oci/" + ociRepo + "/tags/list",
 		ReleasesURL:   releasesURL,
 		ActiveTab:     activeTab,
 		CurrentRef:    currentRef,

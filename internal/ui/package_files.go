@@ -90,7 +90,7 @@ type pkgFilesPageData struct {
 }
 
 func (h *handler) loadPackageArchive(ctx context.Context, eco, repo, version, requestedFile string) (*packageArchive, error) {
-	m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.EncodeTag(version))
+	m, _, err := packages.ReadManifest(ctx, h.scopedReg, repo, packages.EncodeCacheTag("v", version))
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +612,7 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	_, _, displayName := classifyRepository(repo, nil, nil)
+	_, _, displayName := classifyRepository(repo, nil, nil, false)
 	if eco == "go" {
 		if modData, _, ok := arch.readFile("go.mod"); ok {
 			if gm := parseGoModSummary(modData); gm != nil && gm.ModulePath != "" {
@@ -624,7 +624,7 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 	pkgURL := "/packages/" + eco + "/" + repo
 	filesBase := pkgURL + "/-/files/" + url.PathEscape(version)
 	rawBase := pkgURL + "/-/raw/" + url.PathEscape(version)
-	ociURL := "/" + repo + ":" + packages.EncodeTag(version)
+	ociURL := "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", version)
 
 	// Check if subPath refers to a file first.
 	if subPath != "" {

@@ -177,7 +177,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	if detail.ReadmeHTML != "" {
 		detail.basePageData.ChromaCSS = chromaThemeCSS()
 	}
-	detail.OCIURL = "/" + repo + "/tags/list"
+	detail.OCIURL = "/_oci/" + repo + "/tags/list"
 	detail.IsCached = isCached
 	detail.Upstream = upstream
 	detail.IsPublic = isPublic
@@ -208,7 +208,7 @@ func (h *handler) listCachedVersionTags(ctx context.Context, repo string) ([]str
 }
 
 func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseURL string) (packageDetailData, error) {
-	_, ecoLabel, displayName := classifyRepository(repo, nil, nil)
+	_, ecoLabel, displayName := classifyRepository(repo, nil, nil, false)
 	tags, err := h.listCachedVersionTags(ctx, repo)
 	if err != nil {
 		return packageDetailData{}, err
@@ -221,7 +221,7 @@ func (h *handler) loadCachedPackageDetail(ctx context.Context, eco, repo, baseUR
 		rows = append(rows, versionRow{
 			Version:  ver,
 			FilesURL: "/packages/" + eco + "/" + repo + "/-/files/" + url.PathEscape(ver),
-			OCIURL:   "/" + repo + ":" + url.PathEscape(tag),
+			OCIURL:   "/_oci/" + repo + ":" + url.PathEscape(tag),
 		})
 	}
 
@@ -324,7 +324,7 @@ func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packa
 			DownloadURL: fmt.Sprintf("%s/pkg/go/%s/@v/%s.zip", baseURL, escMod, escVer),
 			ModURL:      fmt.Sprintf("%s/pkg/go/%s/@v/%s.mod", baseURL, escMod, escVer),
 			FilesURL:    "/packages/go/" + repo + "/-/files/" + url.PathEscape(v),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeTag(v),
 		})
 	}
 
@@ -429,7 +429,7 @@ func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (pack
 			Size:        formatBytes(entry.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/npm/%s/-/%s", baseURL, pkgName, url.PathEscape(entry.Tarball)),
 			FilesURL:    "/packages/npm/" + repo + "/-/files/" + url.PathEscape(v),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeTag(v),
 		})
 	}
 
@@ -528,7 +528,7 @@ func (h *handler) loadPyPIDetail(ctx context.Context, repo, baseURL string) (pac
 			Size:        formatBytes(f.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/pypi/packages/%s/%s", baseURL, url.PathEscape(norm), url.PathEscape(f.Filename)),
 			FilesURL:    "/packages/pypi/" + repo + "/-/files/" + url.PathEscape(f.Version) + "?file=" + url.QueryEscape(f.Filename),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(f.Version),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", f.Version),
 		})
 	}
 
@@ -591,7 +591,7 @@ func (h *handler) loadCargoDetail(ctx context.Context, repo, baseURL string) (pa
 			Size:        formatBytes(v.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/cargo/api/v1/crates/%s/%s/download", baseURL, url.PathEscape(crateName), url.PathEscape(v.Entry.Vers)),
 			FilesURL:    "/packages/cargo/" + repo + "/-/files/" + url.PathEscape(v.Entry.Vers),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Entry.Vers),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeTag(v.Entry.Vers),
 		})
 	}
 
@@ -666,7 +666,7 @@ func (h *handler) loadNuGetDetail(ctx context.Context, repo, baseURL string) (pa
 			Size:        formatBytes(v.NupkgSize),
 			DownloadURL: fmt.Sprintf("%s/pkg/nuget/v3-flatcontainer/%s/%s/%s.%s.nupkg", baseURL, url.PathEscape(lowerID), url.PathEscape(v.LowerVersion), url.PathEscape(lowerID), url.PathEscape(v.LowerVersion)),
 			FilesURL:    "/packages/nuget/" + repo + "/-/files/" + url.PathEscape(v.LowerVersion),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.LowerVersion),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeTag(v.LowerVersion),
 		})
 	}
 
@@ -722,7 +722,7 @@ func (h *handler) loadComposerDetail(ctx context.Context, repo, baseURL string) 
 			Size:        formatBytes(v.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/composer/dist/%s/%s.zip", baseURL, pkgName, url.PathEscape(v.Version)),
 			FilesURL:    "/packages/composer/" + repo + "/-/files/" + url.PathEscape(v.Version),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", v.Version),
 		})
 	}
 
@@ -827,7 +827,7 @@ func (h *handler) loadMavenDetail(ctx context.Context, repo, baseURL string) (pa
 				Size:        formatBytes(f.Size),
 				DownloadURL: fmt.Sprintf("%s/pkg/maven/%s/%s/%s/%s", baseURL, groupPath, url.PathEscape(artifactID), url.PathEscape(v.Version), url.PathEscape(f.Filename)),
 				FilesURL:    filesURL,
-				OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+				OCIURL:      "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", v.Version),
 			})
 		}
 	}
@@ -913,7 +913,7 @@ func (h *handler) loadCachedMavenDetail(ctx context.Context, repo, baseURL strin
 				Size:        formatBytes(l.Size),
 				DownloadURL: fmt.Sprintf("%s/pkg/maven/%s/%s/%s/%s", baseURL, groupPath, url.PathEscape(artifactID), url.PathEscape(ver), url.PathEscape(fname)),
 				FilesURL:    filesURL,
-				OCIURL:      "/" + repo + ":" + url.PathEscape(tag),
+				OCIURL:      "/_oci/" + repo + ":" + url.PathEscape(tag),
 			})
 		}
 	}
@@ -1008,7 +1008,7 @@ func (h *handler) loadRubyGemsDetail(ctx context.Context, repo, baseURL string) 
 			Size:        formatBytes(v.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/rubygems/gems/%s", baseURL, url.PathEscape(v.Filename)),
 			FilesURL:    "/packages/rubygems/" + repo + "/-/files/" + url.PathEscape(v.FullVersion),
-			OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.FullVersion),
+			OCIURL:      "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", v.FullVersion),
 		})
 	}
 
@@ -1089,7 +1089,7 @@ func (h *handler) loadCachedRubyGemsDetail(ctx context.Context, repo, baseURL st
 			Size:        formatBytes(size),
 			DownloadURL: fmt.Sprintf("%s/pkg/rubygems/gems/%s", baseURL, url.PathEscape(fname)),
 			FilesURL:    "/packages/rubygems/" + repo + "/-/files/" + url.PathEscape(ver),
-			OCIURL:      "/" + repo + ":" + url.PathEscape(tag),
+			OCIURL:      "/_oci/" + repo + ":" + url.PathEscape(tag),
 		})
 	}
 	if desc == "" {
@@ -1170,7 +1170,7 @@ func (h *handler) loadGenericDetail(ctx context.Context, repo, baseURL string) (
 				Size:        formatBytes(f.Size),
 				DownloadURL: fmt.Sprintf("%s/pkg/generic/%s/%s/%s", baseURL, pkgName, url.PathEscape(v.Version), url.PathEscape(f.Filename)),
 				FilesURL:    filesURL,
-				OCIURL:      "/" + repo + ":" + packages.EncodeTag(v.Version),
+				OCIURL:      "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", v.Version),
 			})
 		}
 	}
@@ -1285,7 +1285,7 @@ func (h *handler) loadGitDetail(ctx context.Context, repo, baseURL string) (pack
 			Filename: shortOID,
 			Badges:   badges,
 			Meta:     meta,
-			OCIURL:   "/" + repo + ":_refs",
+			OCIURL:   "/_oci/" + repo + ":_refs",
 		})
 	}
 
@@ -1353,7 +1353,7 @@ func (h *handler) loadAPTDetail(ctx context.Context, repo, baseURL string) (pack
 			Meta:        meta,
 			Size:        formatBytes(b.Size),
 			DownloadURL: fmt.Sprintf("%s/pkg/apt/pool/%s/%s/%s/%s", baseURL, url.PathEscape(b.Component), url.PathEscape(prefix), url.PathEscape(pkgName), url.PathEscape(b.Filename)),
-			OCIURL:      "/" + repo + ":" + apt.EncodeAPTTag(b.Version+"-"+b.Architecture),
+			OCIURL:      "/_oci/" + repo + ":" + apt.EncodeAPTTag(b.Version+"-"+b.Architecture),
 		})
 	}
 	for i := len(idx.Sources) - 1; i >= 0; i-- {
@@ -1370,7 +1370,7 @@ func (h *handler) loadAPTDetail(ctx context.Context, repo, baseURL string) (pack
 			Meta:        fmt.Sprintf("%d source file(s)", len(s.Files)),
 			Size:        formatBytes(totalSize),
 			DownloadURL: fmt.Sprintf("%s/pkg/apt/pool/%s/%s/%s/%s", baseURL, url.PathEscape(s.Component), url.PathEscape(prefix), url.PathEscape(pkgName), url.PathEscape(s.DSCFile)),
-			OCIURL:      "/" + repo + ":" + apt.EncodeAPTTag(s.Version+"-source"),
+			OCIURL:      "/_oci/" + repo + ":" + apt.EncodeAPTTag(s.Version+"-source"),
 		})
 	}
 

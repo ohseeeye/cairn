@@ -128,7 +128,7 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 }
 
 func findCachedGemLayer(ctx context.Context, reg oci.Registry, repo, fullVer string) (oci.Descriptor, bool) {
-	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeTag(fullVer))
+	m, _, err := packages.ReadManifest(ctx, reg, repo, packages.EncodeCacheTag("v", fullVer))
 	if err != nil || len(m.Layers) == 0 {
 		return oci.Descriptor{}, false
 	}

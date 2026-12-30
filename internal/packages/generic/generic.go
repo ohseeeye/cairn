@@ -551,7 +551,7 @@ func (h *handler) deleteFile(w http.ResponseWriter, r *http.Request, repo, pkgNa
 		return
 	}
 	if versionEmpty {
-		_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeTag(version))
+		_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeCacheTag("v", version))
 	} else {
 		_ = removeVersionLayer(r.Context(), h.deps.Registry, repo, version, filename)
 	}
@@ -581,13 +581,13 @@ func (h *handler) deleteVersion(w http.ResponseWriter, r *http.Request, repo, pk
 		http.NotFound(w, r)
 		return
 	}
-	_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeTag(version))
+	_ = h.deps.Registry.DeleteTag(r.Context(), repo, packages.EncodeCacheTag("v", version))
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func upsertVersionLayer(ctx context.Context, reg oci.Registry, repo, pkgName, version string, layer oci.Descriptor) error {
 	return packages.UpsertVersionLayer(ctx, reg, repo, packages.UpsertLayerSpec{
-		Tag:             packages.EncodeTag(version),
+		Tag:             packages.EncodeCacheTag("v", version),
 		ArtifactType:    ArtifactType,
 		ConfigMediaType: MediaTypeVersion,
 		BuildConfig: func(layers []oci.Descriptor) ([]byte, error) {
@@ -607,7 +607,7 @@ func upsertVersionLayer(ctx context.Context, reg oci.Registry, repo, pkgName, ve
 }
 
 func removeVersionLayer(ctx context.Context, reg oci.Registry, repo, version, filename string) error {
-	return packages.RemoveVersionLayer(ctx, reg, repo, packages.EncodeTag(version), filename)
+	return packages.RemoveVersionLayer(ctx, reg, repo, packages.EncodeCacheTag("v", version), filename)
 }
 
 func (h *handler) readIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {

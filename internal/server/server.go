@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
@@ -83,7 +84,7 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			pkgHandler.ServeHTTP(w, r)
 			return
 		}
-		if gitHandler != nil && isGitSmartHTTPPath(r.URL.Path) {
+		if gitHandler != nil && gitpkg.IsSmartHTTPPath(r.URL.Path) {
 			gitHandler.ServeHTTP(w, r)
 			return
 		}
@@ -104,16 +105,6 @@ func isBlockedV2StagingRequest(r *http.Request) bool {
 		return false
 	}
 	return storage.IsStagingRepo(rest)
-}
-
-func isGitSmartHTTPPath(path string) bool {
-	if !strings.HasPrefix(path, "/git/") {
-		return false
-	}
-	return strings.HasSuffix(path, "/info/refs") ||
-		strings.HasSuffix(path, "/git-upload-pack") ||
-		strings.HasSuffix(path, "/git-receive-pack") ||
-		strings.Contains(path, "/bundle/")
 }
 
 func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {

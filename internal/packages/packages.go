@@ -111,24 +111,81 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h.ServeHTTP(w, req)
 }
 
-// EncodeTag reversibly escapes a package version string into a valid OCI tag.
-// Normal SemVer strings (e.g. "v1.2.3", "1.0.0-alpha.1") are preserved verbatim;
-// '+' is escaped as "_2b_" and literal '_' as "_5f_".
+// EncodeTag reversibly escapes a package version string into a valid OCI tag
+// using prefix-free _x<2-lowercase-hex>_ escaping. Normal SemVer strings
+// (e.g. "v1.2.3", "1.0.0-alpha.1") are preserved verbatim; any byte outside
+// [A-Za-z0-9.-] (including '_', '+', '!', '~') or a leading '.' / '-' is
+// escaped as "_x<hh>_".
 func EncodeTag(version string) string {
-	if !strings.ContainsAny(version, "+_") {
+	needsEscape := false
+	for i := range len(version) {
+		if shouldEscapeTagByte(version[i], i == 0) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
 		return version
 	}
-	s := strings.ReplaceAll(version, "_", "_5f_")
-	return strings.ReplaceAll(s, "+", "_2b_")
+	var b strings.Builder
+	b.Grow(len(version) + 16)
+	const hexDigits = "0123456789abcdef"
+	for i := range len(version) {
+		c := version[i]
+		if shouldEscapeTagByte(c, i == 0) {
+			b.WriteString("_x")
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+			b.WriteByte('_')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func shouldEscapeTagByte(c byte, first bool) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return false
+	}
+	if !first && (c == '.' || c == '-') {
+		return false
+	}
+	return true
+}
+
+func fromLowerHex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // DecodeTag reverses [EncodeTag].
 func DecodeTag(tag string) string {
-	if !strings.Contains(tag, "_") {
+	if !strings.Contains(tag, "_x") {
 		return tag
 	}
-	s := strings.ReplaceAll(tag, "_2b_", "+")
-	return strings.ReplaceAll(s, "_5f_", "_")
+	var b strings.Builder
+	b.Grow(len(tag))
+	for i := 0; i < len(tag); {
+		if i+4 < len(tag) && tag[i] == '_' && tag[i+1] == 'x' && tag[i+4] == '_' {
+			if hi, ok1 := fromLowerHex(tag[i+2]); ok1 {
+				if lo, ok2 := fromLowerHex(tag[i+3]); ok2 {
+					b.WriteByte((hi << 4) | lo)
+					i += 5
+					continue
+				}
+			}
+		}
+		b.WriteByte(tag[i])
+		i++
+	}
+	return b.String()
 }
 
 // EncodeCacheTag encodes raw into a valid OCI tag, falling back to a stable

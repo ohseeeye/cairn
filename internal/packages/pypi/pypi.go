@@ -507,11 +507,7 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid version %q", version), http.StatusBadRequest)
 		return
 	}
-	tag := packages.EncodeTag(version)
-	if !ociref.IsValidTag(tag) {
-		http.Error(w, fmt.Sprintf("invalid version %q", version), http.StatusBadRequest)
-		return
-	}
+	tag := packages.EncodeCacheTag("v", version)
 
 	// Verify digest fields in case they appeared after the content part.
 	if wantSHA := strings.ToLower(strings.TrimSpace(fields["sha256_digest"])); wantSHA != "" && wantSHA != streamed.SHA256 {
