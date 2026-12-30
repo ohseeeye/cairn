@@ -399,7 +399,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			bgWG.Wait()
@@ -546,6 +546,7 @@ type openedStorage struct {
 	manifests     storage.ManifestSearch
 	labels        *storage.CachedLabelStore
 	userKeys      storage.UserKeyStore
+	mergeRequests storage.MergeRequestStore
 	gc            storage.GarbageCollector
 	newCache      config.CacheFactory
 	readyCheck    func(context.Context) error
@@ -574,6 +575,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      raw,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(raw),
+			mergeRequests: storage.NewOCIMergeRequestStore(raw),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -606,6 +608,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      rawHosted,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
+			mergeRequests: storage.NewOCIMergeRequestStore(rawHosted),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -636,6 +639,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		manifests:     backend,
 		labels:        labels,
 		userKeys:      backend,
+		mergeRequests: backend,
 		gc:            backend,
 		newCache:      newCache,
 		readyCheck:    backend.Ping,
@@ -652,6 +656,7 @@ func buildUIHandler(
 	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
 	userKeys *auth.StorageKeyStore,
+	mergeRequests storage.MergeRequestStore,
 	gcRunner *storage.GCRunner,
 	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
@@ -663,6 +668,7 @@ func buildUIHandler(
 		Auth:           authenticator,
 		KeyStore:       userKeys,
 		UserKeys:       userKeys,
+		MergeRequests:  mergeRequests,
 		GCRunner:       gcRunner,
 		MirrorRunner:   mirrorRunner,
 		AllowManage:    rt.UIAllowManage,

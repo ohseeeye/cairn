@@ -71,6 +71,7 @@ type Options struct {
 	Auth           *auth.BasicAuthenticator
 	KeyStore       auth.KeyStore
 	UserKeys       *auth.StorageKeyStore
+	MergeRequests  storage.MergeRequestStore
 	GCRunner       *storage.GCRunner
 	MirrorRunner   *mirror.OCIRunner
 	AllowManage    bool

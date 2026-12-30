@@ -83,6 +83,9 @@ const gitRepoHeaderHTML = `
     <a class="tab-pill {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "commits"}}active{{end}}" href="{{.Repo.BasePath}}/-/commits/{{.Repo.CurrentRef}}">Commits</a>
     <a class="tab-pill {{if eq .Repo.ActiveTab "refs"}}active{{end}}" href="{{.Repo.BasePath}}/-/refs">Branches &amp; Tags</a>
+    {{if .Repo.HasMRs}}
+      <a class="tab-pill {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
+    {{end}}
     <a class="tab-pill {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
     {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
       <a class="tab-pill {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
@@ -446,6 +449,7 @@ const gitCompareContentHTML = `
     </select>
     <button type="submit" class="btn btn-primary">Compare</button>
     {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
+    {{if .CreateMRURL}}<a class="btn btn-primary" href="{{.CreateMRURL}}">Create Merge Request</a>{{end}}
     {{if .MergeBaseShort}}<span class="badge badge-tag mono" style="margin-left:auto;">merge-base {{.MergeBaseShort}}</span>{{end}}
   </form>
 </div>

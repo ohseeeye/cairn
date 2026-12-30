@@ -323,7 +323,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 	}
 
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, keyStore, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.registry, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}

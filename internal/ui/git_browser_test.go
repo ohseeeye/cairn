@@ -523,3 +523,171 @@ func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
 		t.Errorf("labels not cleaned up after deleting repo: %+v", labels.LookupLabels("acme/forge/git"))
 	}
 }
+
+func TestGitMergeRequestsEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
+	uiHandler, err := ui.New(ui.Options{
+		Registry:      reg,
+		Catalog:       reg,
+		MergeRequests: reg,
+		AllowManage:   true,
+		ExternalURL:   "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gitpkg.IsSmartHTTPPath(r.URL.Path) {
+			gitHTTP.ServeHTTP(w, r)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	work := filepath.Join(t.TempDir(), "work")
+	_ = os.MkdirAll(work, 0o755)
+	runGitCmd(t, work, "init", "-b", "main")
+	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/mrtest.git")
+	writeTestFile(t, filepath.Join(work, "shared.txt"), []byte("base\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Initial commit")
+	runGitCmd(t, work, "push", "-u", "origin", "main")
+
+	// Branch 1: clean feature branch.
+	runGitCmd(t, work, "checkout", "-b", "feature/mr-ui")
+	writeTestFile(t, filepath.Join(work, "mr_feature.go"), []byte("package main\n\nconst MR = true\n"))
+	runGitCmd(t, work, "add", ".")
+	runGitCmd(t, work, "commit", "-m", "Implement MR feature")
+	runGitCmd(t, work, "push", "origin", "feature/mr-ui")
+
+	// Branch 2: conflicting branch.
+	runGitCmd(t, work, "checkout", "main")
+	runGitCmd(t, work, "checkout", "-b", "feature/conflict")
+	writeTestFile(t, filepath.Join(work, "shared.txt"), []byte("feature change\n"))
+	runGitCmd(t, work, "commit", "-am", "Conflicting edit")
+	runGitCmd(t, work, "push", "origin", "feature/conflict")
+
+	// Advance main on shared.txt so feature/conflict conflicts while feature/mr-ui stays clean.
+	runGitCmd(t, work, "checkout", "main")
+	writeTestFile(t, filepath.Join(work, "shared.txt"), []byte("main change\n"))
+	runGitCmd(t, work, "commit", "-am", "Main edit on shared.txt")
+	runGitCmd(t, work, "push", "origin", "main")
+
+	get := func(p string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+p, nil))
+		return rec
+	}
+	postForm := func(p string, vals url.Values) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "https://cairn.example.com"+p, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Compare page displays Create Merge Request CTA.
+	rec := get("/git/acme/mrtest/-/compare/main...feature/mr-ui")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Create Merge Request") {
+		t.Fatalf("compare page missing Create Merge Request CTA (status=%d)", rec.Code)
+	}
+
+	// 2. Open MR #1 via POST /-/mrs/new.
+	rec = postForm("/git/acme/mrtest/-/mrs/new", url.Values{
+		"source_branch": {"feature/mr-ui"},
+		"target_branch": {"main"},
+		"title":         {"Add MR feature"},
+		"description":   {"Adds `mr_feature.go` cleanly."},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/mrtest/-/mrs/1") {
+		t.Fatalf("POST /-/mrs/new = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 3. MR list and MR #1 detail show Ready to merge, commits, and diff.
+	rec = get("/git/acme/mrtest/-/mrs")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Add MR feature") {
+		t.Fatalf("GET /-/mrs failed: %d", rec.Code)
+	}
+	rec = get("/git/acme/mrtest/-/mrs/1")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Ready to merge") || !strings.Contains(body, "mr_feature.go") || !strings.Contains(body, "Implement MR feature") {
+		t.Fatalf("GET /-/mrs/1 missing ready status, diff, or commit (status=%d)", rec.Code)
+	}
+
+	// 4. Add a discussion comment.
+	rec = postForm("/git/acme/mrtest/-/mrs/1/comment", url.Values{"body": {"Looks **great** to me!"}})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST comment = %d", rec.Code)
+	}
+	rec = get("/git/acme/mrtest/-/mrs/1")
+	if !strings.Contains(rec.Body.String(), "<strong>great</strong>") {
+		t.Fatalf("MR #1 missing rendered markdown comment")
+	}
+
+	// 5. Merge MR #1 (merge commit + delete source branch).
+	rec = postForm("/git/acme/mrtest/-/mrs/1/merge", url.Values{
+		"method":        {"merge"},
+		"delete_source": {"1"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("POST merge = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = get("/git/acme/mrtest/-/mrs/1")
+	mergedBody := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(mergedBody, "Merged") || !strings.Contains(mergedBody, "mr_feature.go") {
+		t.Fatalf("merged MR #1 missing Merged banner or preserved diff")
+	}
+
+	// Real git clone confirms merged file is on main and source branch was deleted.
+	verifyClone := filepath.Join(t.TempDir(), "verify")
+	runGitCmd(t, t.TempDir(), "clone", srv.URL+"/git/acme/mrtest.git", verifyClone)
+	if _, err := os.Stat(filepath.Join(verifyClone, "mr_feature.go")); err != nil {
+		t.Fatalf("cloned main missing merged mr_feature.go: %v", err)
+	}
+	refsOut := runGitCmd(t, verifyClone, "ls-remote", "--heads", "origin")
+	if strings.Contains(refsOut, "feature/mr-ui") {
+		t.Fatalf("expected feature/mr-ui to be deleted after merge; got:\n%s", refsOut)
+	}
+
+	// 6. Conflicting MR #2 displays conflict banner, then Close -> Reopen works.
+	rec = postForm("/git/acme/mrtest/-/mrs/new", url.Values{
+		"source_branch": {"feature/conflict"},
+		"target_branch": {"main"},
+		"title":         {"Conflicting change"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/mrtest/-/mrs/2") {
+		t.Fatalf("POST /-/mrs/new #2 = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = get("/git/acme/mrtest/-/mrs/2")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Merge conflict") || !strings.Contains(rec.Body.String(), "shared.txt") {
+		t.Fatalf("MR #2 missing Merge conflict banner for shared.txt")
+	}
+	rec = postForm("/git/acme/mrtest/-/mrs/2/close", url.Values{})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST close = %d", rec.Code)
+	}
+	if rec = get("/git/acme/mrtest/-/mrs/2"); !strings.Contains(rec.Body.String(), "This merge request is closed") {
+		t.Fatalf("MR #2 not shown as closed")
+	}
+	rec = postForm("/git/acme/mrtest/-/mrs/2/reopen", url.Values{})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST reopen = %d", rec.Code)
+	}
+	if rec = get("/git/acme/mrtest/-/mrs/2"); !strings.Contains(rec.Body.String(), "Merge conflict") {
+		t.Fatalf("MR #2 not reopened properly")
+	}
+}

@@ -80,6 +80,41 @@ CREATE INDEX IF NOT EXISTS user_keys_username ON user_keys(username, created_at 
 PRAGMA user_version=5;
 `
 
+const mergeRequestsMigration = `
+CREATE TABLE IF NOT EXISTS merge_requests (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    author TEXT NOT NULL,
+    source_branch TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'merged', 'closed')),
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    merge_sha TEXT NOT NULL DEFAULT '',
+    merge_method TEXT NOT NULL DEFAULT '',
+    merged_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    merged_at INTEGER,
+    closed_at INTEGER,
+    PRIMARY KEY (repo, number)
+);
+CREATE INDEX IF NOT EXISTS merge_requests_repo_state ON merge_requests(repo, state, number DESC);
+CREATE TABLE IF NOT EXISTS mr_comments (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    mr_number INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS mr_comments_mr ON mr_comments(repo, mr_number, created_at ASC);
+PRAGMA user_version=6;
+`
+
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -101,12 +136,13 @@ type Registry struct {
 }
 
 var (
-	_ oci.OhSeeEye             = (*Registry)(nil)
-	_ storage.CatalogSearch    = (*Registry)(nil)
-	_ storage.ManifestSearch   = (*Registry)(nil)
-	_ storage.LabelStore       = (*Registry)(nil)
-	_ storage.UserKeyStore     = (*Registry)(nil)
-	_ storage.GarbageCollector = (*Registry)(nil)
+	_ oci.OhSeeEye              = (*Registry)(nil)
+	_ storage.CatalogSearch     = (*Registry)(nil)
+	_ storage.ManifestSearch    = (*Registry)(nil)
+	_ storage.LabelStore        = (*Registry)(nil)
+	_ storage.UserKeyStore      = (*Registry)(nil)
+	_ storage.MergeRequestStore = (*Registry)(nil)
+	_ storage.GarbageCollector  = (*Registry)(nil)
 )
 
 // SparseView returns a lightweight handle sharing this Registry's SQLite pool
@@ -187,7 +223,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
 		case 2:
 			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
 				return err
@@ -195,15 +234,26 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
 		case 3:
 			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
 		case 4:
-			return sqlitex.ExecuteScript(conn, userKeysMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
 		case 5:
+			return sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil)
+		case 6:
 			return nil
 		default:
 			return fmt.Errorf("unsupported metadata schema version %d", version)

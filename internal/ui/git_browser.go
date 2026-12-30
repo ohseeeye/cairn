@@ -117,6 +117,8 @@ type gitRepoHeader struct {
 	CanEditLabels bool
 	CanPush       bool
 	CanDelete     bool
+	HasMRs        bool
+	OpenMRCount   int
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -209,6 +211,7 @@ type gitComparePageData struct {
 	ThreeDot       bool
 	MergeBaseShort string
 	SwapURL        string
+	CreateMRURL    string
 	SameRef        bool
 	Error          string
 	Commits        []gitCommitSummary
@@ -377,6 +380,8 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitCommitDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "refs":
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
+	case "mrs":
+		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "compare":
 		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "settings":
@@ -627,6 +632,8 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
 		CanPush:       h.opts.AllowManage && p.Can(ociRepo, auth.ActionPush),
 		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
+		HasMRs:        h.opts.MergeRequests != nil,
+		OpenMRCount:   h.openMRCount(r, ociRepo),
 		CurrentURL:    r.URL.Path,
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -1322,6 +1329,9 @@ func (h *handler) renderGitCompare(
 		ThreeDot:     threeDot,
 		SwapURL:      header.BasePath + "/-/compare/" + escapePathSegments(headRef) + sep + escapePathSegments(baseRef),
 	}
+	if header.HasMRs && header.CanPush && baseRef != headRef && st.Refs["refs/heads/"+baseRef] != "" && st.Refs["refs/heads/"+headRef] != "" {
+		data.CreateMRURL = mrCreateURL(header.BasePath, headRef, baseRef)
+	}
 
 	if len(st.Refs) == 0 {
 		data.SameRef = true
@@ -1468,6 +1478,10 @@ func (h *handler) renderGitSettings(
 }
 
 func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName, actionPath string) {
+	if sub, ok := strings.CutPrefix(actionPath, "mrs/"); ok {
+		h.handleGitMRPost(w, r, p, ociRepo, displayName, sub)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -1525,6 +1539,9 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		if h.opts.Labels != nil {
 			_ = h.opts.Labels.DeleteRepoLabels(r.Context(), ociRepo)
+		}
+		if h.opts.MergeRequests != nil {
+			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(r.Context(), ociRepo)
 		}
 		redirectWithFlash(w, r, "/?type=git", "msg", fmt.Sprintf("Deleted Git repository %s", displayName))
 

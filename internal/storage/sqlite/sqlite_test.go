@@ -184,8 +184,8 @@ PRAGMA user_version = 2;
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version = %d; want 5", version)
+	if version != 6 {
+		t.Fatalf("user_version = %d; want 6", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
 		t.Fatalf("SetLabels on migrated DB: %v", err)
@@ -198,6 +198,11 @@ PRAGMA user_version = 2;
 		ID: "k1", Username: "alice", Kind: storage.UserKeyKindSSH, Name: "laptop", Fingerprint: "SHA256:test", PublicKey: "ssh-ed25519 AAAA",
 	}); err != nil {
 		t.Fatalf("AddUserKey on migrated DB: %v", err)
+	}
+	if _, err := r.CreateMergeRequest(t.Context(), storage.MergeRequest{
+		Repo: "acme/app/git", Title: "Test MR", Author: "alice", SourceBranch: "feat", TargetBranch: "main",
+	}); err != nil {
+		t.Fatalf("CreateMergeRequest on migrated DB: %v", err)
 	}
 }
 
