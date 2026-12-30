@@ -66,21 +66,25 @@ type gitTreeEntry struct {
 }
 
 type gitCommitSummary struct {
-	Hash       string
-	ShortHash  string
-	Subject    string
-	Body       string
-	AuthorName string
-	AuthorMail string
-	When       string
-	URL        string
-	TreeURL    string
-	Parents    []string
-	SigStatus  string // "", "verified", "unverified", "invalid"
-	SigFormat  string // "ssh" or "gpg"
-	SigSigner  string
-	SigKeyID   string
-	SigReason  string
+	Hash        string
+	ShortHash   string
+	Subject     string
+	Body        string
+	AuthorName  string
+	AuthorMail  string
+	When        string
+	URL         string
+	TreeURL     string
+	Parents     []string
+	SigStatus   string // "", "verified", "unverified", "invalid"
+	SigFormat   string // "ssh" or "gpg"
+	SigSigner   string
+	SigKeyID    string
+	SigReason   string
+	CIStatus    string
+	CIClass     string
+	CIRunNumber int
+	CIRunURL    string
 }
 
 type gitDiffLine struct {
@@ -121,6 +125,7 @@ type gitRepoHeader struct {
 	CanDelete     bool
 	HasMRs        bool
 	OpenMRCount   int
+	HasCI         bool
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -390,6 +395,8 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
 	case "mrs":
 		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
+	case "ci":
+		h.handleGitCIGet(w, r, p, st, ociRepo, displayName, baseURL, sub)
 	case "compare":
 		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "settings":
@@ -642,6 +649,7 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
 		HasMRs:        h.opts.MergeRequests != nil,
 		OpenMRCount:   h.openMRCount(r, ociRepo),
+		HasCI:         h.opts.CIStore != nil || h.opts.CIManager != nil,
 		CurrentURL:    r.URL.Path,
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -859,6 +867,7 @@ func (h *handler) renderGitTree(
 	}
 
 	headSum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
+	h.attachCommitCI(r, ociRepo, header.BasePath, &headSum)
 	base := h.baseData(r, p, displayName, "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
@@ -1147,6 +1156,7 @@ func (h *handler) renderGitCommitDetail(
 
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
 	sum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
+	h.attachCommitCI(r, ociRepo, header.BasePath, &sum)
 	data := gitCommitDetailPageData{
 		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
 		Repo:         header,
@@ -1499,6 +1509,10 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		h.handleGitMRPost(w, r, p, ociRepo, displayName, sub)
 		return
 	}
+	if sub, ok := strings.CutPrefix(actionPath, "ci/"); ok {
+		h.handleGitCIPost(w, r, p, ociRepo, displayName, sub)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -1559,6 +1573,9 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		if h.opts.MergeRequests != nil {
 			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(r.Context(), ociRepo)
+		}
+		if h.opts.CIStore != nil {
+			_ = h.opts.CIStore.DeleteRepoCIRuns(r.Context(), ociRepo)
 		}
 		redirectWithFlash(w, r, "/?type=git", "msg", fmt.Sprintf("Deleted Git repository %s", displayName))
 

@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -261,6 +263,13 @@ type compiledProxy struct {
 	defaultPerms []Permission
 }
 
+type ephemeralToken struct {
+	name        string
+	fullAccess  bool
+	permissions []Permission
+	expiresAt   time.Time
+}
+
 // BasicAuthenticator verifies HTTP Basic users, API tokens, and optional
 // trusted reverse-proxy identity headers against a static configuration and
 // enforces repository-scoped permissions across /v2, /git, /pkg, and the UI.
@@ -274,6 +283,9 @@ type BasicAuthenticator struct {
 	dummy       Verifier
 	labelLookup func(repo string) map[string]string
 	credCache   credCache
+
+	ephemeralMu     sync.RWMutex
+	ephemeralTokens map[[32]byte]ephemeralToken
 }
 
 var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
@@ -617,11 +629,84 @@ func (a *BasicAuthenticator) IsTrustedProxy(r *http.Request) bool {
 	return a != nil && a.proxy != nil && a.proxy.trusts(remoteIP)
 }
 
+// MintEphemeralToken creates a short-lived, memory-only API token scoped to
+// perms (or full access when perms is empty) that is accepted by Bearer, raw
+// Cargo token, X-NuGet-ApiKey, and Basic (__token__:<secret>) authentication.
+// Ephemeral tokens bypass the credential cache so calling revoke() invalidates
+// the token immediately.
+func (a *BasicAuthenticator) MintEphemeralToken(name string, perms []Permission, ttl time.Duration) (secret string, revoke func()) {
+	if a == nil {
+		return "", func() {}
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	secret = "cairn_ci_" + hex.EncodeToString(raw[:])
+	key := sha256.Sum256([]byte(secret))
+	now := time.Now()
+	tok := ephemeralToken{
+		name:        name,
+		fullAccess:  len(perms) == 0,
+		permissions: clonePermissions(perms),
+		expiresAt:   now.Add(ttl),
+	}
+
+	a.ephemeralMu.Lock()
+	if a.ephemeralTokens == nil {
+		a.ephemeralTokens = make(map[[32]byte]ephemeralToken)
+	}
+	for k, v := range a.ephemeralTokens {
+		if !now.Before(v.expiresAt) {
+			delete(a.ephemeralTokens, k)
+		}
+	}
+	a.ephemeralTokens[key] = tok
+	a.ephemeralMu.Unlock()
+
+	var once sync.Once
+	return secret, func() {
+		once.Do(func() {
+			a.ephemeralMu.Lock()
+			delete(a.ephemeralTokens, key)
+			a.ephemeralMu.Unlock()
+		})
+	}
+}
+
+func (a *BasicAuthenticator) authenticateEphemeralToken(secret string) (Principal, bool) {
+	if secret == "" || len(secret) > maxPasswordBytes {
+		return Principal{}, false
+	}
+	key := sha256.Sum256([]byte(secret))
+	now := time.Now()
+	a.ephemeralMu.RLock()
+	tok, ok := a.ephemeralTokens[key]
+	a.ephemeralMu.RUnlock()
+	if !ok {
+		return Principal{}, false
+	}
+	if !now.Before(tok.expiresAt) {
+		a.ephemeralMu.Lock()
+		delete(a.ephemeralTokens, key)
+		a.ephemeralMu.Unlock()
+		return Principal{}, false
+	}
+	return a.attachLabels(Principal{
+		TokenName:   tok.name,
+		FullAccess:  tok.fullAccess,
+		Permissions: tok.permissions,
+	}), true
+}
+
 func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {
 	if len(password) > maxPasswordBytes {
 		return Principal{}, false
 	}
-	if username == "__token__" && len(a.tokens) > 0 {
+	if username == "__token__" {
 		if p, ok := a.authenticateToken(password); ok {
 			return p, true
 		}
@@ -648,7 +733,13 @@ func (a *BasicAuthenticator) authenticateBasic(username, password string) (Princ
 }
 
 func (a *BasicAuthenticator) authenticateToken(secret string) (Principal, bool) {
-	if secret == "" || len(secret) > maxPasswordBytes || len(a.tokens) == 0 {
+	if secret == "" || len(secret) > maxPasswordBytes {
+		return Principal{}, false
+	}
+	if p, ok := a.authenticateEphemeralToken(secret); ok {
+		return p, true
+	}
+	if len(a.tokens) == 0 {
 		return Principal{}, false
 	}
 	cacheKey := credCacheKey("token", "", secret)

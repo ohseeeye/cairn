@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/ci"
 	"github.com/ohseeeye/cairn/internal/mirror"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -58,6 +59,9 @@ type StatusInfo struct {
 	SSHListen           string
 	SSHExternalURL      string
 	RequireSignedPushes bool
+	CIEnabled           bool
+	CIRuntime           string
+	CIConcurrency       int
 	Ecosystems          []EcosystemStatus
 	OCIUpstreams        []UpstreamStatus
 }
@@ -72,6 +76,8 @@ type Options struct {
 	KeyStore       auth.KeyStore
 	UserKeys       *auth.StorageKeyStore
 	MergeRequests  storage.MergeRequestStore
+	CIStore        storage.CIStore
+	CIManager      *ci.Manager
 	GCRunner       *storage.GCRunner
 	MirrorRunner   *mirror.OCIRunner
 	AllowManage    bool

@@ -22,6 +22,16 @@ const (
 	zeroOIDHex         = "0000000000000000000000000000000000000000"
 )
 
+// PushEvent describes a successfully applied non-deletion Git ref update.
+type PushEvent struct {
+	OCIRepo     string
+	DisplayName string
+	Ref         string
+	OldOID      string
+	NewOID      string
+	User        string
+}
+
 // Service implements transport-agnostic Git wire protocol operations
 // (Smart Protocol v1 and v2 upload-pack + v1 receive-pack) backed by an OCI
 // [Store]. Both Smart HTTP and future SSH transports delegate directly to it.
@@ -30,6 +40,7 @@ type Service struct {
 	Agent               string
 	KeyStore            auth.KeyStore
 	RequireSignedPushes bool
+	OnPush              func(ctx context.Context, ev PushEvent)
 }
 
 // NewService creates a Git protocol service backed by store.
@@ -1063,6 +1074,21 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 
 	if updatedState != nil {
 		s.Store.MaybeCompact(ctx, ociRepo, updatedState)
+		if s.OnPush != nil {
+			user := pusher.DisplayName()
+			for i, c := range cmds {
+				if i < len(results) && results[i].Err == "" && c.NewOID != zeroOIDHex {
+					s.OnPush(ctx, PushEvent{
+						OCIRepo:     ociRepo,
+						DisplayName: displayName,
+						Ref:         c.RefName,
+						OldOID:      c.OldOID,
+						NewOID:      c.NewOID,
+						User:        user,
+					})
+				}
+			}
+		}
 	}
 	return writeReport("", results)
 }
