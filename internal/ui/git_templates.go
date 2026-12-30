@@ -472,27 +472,29 @@ const gitCompareContentHTML = `
   </div>
 {{else}}
   {{if .Commits}}
-    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
-      <div class="blob-header">
-        <strong>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
+    <details class="card collapsible-card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+      <summary class="blob-header">
+        <strong><span class="collapsible-caret">&#9656;</span>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
         <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.BaseRef}} &rarr; {{.HeadRef}}</span>
+      </summary>
+      <div style="overflow-x:auto;">
+        <table>
+          <tbody>
+            {{range .Commits}}
+              <tr>
+                <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
+                <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
+                <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
+                <td class="mono" style="text-align:right;white-space:nowrap;">
+                  {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
+                  <a href="{{.URL}}">{{.ShortHash}}</a>
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
       </div>
-      <table>
-        <tbody>
-          {{range .Commits}}
-            <tr>
-              <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
-              <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
-              <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
-              <td class="mono" style="text-align:right;white-space:nowrap;">
-                {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
-                <a href="{{.URL}}">{{.ShortHash}}</a>
-              </td>
-            </tr>
-          {{end}}
-        </tbody>
-      </table>
-    </div>
+    </details>
   {{end}}
 
   {{if not .Files}}

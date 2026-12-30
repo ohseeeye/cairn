@@ -310,18 +310,34 @@ const layoutHTML = `<!DOCTYPE html>
     /* Git code browser & Markdown */
     .git-toolbar {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      flex-wrap: wrap; margin-bottom: 18px;
+      flex-wrap: wrap; margin-bottom: 18px; max-width: 100%;
     }
+    .git-toolbar > div { max-width: 100%; min-width: 0; }
     .git-subnav { display: flex; gap: 8px; flex-wrap: wrap; }
     .ref-select {
       padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
       background: var(--surface); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.82rem;
+      max-width: 100%;
     }
     .clone-pill {
       display: inline-flex; align-items: center; gap: 8px;
       padding: 3px 4px 3px 10px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--surface); font-size: 0.8rem;
+      max-width: 100%; min-width: 0; overflow: hidden;
     }
+    .clone-pill code {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .clone-pill .btn { flex: 0 0 auto; white-space: nowrap; }
+    .collapsible-card > summary {
+      cursor: pointer; list-style: none; border-bottom: 0; user-select: none;
+    }
+    .collapsible-card > summary::-webkit-details-marker { display: none; }
+    .collapsible-card[open] > summary { border-bottom: 1px solid var(--border); }
+    .collapsible-caret {
+      display: inline-block; width: 1em; color: var(--muted); transition: transform 0.12s ease;
+    }
+    .collapsible-card[open] .collapsible-caret { transform: rotate(90deg); }
     .breadcrumbs {
       display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
       margin-bottom: 12px; font-size: 0.88rem; color: var(--muted);
