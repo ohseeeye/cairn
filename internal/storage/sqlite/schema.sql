@@ -132,6 +132,9 @@ CREATE TABLE mr_comments (
     mr_number INTEGER NOT NULL,
     author TEXT NOT NULL,
     body TEXT NOT NULL,
+    file_path TEXT NOT NULL DEFAULT '',
+    line INTEGER NOT NULL DEFAULT 0,
+    side TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
 );
@@ -171,4 +174,4 @@ CREATE TABLE ci_jobs (
     PRIMARY KEY (repo, run_number, name),
     FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
 );
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

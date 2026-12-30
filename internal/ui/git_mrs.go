@@ -3,6 +3,7 @@ package ui
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -62,6 +63,9 @@ type gitMRCommentView struct {
 	Author    string
 	CreatedAt string
 	BodyHTML  template.HTML
+	FilePath  string
+	Line      int
+	Side      string
 }
 
 type gitMRDetailPageData struct {
@@ -92,6 +96,9 @@ type gitMRDetailPageData struct {
 	CIClass             string
 	CIRunURL            string
 	ReleasePreviewTag   string
+	DiffDataURL         string
+	DiffFileURL         string
+	CommentURL          string
 }
 
 func (h *handler) handleGitMRGet(
@@ -136,9 +143,11 @@ func (h *handler) handleGitMRPost(
 		http.NotFound(w, r)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
-		return
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
 	}
 	sub = strings.Trim(sub, "/")
 	if sub == "new" {
@@ -415,6 +424,9 @@ func (h *handler) renderGitMRDetail(
 			Author:    c.Author,
 			CreatedAt: c.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
 			BodyHTML:  bodyHTML,
+			FilePath:  c.FilePath,
+			Line:      c.Line,
+			Side:      c.Side,
 		})
 	}
 
@@ -479,6 +491,7 @@ func (h *handler) renderGitMRDetail(
 	base := h.baseData(r, p, fmt.Sprintf("!%d %s · %s", mr.Number, mr.Title, displayName), "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
+	base.HasDiffs = len(files) > 0
 
 	var ciRun *storage.CIRun
 	var ciClass, ciRunURL, releasePreview string
@@ -519,6 +532,9 @@ func (h *handler) renderGitMRDetail(
 		CIClass:             ciClass,
 		CIRunURL:            ciRunURL,
 		ReleasePreviewTag:   releasePreview,
+		DiffDataURL:         fmt.Sprintf("%s/-/diff-data?mr=%d", header.BasePath, mr.Number),
+		DiffFileURL:         header.BasePath + "/-/diff-file",
+		CommentURL:          fmt.Sprintf("%s/-/mrs/%d/comment", header.BasePath, mr.Number),
 	}
 	if mr.MergedAt != nil {
 		data.MergedAtLabel = mr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
@@ -538,14 +554,67 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	isJSON := strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") ||
+		strings.Contains(r.Header.Get("Accept"), "application/json")
 	detailURL := fmt.Sprintf("/git/%s/-/mrs/%d", displayName, number)
-	body := strings.TrimSpace(r.FormValue("body"))
+
+	var (
+		body     string
+		filePath string
+		line     int
+		side     string
+	)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var req struct {
+			Body     string `json:"body"`
+			FilePath string `json:"file_path"`
+			Line     int    `json:"line"`
+			Side     string `json:"side"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+		body = strings.TrimSpace(req.Body)
+		filePath = cleanSubPath(req.FilePath)
+		line = req.Line
+		side = strings.TrimSpace(req.Side)
+	} else {
+		body = strings.TrimSpace(r.FormValue("body"))
+		filePath = cleanSubPath(r.FormValue("file_path"))
+		if rawLine := strings.TrimSpace(r.FormValue("line")); rawLine != "" {
+			if n, err := strconv.Atoi(rawLine); err == nil && n > 0 {
+				line = n
+			}
+		}
+		side = strings.TrimSpace(r.FormValue("side"))
+	}
+	if filePath != "" {
+		if line <= 0 {
+			line = 1
+		}
+		if side != "deletions" {
+			side = "additions"
+		}
+	} else {
+		line = 0
+		side = ""
+	}
+
+	fail := func(status int, msg string) {
+		if isJSON {
+			http.Error(w, msg, status)
+			return
+		}
+		redirectWithFlash(w, r, detailURL, "err", msg)
+	}
+
 	if body == "" {
-		redirectWithFlash(w, r, detailURL, "err", "Comment body must not be empty")
+		fail(http.StatusBadRequest, "Comment body must not be empty")
 		return
 	}
 	if len(body) > 64<<10 {
-		redirectWithFlash(w, r, detailURL, "err", "Comment body exceeds 64 KiB limit")
+		fail(http.StatusRequestEntityTooLarge, "Comment body exceeds 64 KiB limit")
 		return
 	}
 	author := p.DisplayName()
@@ -554,15 +623,32 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 	}
 	var idBytes [12]byte
 	_, _ = rand.Read(idBytes[:])
-	_, err := h.opts.MergeRequests.AddMRComment(r.Context(), storage.MRComment{
+	created, err := h.opts.MergeRequests.AddMRComment(r.Context(), storage.MRComment{
 		ID:       hex.EncodeToString(idBytes[:]),
 		Repo:     ociRepo,
 		MRNumber: number,
 		Author:   author,
 		Body:     body,
+		FilePath: filePath,
+		Line:     line,
+		Side:     side,
 	})
 	if err != nil {
-		redirectWithFlash(w, r, detailURL, "err", "Failed to post comment: "+err.Error())
+		fail(http.StatusInternalServerError, "Failed to post comment: "+err.Error())
+		return
+	}
+	if isJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(inlineCommentJSON{
+			ID:        created.ID,
+			Author:    created.Author,
+			Body:      created.Body,
+			CreatedAt: created.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
+			FilePath:  created.FilePath,
+			Line:      created.Line,
+			Side:      created.Side,
+		})
 		return
 	}
 	redirectWithFlash(w, r, detailURL, "msg", "Comment added")
@@ -993,8 +1079,9 @@ const gitMRDetailContentHTML = `
   <h3 style="margin:0 0 14px;font-size:1.05rem;">Discussion ({{len .Comments}})</h3>
   {{range .Comments}}
     <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:12px;">
-      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;">
-        <strong>{{.Author}}</strong> &middot; {{.CreatedAt}}
+      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span><strong>{{.Author}}</strong> &middot; {{.CreatedAt}}</span>
+        {{if .FilePath}}<span class="badge badge-tag mono">{{.FilePath}}:{{.Line}}</span>{{end}}
       </div>
       <article class="markdown-body">{{.BodyHTML}}</article>
     </div>
@@ -1011,6 +1098,7 @@ const gitMRDetailContentHTML = `
 </div>
 
 {{if .Files}}
+  <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-comment-url="{{.CommentURL}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}" data-scope-key="mr:{{.Repo.OCIRepo}}:{{.MR.Number}}">
   <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
     Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
     (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
@@ -1047,5 +1135,6 @@ const gitMRDetailContentHTML = `
       {{end}}
     </div>
   {{end}}
+  </div>
 {{end}}
 `

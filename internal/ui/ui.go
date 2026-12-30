@@ -142,14 +142,21 @@ func (h *handler) externalBaseURL(r *http.Request) string {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Static brand icon stays accessible even on the login page.
-	if r.URL.Path == "/favicon.svg" || r.URL.Path == "/assets/logo.svg" {
+	// Static brand icon and bundled JS assets stay accessible without login redirect.
+	switch r.URL.Path {
+	case "/favicon.svg", "/assets/logo.svg":
 		if len(h.opts.LogoSVG) > 0 {
 			w.Header().Set("Content-Type", "image/svg+xml")
 			w.Header().Set("Cache-Control", "public, max-age=3600")
 			_, _ = w.Write(h.opts.LogoSVG)
 			return
 		}
+	case "/assets/cairn-diffs.js":
+		serveEmbeddedGzipJS(w, r, cairnDiffsJSGz, cairnDiffsJSETag)
+		return
+	case "/assets/cairn-diffs-worker.js":
+		serveEmbeddedGzipJS(w, r, cairnDiffsWorkerJSGz, cairnDiffsWorkerJSETag)
+		return
 	}
 
 	// Auth endpoints when auth is configured.

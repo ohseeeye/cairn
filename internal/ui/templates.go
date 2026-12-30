@@ -22,6 +22,7 @@ type basePageData struct {
 	BaseURL     string
 	ChromaCSS   template.CSS
 	HasMermaid  bool
+	HasDiffs    bool
 }
 
 type loginPageData struct {
@@ -187,6 +188,7 @@ const layoutHTML = `<!DOCTYPE html>
     .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
     .btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
     main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 56px; }
+    main.wide { max-width: 1520px; }
     .card {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 20px;
@@ -387,6 +389,80 @@ const layoutHTML = `<!DOCTYPE html>
       background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
       padding: 18px; margin: 14px 0; overflow-x: auto;
     }
+    /* @pierre/diffs workspace */
+    .cd-loading { color: var(--muted); font-size: 0.9rem; text-align: center; padding: 28px; }
+    .cd-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 14px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      position: sticky; top: 58px; z-index: 15;
+    }
+    .cd-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.88rem; }
+    .cd-add { color: #16a34a; font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.82rem; }
+    .cd-del { color: var(--danger); font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.82rem; }
+    .cd-viewed-count { font-size: 0.8rem; color: var(--muted); padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+    .cd-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .cd-filter {
+      padding: 5px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.82rem; width: 180px;
+    }
+    .cd-filter:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .cd-seg {
+      display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+      background: var(--surface-2);
+    }
+    .cd-seg-btn {
+      border: 0; background: transparent; color: var(--muted); padding: 5px 10px;
+      font-size: 0.8rem; font-weight: 500; cursor: pointer;
+    }
+    .cd-seg-btn.active { background: var(--surface); color: var(--text); font-weight: 600; }
+    .cd-btn { padding: 5px 10px; font-size: 0.8rem; }
+    .cd-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .cd-workspace { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 16px; align-items: start; }
+    @media (max-width: 960px) {
+      .cd-workspace { grid-template-columns: minmax(0, 1fr); }
+      .cd-sidebar { position: static !important; max-height: 240px !important; }
+    }
+    .cd-sidebar {
+      position: sticky; top: 118px; max-height: calc(100vh - 138px); overflow-y: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 6px;
+    }
+    .cd-file-list { display: flex; flex-direction: column; gap: 2px; }
+    .cd-file-row {
+      display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
+      border: 0; background: transparent; color: var(--text); padding: 6px 8px;
+      border-radius: 7px; cursor: pointer; font-size: 0.8rem; line-height: 1.3;
+    }
+    .cd-file-row:hover { background: var(--surface-2); }
+    .cd-file-row.viewed { opacity: 0.55; }
+    .cd-st {
+      flex: 0 0 auto; width: 17px; height: 17px; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.7rem; font-weight: 700;
+    }
+    .cd-st-add { background: rgba(22, 163, 74, 0.16); color: #16a34a; }
+    .cd-st-del { background: rgba(220, 38, 38, 0.16); color: var(--danger); }
+    .cd-st-mod { background: rgba(2, 132, 199, 0.16); color: var(--accent); }
+    .cd-st-ren { background: rgba(217, 119, 6, 0.16); color: var(--gold); }
+    .cd-sb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 0.76rem; }
+    .cd-sb-dir { color: var(--muted); }
+    .cd-sb-base { font-weight: 600; }
+    .cd-sb-stat { flex: 0 0 auto; display: inline-flex; gap: 4px; font-size: 0.72rem; }
+    .cd-sb-badges { flex: 0 0 auto; display: inline-flex; gap: 3px; }
+    .cd-dot-err, .cd-dot-cm {
+      min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 0.68rem; font-weight: 700; color: #fff;
+    }
+    .cd-dot-err { background: var(--danger); }
+    .cd-dot-cm { background: var(--accent); }
+    .cd-stream { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+    .cd-file-card {
+      border: 1px solid var(--border); border-radius: var(--radius);
+      overflow: hidden; background: var(--surface); scroll-margin-top: 120px;
+    }
+    .cd-file-card.is-viewed { opacity: 0.78; }
+    .cd-file-host { min-width: 0; }
   </style>
   {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
 </head>
@@ -419,7 +495,7 @@ const layoutHTML = `<!DOCTYPE html>
       </div>
     </div>
   </header>
-  <main>
+  <main{{if .HasDiffs}} class="wide"{{end}}>
     {{template "content" .}}
   </main>
   <script>
@@ -441,6 +517,9 @@ const layoutHTML = `<!DOCTYPE html>
       }
     });
   </script>
+  {{if .HasDiffs}}
+  <script type="module" src="/assets/cairn-diffs.js"></script>
+  {{end}}
   {{if .HasMermaid}}
   <script type="module">
     import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';

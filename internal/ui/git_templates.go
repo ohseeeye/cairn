@@ -322,6 +322,7 @@ const gitCommitDetailContentHTML = `
   {{end}}
 </div>
 
+<div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-scope-key="commit:{{.Repo.OCIRepo}}:{{.Commit.Hash}}">
 <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
   Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
   (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
@@ -358,6 +359,7 @@ const gitCommitDetailContentHTML = `
     {{end}}
   </div>
 {{end}}
+</div>
 `
 
 const gitRefsContentHTML = `
@@ -493,44 +495,46 @@ const gitCompareContentHTML = `
     </div>
   {{end}}
 
-  <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
-    Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
-    (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
-     <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
-    {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
-  </div>
-
   {{if not .Files}}
     <div class="card empty"><p>No file differences between these revisions.</p></div>
-  {{end}}
+  {{else}}
+    <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-scope-key="compare:{{.Repo.OCIRepo}}:{{.BaseRef}}:{{.HeadRef}}">
+    <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
+      Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
+      (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
+       <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
+      {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
+    </div>
 
-  {{range .Files}}
-    <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
-      <div class="blob-header">
-        <div class="mono" style="font-size:0.84rem;">
-          <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
-          <strong>{{.Name}}</strong>
+    {{range .Files}}
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+        <div class="blob-header">
+          <div class="mono" style="font-size:0.84rem;">
+            <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
+            <strong>{{.Name}}</strong>
+          </div>
+          <div class="mono" style="font-size:0.8rem;">
+            {{if .IsBinary}}
+              <span style="color:var(--muted);">binary</span>
+            {{else}}
+              <span style="color:#16a34a;">+{{.Added}}</span>
+              <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
+            {{end}}
+          </div>
         </div>
-        <div class="mono" style="font-size:0.8rem;">
-          {{if .IsBinary}}
-            <span style="color:var(--muted);">binary</span>
-          {{else}}
-            <span style="color:#16a34a;">+{{.Added}}</span>
-            <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
-          {{end}}
-        </div>
+        {{if not .IsBinary}}
+          <div class="code-wrap">
+            <table class="diff-table">
+              <tbody>
+                {{range .Lines}}
+                  <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
+                {{end}}
+              </tbody>
+            </table>
+          </div>
+        {{end}}
       </div>
-      {{if not .IsBinary}}
-        <div class="code-wrap">
-          <table class="diff-table">
-            <tbody>
-              {{range .Lines}}
-                <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
-              {{end}}
-            </tbody>
-          </table>
-        </div>
-      {{end}}
+    {{end}}
     </div>
   {{end}}
 {{end}}

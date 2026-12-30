@@ -182,6 +182,8 @@ type gitCommitDetailPageData struct {
 	TotalAdd    int
 	TotalDel    int
 	DiffTrimmed bool
+	DiffDataURL string
+	DiffFileURL string
 }
 
 type gitRefRow struct {
@@ -227,6 +229,8 @@ type gitComparePageData struct {
 	TotalAdd       int
 	TotalDel       int
 	DiffTrimmed    bool
+	DiffDataURL    string
+	DiffFileURL    string
 }
 
 type gitNewRepoPageData struct {
@@ -397,6 +401,10 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "ci":
 		h.handleGitCIGet(w, r, p, st, ociRepo, displayName, baseURL, sub)
+	case "diff-data":
+		h.handleGitDiffData(w, r, st, objStore, ociRepo)
+	case "diff-file":
+		h.handleGitDiffFile(w, r, objStore)
 	case "compare":
 		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "settings":
@@ -1157,14 +1165,18 @@ func (h *handler) renderGitCommitDetail(
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
 	sum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
 	h.attachCommitCI(r, ociRepo, header.BasePath, &sum)
+	base := h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog")
+	base.HasDiffs = len(files) > 0
 	data := gitCommitDetailPageData{
-		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
+		basePageData: base,
 		Repo:         header,
 		Commit:       sum,
 		Files:        files,
 		TotalAdd:     totalAdd,
 		TotalDel:     totalDel,
 		DiffTrimmed:  trimmed,
+		DiffDataURL:  header.BasePath + "/-/diff-data?commit=" + url.QueryEscape(sum.Hash),
+		DiffFileURL:  header.BasePath + "/-/diff-file",
 	}
 	renderTemplate(w, r, gitCommitDetailTmpl, data)
 }
@@ -1416,6 +1428,15 @@ func (h *handler) renderGitCompare(
 	data.TotalAdd = totalAdd
 	data.TotalDel = totalDel
 	data.DiffTrimmed = diffTrimmed
+	if len(files) > 0 {
+		mode := "three"
+		if !threeDot {
+			mode = "two"
+		}
+		data.HasDiffs = true
+		data.DiffDataURL = fmt.Sprintf("%s/-/diff-data?base=%s&head=%s&mode=%s", header.BasePath, url.QueryEscape(baseRef), url.QueryEscape(headRef), mode)
+		data.DiffFileURL = header.BasePath + "/-/diff-file"
+	}
 	renderTemplate(w, r, gitCompareTmpl, data)
 }
 

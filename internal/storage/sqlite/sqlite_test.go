@@ -196,8 +196,8 @@ PRAGMA user_version = 2;
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if version != 7 {
-		t.Fatalf("user_version = %d; want 7", version)
+	if version != 8 {
+		t.Fatalf("user_version = %d; want 8", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
 		t.Fatalf("SetLabels on migrated DB: %v", err)
