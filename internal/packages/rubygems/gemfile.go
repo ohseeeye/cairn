@@ -121,7 +121,65 @@ func ParseMetadataYAML(raw []byte) (*GemMetadata, error) {
 	if meta.Platform == "" {
 		meta.Platform = "ruby"
 	}
+	if err := validateGemMetadata(meta); err != nil {
+		return nil, err
+	}
 	return meta, nil
+}
+
+func hasControlOrDelims(s string, rejectComma, rejectSpace bool) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == '|' || c == ':' {
+			return true
+		}
+		if rejectComma && c == ',' {
+			return true
+		}
+		if rejectSpace && c == ' ' {
+			return true
+		}
+	}
+	return false
+}
+
+func validateRequirementExpr(req string) error {
+	if req == "" {
+		return nil
+	}
+	if hasControlOrDelims(req, false, false) {
+		return fmt.Errorf("invalid requirement %q: contains forbidden characters", req)
+	}
+	for _, part := range strings.Split(req, ", ") {
+		if strings.Contains(part, ",") {
+			return fmt.Errorf("invalid requirement %q: unexpected comma delimiter", req)
+		}
+	}
+	return nil
+}
+
+func validateGemMetadata(meta *GemMetadata) error {
+	if hasControlOrDelims(meta.Version, true, true) {
+		return fmt.Errorf("invalid gem version %q", meta.Version)
+	}
+	if hasControlOrDelims(meta.Platform, true, true) {
+		return fmt.Errorf("invalid gem platform %q", meta.Platform)
+	}
+	if err := validateRequirementExpr(meta.RequiredRuby); err != nil {
+		return fmt.Errorf("invalid required_ruby_version: %w", err)
+	}
+	if err := validateRequirementExpr(meta.RequiredRubyGems); err != nil {
+		return fmt.Errorf("invalid required_rubygems_version: %w", err)
+	}
+	for _, dep := range meta.Dependencies {
+		if hasControlOrDelims(dep.Name, true, true) {
+			return fmt.Errorf("invalid dependency name %q", dep.Name)
+		}
+		if err := validateRequirementExpr(dep.Requirements); err != nil {
+			return fmt.Errorf("invalid dependency %q requirement: %w", dep.Name, err)
+		}
+	}
+	return nil
 }
 
 func nodeScalar(n *yaml.Node) string {

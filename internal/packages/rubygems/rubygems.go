@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -95,6 +96,7 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:      deps,
 		upstreams: m.upstreams,
+		checksums: make(map[string]string),
 	}
 }
 
@@ -161,6 +163,8 @@ type handler struct {
 	upstreams []*packages.Upstream
 	metaCache packages.TTLCache[string, []byte]
 	gemSF     packages.Singleflight[string, oci.Descriptor]
+	cksumMu   sync.RWMutex
+	checksums map[string]string // upstreamName+"\x00"+lowerGem+"\x00"+fullVer -> sha256
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -325,10 +329,10 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	fullVer := FullVersion(meta.Version, meta.Platform)
 	filename := fmt.Sprintf("%s-%s.gem", meta.Name, fullVer)
 
-	// Reject duplicate version+platform pushes (matching RubyGems immutability).
+	// Reject duplicate version+platform pushes (including previously yanked versions).
 	if idx, _, err := h.readIndex(r.Context(), repo); err == nil {
 		for _, v := range idx.Versions {
-			if v.FullVersion == fullVer && !v.Yanked {
+			if v.FullVersion == fullVer {
 				http.Error(w, fmt.Sprintf("Repushing of gem versions is not allowed (%s %s)", meta.Name, fullVer), http.StatusConflict)
 				return
 			}
@@ -532,7 +536,7 @@ func (h *handler) handleVersions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body := "created_at: " + time.Now().UTC().Format(time.RFC3339) + "\n---\n" + localLines.String()
-	writeCompactIndexResponse(w, r, []byte(body))
+	writeCompactIndexResponse(w, r, []byte(body), true)
 }
 
 func (h *handler) handleInfo(w http.ResponseWriter, r *http.Request, gemName string) {
@@ -547,9 +551,14 @@ func (h *handler) handleInfo(w http.ResponseWriter, r *http.Request, gemName str
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 	if !isCached {
-		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && hasActiveVersion(idx) {
-			body := buildCompactInfo(idx)
-			writeCompactIndexResponse(w, r, []byte(body))
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
+			if hasActiveVersion(idx) {
+				body := buildCompactInfo(idx)
+				writeCompactIndexResponse(w, r, []byte(body), true)
+				return
+			}
+			// Never fall through to public upstreams for a hosted gem.
+			http.NotFound(w, r)
 			return
 		}
 	}
@@ -577,7 +586,7 @@ func (h *handler) handleDownloadGem(w http.ResponseWriter, r *http.Request, file
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 	if !isCached {
-		if idx, _, err := h.readIndex(r.Context(), repo); err == nil {
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			for _, v := range idx.Versions {
 				if v.Filename == filename && !v.Yanked {
 					if served, err := serveGemBlob(w, r, h.deps.Registry, repo, oci.Descriptor{Digest: v.Digest, Size: v.Size}, filename); err != nil {
@@ -589,6 +598,9 @@ func (h *handler) handleDownloadGem(w http.ResponseWriter, r *http.Request, file
 					}
 				}
 			}
+			// Never fall through to public upstreams for a hosted gem.
+			http.NotFound(w, r)
+			return
 		}
 	}
 
@@ -610,7 +622,11 @@ func (h *handler) handleGemJSON(w http.ResponseWriter, r *http.Request, gemName 
 	}
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 	if !isCached {
-		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && hasActiveVersion(idx) {
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
+			if !hasActiveVersion(idx) {
+				http.NotFound(w, r)
+				return
+			}
 			baseURL := packages.ExternalBaseURL(r, h.deps.ExternalURL)
 			var latestEntry VersionEntry
 			for i := len(idx.Versions) - 1; i >= 0; i-- {
@@ -652,7 +668,11 @@ func (h *handler) handleVersionsJSON(w http.ResponseWriter, r *http.Request, gem
 	}
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 	if !isCached {
-		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && hasActiveVersion(idx) {
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
+			if !hasActiveVersion(idx) {
+				http.NotFound(w, r)
+				return
+			}
 			var out []map[string]any
 			for i := len(idx.Versions) - 1; i >= 0; i-- {
 				v := idx.Versions[i]
@@ -746,11 +766,34 @@ func (h *handler) handleSpecs48(w http.ResponseWriter, r *http.Request, rel stri
 }
 
 func (h *handler) handleQuickGemspec(w http.ResponseWriter, r *http.Request, rel string) {
-	if _, ok := packages.AuthorizeAny(w, r, h.deps.Auth, auth.ActionPull, nil); !ok {
+	file := strings.TrimPrefix(rel, "quick/Marshal.4.8/")
+	stem, ok := strings.CutSuffix(file, ".gemspec.rz")
+	if !ok || stem == "" || strings.Contains(file, "/") {
+		http.NotFound(w, r)
 		return
 	}
-	if u := h.primaryUpstream(); u != nil {
-		h.handleUpstreamPassthrough(w, r, u, rel, "application/octet-stream")
+	gemName, _, _, ok := ParseGemFilename(stem + ".gem")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	repo, err := RepoForGem(gemName)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
+		return
+	}
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	if !isCached {
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	if u := h.matchUpstream(gemName); u != nil {
+		h.handleUpstreamPassthrough(w, r, u, "quick/Marshal.4.8/"+url.PathEscape(file), "application/octet-stream")
 		return
 	}
 	http.NotFound(w, r)
@@ -792,21 +835,25 @@ func buildCompactInfo(idx *PackageIndex) string {
 	return b.String()
 }
 
-func writeCompactIndexResponse(w http.ResponseWriter, r *http.Request, body []byte) {
+func writeCompactIndexResponse(w http.ResponseWriter, r *http.Request, body []byte, allowRange bool) {
 	sum := md5.Sum(body)
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Accept-Ranges", "bytes")
+	if allowRange {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	// Support Bundler incremental Range requests (e.g. Range: bytes=N-).
-	if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
-		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
-		return
+	// Support Bundler incremental Range requests (e.g. Range: bytes=N-) when not a hybrid merged index.
+	if allowRange {
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+			return
+		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if r.Method == http.MethodHead {

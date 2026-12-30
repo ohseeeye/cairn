@@ -602,6 +602,15 @@ func (h *handler) handleDistDownload(w http.ResponseWriter, r *http.Request, tai
 		} else if served {
 			return
 		}
+		// Never fall through to public upstreams if the package is hosted locally.
+		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
+			writeComposerError(w, http.StatusNotFound, "package version not found")
+			return
+		} else if err != nil && !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) {
+			h.deps.Logger.ErrorContext(r.Context(), "composer: load hosted index", "repo", repo, "error", err)
+			writeComposerError(w, http.StatusInternalServerError, "failed to load package index")
+			return
+		}
 	}
 
 	// 2. Fall through to matching upstream pull-through cache.

@@ -48,7 +48,7 @@ func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string
 	if !ok {
 		return raw, nil
 	}
-	captured := make(map[string]string)
+	captured := make(map[string]upstreamTarballRef)
 	for _, v := range versions {
 		verObj, ok := v.(map[string]any)
 		if !ok {
@@ -62,6 +62,9 @@ func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string
 		if !ok || origURL == "" {
 			continue
 		}
+		if err := packages.ValidateUpstreamDownloadURL(origURL); err != nil {
+			continue
+		}
 		parsed, err := url.Parse(origURL)
 		if err != nil {
 			continue
@@ -70,7 +73,11 @@ func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string
 		if filename == "" || filename == "." || filename == "/" {
 			continue
 		}
-		captured[tarballCacheMapKey(upstreamName, pkgName, filename)] = origURL
+		shasum, _ := dist["shasum"].(string)
+		captured[tarballCacheMapKey(upstreamName, pkgName, filename)] = upstreamTarballRef{
+			URL:  origURL,
+			SHA1: strings.TrimSpace(shasum),
+		}
 		dist["tarball"] = tarballPublicURL(baseURL, h.deps.MountPrefix, pkgName, filename)
 	}
 	if len(captured) > 0 {
@@ -149,15 +156,30 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 	}
 
 	h.tarballMu.RLock()
-	targetURL := h.tarballURLs[tarballCacheMapKey(u.Name, pkgName, filename)]
+	ref := h.tarballURLs[tarballCacheMapKey(u.Name, pkgName, filename)]
 	h.tarballMu.RUnlock()
+	if ref.URL == "" {
+		// Best-effort hydrate URL and expected shasum from upstream packument when cache is cold.
+		key := u.Name + "\x00pack\x00" + pkgName
+		if raw, err := h.indexCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
+			return packages.FetchUpstreamBytes(fetchCtx, u, fmt.Sprintf("%s/%s", u.URL, escapeUpstreamPkg(pkgName)), maxPackumentBytes, "application/json")
+		}); err == nil {
+			_, _ = h.rewritePackumentTarballs(u.Name, pkgName, u.URL, raw)
+			h.tarballMu.RLock()
+			ref = h.tarballURLs[tarballCacheMapKey(u.Name, pkgName, filename)]
+			h.tarballMu.RUnlock()
+		}
+	}
+	targetURL := ref.URL
 	if targetURL == "" {
 		targetURL = fmt.Sprintf("%s/%s/-/%s", u.URL, pkgName, url.PathEscape(filename))
 	}
 
 	streamed, err := packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
-		MaxBytes:  maxTarballBytes,
-		MediaType: MediaTypeTarball,
+		MaxBytes:     maxTarballBytes,
+		MediaType:    MediaTypeTarball,
+		ComputeSHA1:  true,
+		ExpectedSHA1: ref.SHA1,
 	})
 	if err != nil {
 		return err

@@ -402,3 +402,79 @@ func TestNuGetUpstreamPullThroughCaching(t *testing.T) {
 		t.Fatalf("nupkgHits = %d; want 1", nupkgHits.Load())
 	}
 }
+
+func TestNuGetRegistrationPagesAndHostedIsolation(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var srvURL string
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/v3/index.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": "3.0.0",
+				"resources": []map[string]any{
+					{"@id": srvURL + "/v3-flatcontainer/", "@type": "PackageBaseAddress/3.0.0"},
+					{"@id": srvURL + "/v3/registration/", "@type": "RegistrationsBaseUrl/3.6.0"},
+				},
+			})
+		case "/v3/registration/newtonsoft.json/page/1.0.0/2.0.0.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@id":   srvURL + "/v3/registration/newtonsoft.json/page/1.0.0/2.0.0.json",
+				"count": 0,
+				"items": []any{},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+	srvURL = upstreamSrv.URL
+
+	router, _ := newTestRouter(t, &nuget.Options{
+		Upstreams: []*packages.Upstream{
+			{
+				Name:            "nugetorg",
+				URL:             upstreamSrv.URL + "/v3/index.json",
+				Match:           []string{"**"},
+				IndexTTL:        time.Minute,
+				FallbackOnError: true,
+				Client:          upstreamSrv.Client(),
+				Cache:           ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}),
+			},
+		},
+	}, nil, "")
+
+	// 1. Encoded traversal in registration path returns 400 with 0 upstream hits.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/nuget/v3/registration/newtonsoft.json/..%2Fsecret.json", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal registration path = %d; want 400", rec.Code)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("traversal leaked to upstream (%d hits)", upstreamHits.Load())
+	}
+
+	// 2. Valid paged registration URL succeeds.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/nuget/v3/registration/newtonsoft.json/page/1.0.0/2.0.0.json", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paged registration = %d body=%s; want 200", rec.Code, rec.Body.String())
+	}
+
+	// 3. Hosted package never falls through to upstream on missing version.
+	hostedNupkg, _ := buildNupkg(t, "Acme.Private", "1.0.0", "private")
+	putRec := httptest.NewRecorder()
+	router.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "http://cairn.local/pkg/nuget/api/v2/package", bytes.NewReader(hostedNupkg)))
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT hosted nupkg = %d %s", putRec.Code, putRec.Body.String())
+	}
+	before := upstreamHits.Load()
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/nuget/v3-flatcontainer/acme.private/9.9.9/acme.private.9.9.9.nupkg", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing hosted nupkg version = %d; want 404", rec.Code)
+	}
+	if upstreamHits.Load() != before {
+		t.Fatalf("hosted NuGet version miss leaked to upstream (%d extra hits)", upstreamHits.Load()-before)
+	}
+}

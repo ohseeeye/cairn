@@ -474,3 +474,55 @@ func TestCargoConfigJSONProxyAuth(t *testing.T) {
 		t.Fatalf("unauth auth-required = %v; want true", cfg["auth-required"])
 	}
 }
+
+func TestCargoHostedIsolation(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer upstreamSrv.Close()
+
+	router, _ := newTestRouter(t, &cargo.Options{
+		Upstreams: []*packages.Upstream{
+			{
+				Name:            "cratesio",
+				URL:             upstreamSrv.URL,
+				Match:           []string{"**"},
+				IndexTTL:        time.Minute,
+				FallbackOnError: true,
+				Client:          upstreamSrv.Client(),
+				Cache:           ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true}),
+			},
+		},
+	}, nil, "http://cairn.local")
+
+	// Publish hosted crate "acme-lib" 1.0.0.
+	body := buildPublishBody(t, map[string]any{
+		"name":     "acme-lib",
+		"vers":     "1.0.0",
+		"deps":     []any{},
+		"features": map[string]any{},
+	}, []byte("crate-payload"))
+	putRec := httptest.NewRecorder()
+	router.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "http://cairn.local/pkg/cargo/api/v1/crates/new", bytes.NewReader(body)))
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("publish acme-lib = %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Missing version download -> 404 with 0 upstream hits.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/cargo/api/v1/crates/acme-lib/9.9.9/download", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing version download = %d; want 404", rec.Code)
+	}
+	// Hyphen/underscore variant lookup -> 404 with 0 upstream hits.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cairn.local/pkg/cargo/index/ac/me/acme_lib", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("hyphen/underscore variant = %d; want 404", rec.Code)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("hosted crate leaked to upstream (%d hits)", upstreamHits.Load())
+	}
+}

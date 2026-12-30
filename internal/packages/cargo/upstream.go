@@ -47,6 +47,9 @@ func (h *handler) fetchUpstreamConfig(ctx context.Context, u *packages.Upstream)
 		if strings.TrimSpace(cfg.DL) == "" {
 			return nil, fmt.Errorf("upstream config.json missing dl field")
 		}
+		if err := packages.ValidateUpstreamDownloadURL(cfg.DL); err != nil {
+			return nil, fmt.Errorf("upstream config.json invalid dl URL: %w", err)
+		}
 		return &cfg, nil
 	})
 }
@@ -170,7 +173,7 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 	wantCksum := h.checksums[key]
 	h.cksumMu.RUnlock()
 
-	if wantCksum == "" && strings.Contains(cfg.DL, "{sha256-checksum}") {
+	if wantCksum == "" {
 		if sparsePath, err := SparseIndexPath(crateName); err == nil {
 			_, _ = h.fetchUpstreamSparseIndex(ctx, u, lowerCrate, sparsePath)
 			h.cksumMu.RLock()
@@ -180,6 +183,9 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 	}
 
 	targetURL := expandDownloadURL(cfg.DL, crateName, version, wantCksum)
+	if err := packages.ValidateUpstreamDownloadURL(targetURL); err != nil {
+		return err
+	}
 
 	streamed, err := packages.StreamUpstreamBlob(ctx, u, targetURL, repo, packages.StreamOptions{
 		MaxBytes:       maxCrateBytes,

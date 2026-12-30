@@ -50,6 +50,7 @@ type StreamOptions struct {
 	ComputeSHA512  bool
 	ComputeMD5     bool
 	ExpectedSHA256 string
+	ExpectedSHA1   string
 	ExpectedMD5    string
 }
 
@@ -83,7 +84,7 @@ func StreamBlob(ctx context.Context, reg oci.Registry, repo string, r io.Reader,
 	sha256H := sha256.New()
 	writers := []io.Writer{sha256H}
 	var sha1H, sha512H, md5H hash.Hash
-	if opts.ComputeSHA1 {
+	if opts.ComputeSHA1 || opts.ExpectedSHA1 != "" {
 		sha1H = sha1.New()
 		writers = append(writers, sha1H)
 	}
@@ -128,6 +129,13 @@ func StreamBlob(ctx context.Context, reg oci.Registry, repo string, r io.Reader,
 	if want := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256)); want != "" && want != sha256Hex {
 		return StreamedBlob{}, fmt.Errorf("%w: sha256 got %s, want %s", ErrDigestMismatch, sha256Hex, want)
 	}
+	var sha1Hex string
+	if sha1H != nil {
+		sha1Hex = hex.EncodeToString(sha1H.Sum(nil))
+		if want := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA1)); want != "" && want != sha1Hex {
+			return StreamedBlob{}, fmt.Errorf("%w: sha1 got %s, want %s", ErrDigestMismatch, sha1Hex, want)
+		}
+	}
 	var md5Hex string
 	if md5H != nil {
 		md5Hex = hex.EncodeToString(md5H.Sum(nil))
@@ -150,10 +158,8 @@ func StreamBlob(ctx context.Context, reg oci.Registry, repo string, r io.Reader,
 		Descriptor: desc,
 		Size:       n,
 		SHA256:     sha256Hex,
+		SHA1:       sha1Hex,
 		MD5:        md5Hex,
-	}
-	if sha1H != nil {
-		out.SHA1 = hex.EncodeToString(sha1H.Sum(nil))
 	}
 	if sha512H != nil {
 		out.SHA512 = sha512H.Sum(nil)

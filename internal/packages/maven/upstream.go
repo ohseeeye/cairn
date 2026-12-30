@@ -79,12 +79,24 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 		if existing, ok := findCachedLayer(ctx, u.Cache, repo, pp.version, pp.filename); ok {
 			return existing, nil
 		}
+		var wantSHA256, wantSHA1 string
+		if raw, err := fetchUpstreamBytes(ctx, u, u.URL+"/"+pp.rawRel+".sha256", maxChecksumBytes); err == nil {
+			wantSHA256 = parseChecksumHex(raw, 64)
+		}
+		if wantSHA256 == "" {
+			if raw, err := fetchUpstreamBytes(ctx, u, u.URL+"/"+pp.rawRel+".sha1", maxChecksumBytes); err == nil {
+				wantSHA1 = parseChecksumHex(raw, 40)
+			}
+		}
+
 		streamed, err := packages.StreamUpstreamBlob(ctx, u, u.URL+"/"+pp.rawRel, repo, packages.StreamOptions{
-			MaxBytes:      maxArtifactBytes,
-			MediaType:     layerMediaType(pp.filename),
-			ComputeMD5:    true,
-			ComputeSHA1:   true,
-			ComputeSHA512: true,
+			MaxBytes:       maxArtifactBytes,
+			MediaType:      layerMediaType(pp.filename),
+			ComputeMD5:     true,
+			ComputeSHA1:    true,
+			ComputeSHA512:  true,
+			ExpectedSHA256: wantSHA256,
+			ExpectedSHA1:   wantSHA1,
 		})
 		if err != nil {
 			return oci.Descriptor{}, err
@@ -141,6 +153,21 @@ func checksumForDescriptor(desc oci.Descriptor, algo string) string {
 	default:
 		return ""
 	}
+}
+
+func parseChecksumHex(raw []byte, wantLen int) string {
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	tok := strings.ToLower(fields[0])
+	if len(tok) != wantLen {
+		return ""
+	}
+	if _, err := hex.DecodeString(tok); err != nil {
+		return ""
+	}
+	return tok
 }
 
 func fetchUpstreamBytes(ctx context.Context, u *packages.Upstream, targetURL string, maxBytes int64) ([]byte, error) {

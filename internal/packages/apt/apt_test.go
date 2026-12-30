@@ -18,7 +18,9 @@ import (
 	"testing"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/klauspost/compress/zstd"
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
@@ -490,5 +492,88 @@ func TestAPTScopedAuthAndKeyCLI(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reader GET InRelease = %d; want 200", rec.Code)
+	}
+}
+
+func TestAPTSignReleaseWithSigningSubkeyAndDeleteTagReclaim(t *testing.T) {
+	// 1. Construct an OpenPGP entity with a certify-only primary key [C] and a signing subkey [S].
+	cfg := &packet.Config{Algorithm: packet.PubKeyAlgoRSA, RSABits: 2048}
+	entity, err := openpgp.NewEntity("APT Cert Primary", "", "apt-subkey@example.com", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range entity.Identities {
+		id.SelfSignature.FlagSign = false
+		id.SelfSignature.FlagCertify = true
+		if err := id.SelfSignature.SignUserId(id.UserId.Id, entity.PrimaryKey, entity.PrivateKey, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := entity.AddSigningSubkey(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var privBuf bytes.Buffer
+	aw, err := armor.Encode(&privBuf, openpgp.PrivateKeyType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entity.SerializePrivate(aw, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err := apt.LoadSignerFromBytes(privBuf.Bytes())
+	if err != nil {
+		t.Fatalf("LoadSignerFromBytes(subkey entity): %v", err)
+	}
+	release := []byte("Origin: Cairn\nSuite: bookworm\nCodename: bookworm\n")
+	inRelease, releaseGPG, err := signer.SignRelease(release)
+	if err != nil {
+		t.Fatalf("SignRelease: %v", err)
+	}
+	pubRing, err := openpgp.ReadArmoredKeyRing(bytes.NewReader(signer.PublicKeyArmor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := clearsign.Decode(inRelease)
+	if block == nil {
+		t.Fatal("clearsign.Decode returned nil")
+	}
+	if _, err := openpgp.CheckDetachedSignature(pubRing, bytes.NewReader(block.Bytes), block.ArmoredSignature.Body, nil); err != nil {
+		t.Fatalf("InRelease signature invalid: %v", err)
+	}
+	if _, err := openpgp.CheckArmoredDetachedSignature(pubRing, bytes.NewReader(release), bytes.NewReader(releaseGPG), nil); err != nil {
+		t.Fatalf("Release.gpg signature invalid: %v", err)
+	}
+
+	// 2. Deleting a .deb removes its orphaned OCI version tag.
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	router, err := packages.NewRouter(packages.Deps{Registry: reg}, apt.NewWithOptions(&apt.Options{Signer: signer}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deb := buildTestDeb(t, "gz", "Package: reclaim-pkg\nVersion: 1.0-1\nArchitecture: amd64\nDescription: Test\n")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "https://cairn.example.com/pkg/apt/pool/bookworm/main", bytes.NewReader(deb)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT deb = %d %s", rec.Code, rec.Body.String())
+	}
+	tag := apt.EncodeAPTTag("1.0-1-amd64")
+	if _, err := reg.ResolveTag(t.Context(), "reclaim-pkg/apt", tag); err != nil {
+		t.Fatalf("expected version tag %q before delete: %v", tag, err)
+	}
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "https://cairn.example.com/pkg/apt/pool/bookworm/main/reclaim-pkg/1.0-1/amd64", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE deb = %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := reg.ResolveTag(t.Context(), "reclaim-pkg/apt", tag); err == nil {
+		t.Fatalf("expected orphaned version tag %q to be deleted after DELETE", tag)
 	}
 }

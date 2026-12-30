@@ -88,15 +88,16 @@ func (e *PackageEcosystemConfig) IsEnabled() bool {
 // PackageUpstream configures a read-through pull-through cache upstream for a
 // package ecosystem.
 type PackageUpstream struct {
-	Name            string   `yaml:"name"`
-	URL             string   `yaml:"url"`
-	Match           []string `yaml:"match"`
-	Exclude         []string `yaml:"exclude"`
-	Username        string   `yaml:"username"`
-	PasswordFile    string   `yaml:"password_file"`
-	TokenFile       string   `yaml:"token_file"`
-	IndexTTL        string   `yaml:"index_ttl"`
-	FallbackOnError bool     `yaml:"fallback_on_error"`
+	Name                 string   `yaml:"name"`
+	URL                  string   `yaml:"url"`
+	Match                []string `yaml:"match"`
+	Exclude              []string `yaml:"exclude"`
+	Username             string   `yaml:"username"`
+	PasswordFile         string   `yaml:"password_file"`
+	TokenFile            string   `yaml:"token_file"`
+	IndexTTL             string   `yaml:"index_ttl"`
+	FallbackOnError      bool     `yaml:"fallback_on_error"`
+	AllowPrivateNetworks bool     `yaml:"allow_private_networks"`
 }
 
 // EffectiveMatch returns Match when non-empty, or ["**"] by default.

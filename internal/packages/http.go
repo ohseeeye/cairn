@@ -155,6 +155,9 @@ func (ir *idleTimeoutReader) Close() error {
 // package registry, mapping 404/410 to [ErrUpstreamNotFound] and other non-200
 // statuses to [*UpstreamStatusError].
 func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxBytes int64, accept string) ([]byte, error) {
+	if err := ValidateUpstreamDownloadURL(targetURL); err != nil {
+		return nil, err
+	}
 	fetchCtx, fetchCancel := context.WithTimeout(ctx, defaultUpstreamFetchCeiling)
 	defer fetchCancel()
 	reqCtx, cancel := context.WithCancelCause(fetchCtx)
@@ -192,6 +195,9 @@ func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxB
 // StreamUpstreamBlob performs a GET request to targetURL via u.Client and
 // streams the response directly into u.Cache under repo using [StreamBlob].
 func StreamUpstreamBlob(ctx context.Context, u *Upstream, targetURL, repo string, opts StreamOptions) (StreamedBlob, error) {
+	if err := ValidateUpstreamDownloadURL(targetURL); err != nil {
+		return StreamedBlob{}, err
+	}
 	reqCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
