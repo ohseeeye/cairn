@@ -113,8 +113,20 @@ func TestCoreOCIOperationsAndTagHistory(t *testing.T) {
 	if _, err := r.PushManifest(ctx, "team/app", secondBytes, oci.MediaTypeImageIndex, &oci.PushManifestParameters{
 		Tags:    []string{"latest"},
 		IfMatch: strconv.Quote("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
-	}); !errors.Is(err, oci.ErrManifestInvalid) {
-		t.Fatalf("mismatched IfMatch err = %v; want ErrManifestInvalid", err)
+	}); !errors.Is(err, oci.ErrPreconditionFailed) {
+		t.Fatalf("mismatched IfMatch err = %v; want ErrPreconditionFailed", err)
+	}
+	if _, err := r.PushManifest(ctx, "team/app", secondBytes, oci.MediaTypeImageIndex, &oci.PushManifestParameters{
+		Tags:        []string{"latest"},
+		IfNoneMatch: "*",
+	}); !errors.Is(err, oci.ErrPreconditionFailed) {
+		t.Fatalf("existing-tag IfNoneMatch err = %v; want ErrPreconditionFailed", err)
+	}
+	if _, err := r.PushManifest(ctx, "team/app", secondBytes, oci.MediaTypeImageIndex, &oci.PushManifestParameters{
+		Tags:        []string{"created-once"},
+		IfNoneMatch: "*",
+	}); err != nil {
+		t.Fatalf("absent-tag IfNoneMatch failed: %v", err)
 	}
 	if _, err := r.PushManifest(ctx, "team/app", secondBytes, oci.MediaTypeImageIndex, &oci.PushManifestParameters{
 		Tags:    []string{"latest"},

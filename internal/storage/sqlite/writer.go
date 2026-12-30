@@ -66,20 +66,9 @@ func (r *Registry) MountBlob(ctx context.Context, fromRepo, toRepo string, diges
 // PushManifest stores a manifest and updates its tags and history atomically.
 // Required children must already be present in the same repository; subjects
 // may be dangling and layers with external URLs need not be stored locally.
-// IfMatch checks one tag's quoted digest inside the write transaction before
-// publishing content. A mismatch returns oci.ErrManifestInvalid.
+// IfMatch and IfNoneMatch check one tag's state inside the write transaction
+// before publishing content. A mismatch returns oci.ErrPreconditionFailed.
 func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, mediaType string, params *oci.PushManifestParameters) (oci.TaggedDescriptor, error) {
-	return r.pushManifest(ctx, repo, data, mediaType, params, false)
-}
-
-// CreateManifestIfAbsent atomically creates a manifest tag only if repo:tag
-// does not yet exist. If the tag already exists, it returns an error wrapping
-// oci.ErrManifestInvalid.
-func (r *Registry) CreateManifestIfAbsent(ctx context.Context, repo string, data []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
-	return r.pushManifest(ctx, repo, data, mediaType, &oci.PushManifestParameters{Tags: []string{tag}}, true)
-}
-
-func (r *Registry) pushManifest(ctx context.Context, repo string, data []byte, mediaType string, params *oci.PushManifestParameters, createOnly bool) (oci.TaggedDescriptor, error) {
 	if err := ctx.Err(); err != nil {
 		return oci.TaggedDescriptor{}, err
 	}
@@ -93,19 +82,34 @@ func (r *Registry) pushManifest(ctx context.Context, repo string, data []byte, m
 	data = slices.Clone(data)
 	digest := ocidigest.FromBytes(data)
 	var tags []string
-	var ifMatch string
+	var ifMatch, ifNoneMatch string
 	if params != nil {
 		ifMatch = params.IfMatch
-		if ifMatch != "" && len(params.Tags) != 1 {
-			return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-Match requires exactly one tag", oci.ErrManifestInvalid)
+		ifNoneMatch = params.IfNoneMatch
+		if ifMatch != "" && ifNoneMatch != "" {
+			return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-Match and If-None-Match cannot both be set", oci.ErrManifestInvalid)
+		}
+		if ifMatch != "" {
+			if len(params.Tags) != 1 {
+				return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-Match requires exactly one tag", oci.ErrManifestInvalid)
+			}
+			unq, err := strconv.Unquote(ifMatch)
+			if err != nil || oci.Digest(unq).Validate() != nil {
+				return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-Match must be a quoted digest", oci.ErrManifestInvalid)
+			}
+		}
+		if ifNoneMatch != "" {
+			if len(params.Tags) != 1 {
+				return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-None-Match requires exactly one tag", oci.ErrManifestInvalid)
+			}
+			if ifNoneMatch != "*" {
+				return oci.TaggedDescriptor{}, fmt.Errorf("%w: If-None-Match only supports *", oci.ErrManifestInvalid)
+			}
 		}
 		tags = slices.Compact(slices.Sorted(slices.Values(params.Tags)))
 		if params.Digest != "" {
 			digest = params.Digest
 		}
-	}
-	if createOnly && len(tags) != 1 {
-		return oci.TaggedDescriptor{}, fmt.Errorf("%w: CreateManifestIfAbsent requires exactly one tag", oci.ErrManifestInvalid)
 	}
 	for _, tag := range tags {
 		if !ociref.IsValidTag(tag) {
@@ -119,7 +123,8 @@ func (r *Registry) pushManifest(ctx context.Context, repo string, data []byte, m
 	desc := oci.Descriptor{Digest: digest, Size: int64(len(data)), MediaType: mediaType}
 	r.gcMu.RLock()
 	defer r.gcMu.RUnlock()
-	if ifMatch == "" && !createOnly {
+	conditional := ifMatch != "" || ifNoneMatch != ""
+	if !conditional {
 		if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
 			return oci.TaggedDescriptor{}, err
 		}
@@ -129,24 +134,16 @@ func (r *Registry) pushManifest(ctx context.Context, repo string, data []byte, m
 		if err != nil {
 			return err
 		}
-		if createOnly {
+		if conditional {
 			current, err := resolveManifest(conn, id, "", tags[0])
 			if err != nil && !errors.Is(err, oci.ErrManifestUnknown) {
 				return err
 			}
-			if current.Digest != "" {
-				return fmt.Errorf("%w: tag %q already exists", oci.ErrManifestInvalid, tags[0])
+			if ifMatch != "" && (current.Digest == "" || ifMatch != strconv.Quote(current.Digest.String())) {
+				return fmt.Errorf("%w: If-Match does not match the current tag digest", oci.ErrPreconditionFailed)
 			}
-			if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
-				return err
-			}
-		} else if ifMatch != "" {
-			current, err := resolveManifest(conn, id, "", tags[0])
-			if err != nil && !errors.Is(err, oci.ErrManifestUnknown) {
-				return err
-			}
-			if current.Digest == "" || ifMatch != strconv.Quote(current.Digest.String()) {
-				return fmt.Errorf("%w: If-Match does not match the current tag digest", oci.ErrManifestInvalid)
+			if ifNoneMatch != "" && current.Digest != "" {
+				return fmt.Errorf("%w: If-None-Match failed: tag already exists", oci.ErrPreconditionFailed)
 			}
 			if _, err := writeBlob(ctx, r.dir, desc, bytes.NewReader(data)); err != nil {
 				return err

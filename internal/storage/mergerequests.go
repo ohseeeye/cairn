@@ -170,7 +170,7 @@ func (s *OCIMergeRequestStore) mutate(ctx context.Context, fn func(doc *ociMRDoc
 			return err
 		}
 		if _, err := PushManifestCAS(ctx, s.reg, ociMRRepo, mBytes, oci.MediaTypeImageManifest, ociMRTag, prevDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}

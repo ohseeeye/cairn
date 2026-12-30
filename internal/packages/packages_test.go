@@ -314,8 +314,8 @@ func TestUpsertAndRemoveVersionLayerEdgeCases(t *testing.T) {
 	}
 
 	// Conflict exhaustion on RemoveVersionLayer must return a non-nil error.
-	conflictReg := &faultRegistry{Registry: raw, pushManifestErr: oci.ErrManifestInvalid}
-	if err := RemoveVersionLayer(t.Context(), conflictReg, "acme/pkg", "v1", "two.bin"); err == nil {
-		t.Fatal("RemoveVersionLayer returned nil after exhausting CAS retries")
+	conflictReg := &faultRegistry{Registry: raw, pushManifestErr: oci.ErrPreconditionFailed}
+	if err := RemoveVersionLayer(t.Context(), conflictReg, "acme/pkg", "v1", "two.bin"); !errors.Is(err, oci.ErrPreconditionFailed) {
+		t.Fatalf("RemoveVersionLayer conflict exhaustion = %v; want ErrPreconditionFailed", err)
 	}
 }

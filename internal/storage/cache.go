@@ -26,8 +26,8 @@ func NewCacheRegistry(sparse oci.Registry, labels *CachedLabelStore, upstreamNam
 		upstreamName: upstreamName,
 		upstreamID:   upstreamID,
 	}
-	history, hasHistory := sparse.(oci.TagHistory)
-	redirecter, hasRedirecter := sparse.(ociserver.Redirecter)
+	history, hasHistory := oci.As[oci.TagHistory](sparse)
+	redirecter, hasRedirecter := oci.As[ociserver.Redirecter](sparse)
 	switch {
 	case hasHistory && hasRedirecter:
 		return &cacheFullRegistry{cacheRegistry: base, history: history, redirecter: redirecter}
@@ -269,18 +269,6 @@ func (c *cacheRegistry) PushManifest(ctx context.Context, repo string, contents 
 	return td, nil
 }
 
-func (c *cacheRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, contents []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
-	if !c.canWriteCached(ctx, repo) {
-		return oci.TaggedDescriptor{}, oci.ErrDenied
-	}
-	td, err := PushManifestCAS(ctx, c.Registry, repo, contents, mediaType, tag, "")
-	if err != nil {
-		return oci.TaggedDescriptor{}, err
-	}
-	c.stampCached(ctx, repo)
-	return td, nil
-}
-
 func (c *cacheRegistry) Tags(ctx context.Context, repo string, params *oci.TagsParameters) iter.Seq2[string, error] {
 	if !c.canReadCached(ctx, repo) {
 		return func(func(string, error) bool) {}
@@ -304,8 +292,8 @@ func (c *cacheRegistry) Referrers(ctx context.Context, repo string, digest oci.D
 //   - Preserves oci.TagHistory, ociserver.Redirecter, and EmptyRepoPruner when base implements them.
 func NewHostedRegistry(base oci.Registry, labels *CachedLabelStore) oci.Registry {
 	hr := &hostedRegistry{Registry: base, labels: labels}
-	history, hasHistory := base.(oci.TagHistory)
-	redirecter, hasRedirecter := base.(ociserver.Redirecter)
+	history, hasHistory := oci.As[oci.TagHistory](base)
+	redirecter, hasRedirecter := oci.As[ociserver.Redirecter](base)
 	switch {
 	case hasHistory && hasRedirecter:
 		return &hostedFullRegistry{hostedRegistry: hr, history: history, redirecter: redirecter}
@@ -465,20 +453,6 @@ func (h *hostedRegistry) PushManifest(ctx context.Context, repo string, contents
 	return td, nil
 }
 
-func (h *hostedRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, contents []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
-	if h.isWriteProtected(repo) {
-		return oci.TaggedDescriptor{}, oci.ErrDenied
-	}
-	td, err := PushManifestCAS(ctx, h.Registry, repo, contents, mediaType, tag, "")
-	if err != nil {
-		return oci.TaggedDescriptor{}, err
-	}
-	if h.labels != nil {
-		_ = h.labels.ClearCachedLabels(context.WithoutCancel(ctx), repo)
-	}
-	return td, nil
-}
-
 func (h *hostedRegistry) DeleteBlob(ctx context.Context, repo string, digest oci.Digest) error {
 	if h.isWriteProtected(repo) {
 		return oci.ErrDenied
@@ -518,7 +492,7 @@ func (h *hostedRegistry) PruneEmptyRepository(ctx context.Context, repo string) 
 	if h.isWriteProtected(repo) {
 		return oci.ErrDenied
 	}
-	if pruner, ok := h.Registry.(EmptyRepoPruner); ok {
+	if pruner, ok := oci.As[EmptyRepoPruner](h.Registry); ok {
 		return pruner.PruneEmptyRepository(ctx, repo)
 	}
 	return nil

@@ -198,7 +198,7 @@ func UpdateJSONIndex[T any](
 			layers = spec.Layers(idx)
 		}
 		if _, err := PushImageManifestCAS(ctx, reg, repo, tag, spec.ArtifactType, &cfgDesc, layers, ann, prevDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}
@@ -270,7 +270,7 @@ func UpsertVersionLayer(ctx context.Context, reg oci.Registry, repo string, spec
 		}
 
 		if _, err := PushImageManifestCAS(ctx, reg, repo, spec.Tag, spec.ArtifactType, &cfgDesc, layers, spec.Annotations, prevDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}
@@ -319,7 +319,7 @@ func RemoveVersionLayer(ctx context.Context, reg oci.Registry, repo, tag, filena
 			return err
 		}
 		_, err = storage.PushManifestCAS(ctx, reg, repo, mBytes, oci.MediaTypeImageManifest, tag, prevDigest)
-		if errors.Is(err, oci.ErrManifestInvalid) {
+		if errors.Is(err, oci.ErrPreconditionFailed) {
 			lastErr = err
 			continue
 		}

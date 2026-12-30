@@ -184,7 +184,7 @@ func CleanupStagedBlob(ctx context.Context, reg oci.Registry, digest oci.Digest)
 	if digest != "" {
 		_ = reg.DeleteBlob(cleanCtx, StagingRepo, digest)
 	}
-	if pruner, ok := reg.(storage.EmptyRepoPruner); ok {
+	if pruner, ok := oci.As[storage.EmptyRepoPruner](reg); ok {
 		_ = pruner.PruneEmptyRepository(cleanCtx, StagingRepo)
 	}
 }

@@ -35,7 +35,7 @@ func ServeBlob(w http.ResponseWriter, r *http.Request, reg oci.Registry, repo st
 		w.Header().Set("ETag", strconv.Quote(opts.ETag))
 	}
 	if !opts.SkipRedirect {
-		if rd, ok := reg.(ociserver.Redirecter); ok {
+		if rd, ok := oci.As[ociserver.Redirecter](reg); ok {
 			if redirected, target, err := rd.Redirect(r, desc, repo); err == nil && redirected && target != "" {
 				if opts.RedirectCacheControl != "" {
 					w.Header().Set("Cache-Control", opts.RedirectCacheControl)

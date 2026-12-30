@@ -116,7 +116,7 @@ func (s *OCILabelStore) mutate(ctx context.Context, fn func(repos map[string]map
 			return err
 		}
 		if _, err := PushManifestCAS(ctx, s.reg, ociLabelsRepo, mBytes, oci.MediaTypeImageManifest, ociLabelsTag, prevDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}

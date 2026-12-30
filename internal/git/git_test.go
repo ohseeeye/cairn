@@ -766,15 +766,6 @@ type compactRaceHookRegistry struct {
 	once       sync.Once
 }
 
-func (r *compactRaceHookRegistry) CreateManifestIfAbsent(ctx context.Context, repo string, data []byte, mediaType, tag string) (oci.TaggedDescriptor, error) {
-	if c, ok := r.Registry.(interface {
-		CreateManifestIfAbsent(context.Context, string, []byte, string, string) (oci.TaggedDescriptor, error)
-	}); ok {
-		return c.CreateManifestIfAbsent(ctx, repo, data, mediaType, tag)
-	}
-	return r.Registry.PushManifest(ctx, repo, data, mediaType, &oci.PushManifestParameters{Tags: []string{tag}})
-}
-
 func (r *compactRaceHookRegistry) PushBlobChunked(ctx context.Context, repo string, chunkSize int) (oci.BlobWriter, error) {
 	if r.onPushBlob != nil {
 		r.once.Do(r.onPushBlob)

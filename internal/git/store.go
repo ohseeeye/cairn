@@ -307,7 +307,7 @@ func (s *Store) UpdateState(ctx context.Context, ociRepo, displayName string, mu
 			return nil, err
 		}
 		if err := s.commitState(ctx, ociRepo, next, curDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				continue // CAS conflict (including concurrent initial create); retry with latest state
 			}
 			return nil, err
@@ -338,7 +338,7 @@ func (s *Store) CreateRepo(ctx context.Context, ociRepo, displayName, defaultBra
 	st := newEmptyRepoState(displayName)
 	st.Head = "refs/heads/" + branch
 	if err := s.commitState(ctx, ociRepo, st, ""); err != nil {
-		if errors.Is(err, oci.ErrManifestInvalid) {
+		if errors.Is(err, oci.ErrPreconditionFailed) {
 			return nil, ErrRepoExists
 		}
 		return nil, err

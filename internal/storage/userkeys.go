@@ -156,7 +156,7 @@ func (s *OCIUserKeyStore) mutate(ctx context.Context, fn func(keys []UserKey) ([
 			return err
 		}
 		if _, err := PushManifestCAS(ctx, s.reg, ociUserKeysRepo, mBytes, oci.MediaTypeImageManifest, ociUserKeysTag, prevDigest); err != nil {
-			if errors.Is(err, oci.ErrManifestInvalid) {
+			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
 			}
