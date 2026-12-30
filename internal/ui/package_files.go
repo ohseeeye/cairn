@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -594,15 +593,12 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	verSeg, subPath, _ := strings.Cut(tail, "/")
-	version, err := url.PathUnescape(verSeg)
-	if err != nil || version == "" {
+	version := verSeg
+	if version == "" {
 		http.NotFound(w, r)
 		return
 	}
 	if subPath != "" {
-		if unesc, err := url.PathUnescape(subPath); err == nil {
-			subPath = unesc
-		}
 		subPath = strings.Trim(path.Clean("/"+subPath), "/")
 	}
 
@@ -635,11 +631,7 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "file too large to preview inline", http.StatusRequestEntityTooLarge)
 			return
 		}
-		ct := mime.TypeByExtension(path.Ext(subPath))
-		if ct == "" {
-			ct = http.DetectContentType(data)
-		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeRawContentType(subPath))
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.Method == http.MethodHead {

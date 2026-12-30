@@ -601,6 +601,22 @@ func (a *BasicAuthenticator) HasProxy() bool {
 	return a.proxy != nil
 }
 
+// IsTrustedProxy reports whether r originated from a loopback peer or a CIDR
+// listed in auth.proxy.trusted_cidrs.
+func (a *BasicAuthenticator) IsTrustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	remoteIP, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	if remoteIP.IsLoopback() {
+		return true
+	}
+	return a != nil && a.proxy != nil && a.proxy.trusts(remoteIP)
+}
+
 func (a *BasicAuthenticator) authenticateBasic(username, password string) (Principal, bool) {
 	if len(password) > maxPasswordBytes {
 		return Principal{}, false

@@ -325,6 +325,7 @@ func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
 		Catalog:     reg,
 		Labels:      labels,
 		AllowManage: true,
+		GitEnabled:  true,
 		ExternalURL: "https://cairn.example.com",
 	})
 	if err != nil {

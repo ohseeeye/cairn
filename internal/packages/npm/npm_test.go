@@ -113,6 +113,7 @@ func TestNPMHostedEndToEnd(t *testing.T) {
 
 	// GET full packument verifies both versions, dynamic tarball URL, shasum, integrity, and readme.
 	req = httptest.NewRequest(http.MethodGet, "http://cairn.example/pkg/npm/@acme%2Fsdk", nil)
+	req.RemoteAddr = "127.0.0.1:4242"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "pkg.acme.dev")
 	rec = httptest.NewRecorder()

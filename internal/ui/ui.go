@@ -75,7 +75,9 @@ type Options struct {
 	GCRunner       *storage.GCRunner
 	MirrorRunner   *mirror.OCIRunner
 	AllowManage    bool
+	GitEnabled     bool
 	SessionTTL     time.Duration
+	SessionSecret  []byte
 	ExternalURL    string
 	SSHListen      string
 	SSHExternalURL string
@@ -90,12 +92,17 @@ type handler struct {
 	csrf      *http.CrossOriginProtection
 }
 
+const maxUIFormBytes = 256 << 10 // 256 KiB cap on HTML form POST bodies
+
 // New constructs Cairn's unified forge web handler.
 func New(opts Options) (http.Handler, error) {
 	if opts.Registry == nil {
 		return nil, fmt.Errorf("ui: registry must not be nil")
 	}
-	sessions, err := newSessionManager(opts.SessionTTL)
+	trustProxy := func(r *http.Request) bool {
+		return opts.Auth.IsTrustedProxy(r)
+	}
+	sessions, err := newSessionManager(opts.SessionTTL, opts.SessionSecret, opts.ExternalURL, trustProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -106,12 +113,26 @@ func New(opts Options) (http.Handler, error) {
 	if opts.KeyStore == nil && opts.UserKeys != nil {
 		opts.KeyStore = opts.UserKeys
 	}
+	csrf := http.NewCrossOriginProtection()
+	if ext := strings.TrimSpace(opts.ExternalURL); ext != "" {
+		if u, err := url.Parse(ext); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			_ = csrf.AddTrustedOrigin(u.Scheme + "://" + u.Host)
+		}
+	}
 	return &handler{
 		opts:      opts,
 		scopedReg: scoped,
 		sessions:  sessions,
-		csrf:      http.NewCrossOriginProtection(),
+		csrf:      csrf,
 	}, nil
+}
+
+func (h *handler) isTrustedProxy(r *http.Request) bool {
+	return h.opts.Auth.IsTrustedProxy(r)
+}
+
+func (h *handler) externalBaseURL(r *http.Request) string {
+	return packages.ExternalBaseURLForProxy(r, h.opts.ExternalURL, h.isTrustedProxy)
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +255,7 @@ func (h *handler) handleLoginPage(w http.ResponseWriter, r *http.Request, status
 }
 
 func (h *handler) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -280,22 +302,65 @@ func (h *handler) baseData(r *http.Request, p auth.Principal, title, activeNav s
 		CanSignOut:  signedIn && !p.ViaProxy,
 		ShowKeysNav: h.opts.UserKeys != nil && (h.opts.Auth == nil || (signedIn && p.Username != "")),
 		Principal:   p.DisplayName(),
-		BaseURL:     packages.ExternalBaseURL(r, h.opts.ExternalURL),
+		BaseURL:     h.externalBaseURL(r),
 	}
 }
 
 func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	if h.opts.Auth != nil && p.Anonymous {
+		http.Redirect(w, r, "/_login?next="+url.QueryEscape("/status"), http.StatusSeeOther)
+		return
+	}
+	fullDetails := h.opts.Auth == nil || p.FullAccess
+
+	statusInfo := h.opts.Status
+	if !fullDetails {
+		redactedOCI := make([]UpstreamStatus, len(statusInfo.OCIUpstreams))
+		for i, u := range statusInfo.OCIUpstreams {
+			u.Target = ""
+			u.Exclude = nil
+			redactedOCI[i] = u
+		}
+		statusInfo.OCIUpstreams = redactedOCI
+
+		redactedEcos := make([]EcosystemStatus, len(statusInfo.Ecosystems))
+		for i, eco := range statusInfo.Ecosystems {
+			if len(eco.Upstreams) > 0 {
+				ups := make([]UpstreamStatus, len(eco.Upstreams))
+				for j, u := range eco.Upstreams {
+					u.Target = ""
+					u.Exclude = nil
+					ups[j] = u
+				}
+				eco.Upstreams = ups
+			}
+			redactedEcos[i] = eco
+		}
+		statusInfo.Ecosystems = redactedEcos
+	}
+
 	var gcStatus storage.GCStatus
 	if h.opts.GCRunner != nil {
 		gcStatus = h.opts.GCRunner.Status()
+		if !fullDetails {
+			gcStatus.Last.Err = ""
+		}
 	}
 	var mirrors []mirror.TargetStatus
 	if h.opts.MirrorRunner != nil {
-		mirrors = h.opts.MirrorRunner.Status()
+		rawMirrors := h.opts.MirrorRunner.Status()
+		mirrors = make([]mirror.TargetStatus, len(rawMirrors))
+		for i, m := range rawMirrors {
+			if !fullDetails {
+				m.Host = ""
+				m.Errors = nil
+			}
+			mirrors[i] = m
+		}
 	}
 	data := statusPageData{
 		basePageData: h.baseData(r, p, "Registry Status", "status"),
-		Status:       h.opts.Status,
+		Status:       statusInfo,
 		GC:           gcStatus,
 		GCBytesFreed: formatBytes(gcStatus.Last.BytesFreed),
 		Mirrors:      mirrors,

@@ -276,11 +276,16 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 
 	// Create new Git repository form/action: /git/-/new
 	if rest == "-/new" {
+		if !h.opts.GitEnabled {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			h.renderGitNewRepo(w, r, p, http.StatusOK, "", "main", false, "")
 		case http.MethodPost:
 			h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 				h.handleGitNewRepoSubmit(w, r, p)
 			})).ServeHTTP(w, r)
 		default:
@@ -304,6 +309,7 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 			return
 		}
 		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 			h.handleGitManagePost(w, r, p, ociRepo, displayName, actionPath)
 		})).ServeHTTP(w, r)
 		return
@@ -1007,27 +1013,31 @@ func (h *handler) serveGitRaw(
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 
-	ext := strings.ToLower(path.Ext(subPath))
-	ct := ""
-	switch ext {
-	case ".svg":
-		ct = "image/svg+xml"
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif":
-		ct = mime.TypeByExtension(ext)
-	case ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs":
-		ct = "text/plain; charset=utf-8"
-	default:
-		ct = "text/plain; charset=utf-8"
-	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", safeRawContentType(subPath))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
 	_, _ = io.Copy(w, br)
+}
+
+// safeRawContentType maps a raw repository or archive file path to a safe
+// Content-Type: only inline image types are served as images; HTML, JS, XML,
+// and all other content are forced to text/plain; charset=utf-8 to prevent
+// stored XSS on Cairn's origin.
+func safeRawContentType(filename string) string {
+	ext := strings.ToLower(path.Ext(filename))
+	switch ext {
+	case ".svg":
+		return "image/svg+xml"
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif":
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			return ct
+		}
+		return "application/octet-stream"
+	default:
+		return "text/plain; charset=utf-8"
+	}
 }
 
 func (h *handler) renderGitCommits(

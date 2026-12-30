@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -710,6 +709,9 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		mediaType = desc.MediaType
 	}
 
+	isCached := h.opts.Labels != nil && h.opts.Labels.IsCached(repo)
+	isMirrored := h.isMirrored(repo)
+	isInternalTag := tag == "_index" || tag == "_refs"
 	data := ociManifestPageData{
 		basePageData:  h.baseData(r, p, repo+":"+refLabel+" · OCI", "oci"),
 		Repo:          repo,
@@ -737,8 +739,8 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		ConfigJSON:    cfgHTML,
 		RawManifest:   manifestHTML,
 		RawManifestTx: prettyManifest.String(),
-		CanPush:       h.opts.AllowManage && p.Can(repo, auth.ActionPush),
-		CanDelete:     h.opts.AllowManage && p.Can(repo, auth.ActionDelete),
+		CanPush:       h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionPush),
+		CanDelete:     h.opts.AllowManage && !isCached && !isMirrored && !isInternalTag && p.Can(repo, auth.ActionDelete),
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
 	}
@@ -785,9 +787,6 @@ func (h *handler) handleOCISubroute(w http.ResponseWriter, r *http.Request, p au
 		digStr, subPath, _ := strings.Cut(tail, "/")
 		dig := oci.Digest(digStr)
 		if subPath != "" {
-			if unesc, err := url.PathUnescape(subPath); err == nil {
-				subPath = unesc
-			}
 			subPath = strings.Trim(path.Clean("/"+subPath), "/")
 		}
 		h.handleOCILayer(w, r, p, repo, dig, subPath, kind == "layer-raw")
@@ -847,11 +846,7 @@ func (h *handler) handleOCILayer(w http.ResponseWriter, r *http.Request, p auth.
 			http.Error(w, "file too large to preview", http.StatusRequestEntityTooLarge)
 			return
 		}
-		ct := mime.TypeByExtension(path.Ext(subPath))
-		if ct == "" {
-			ct = http.DetectContentType(node.data)
-		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeRawContentType(subPath))
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.Method == http.MethodHead {
@@ -1045,8 +1040,16 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		http.NotFound(w, r)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUIFormBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+
+	isCached := h.opts.Labels != nil && h.opts.Labels.IsCached(repo)
+	isMirrored := h.isMirrored(repo)
+	if (isCached || isMirrored) && (action == "retag" || action == "delete-tag" || action == "delete-manifest") {
+		http.Error(w, "cannot mutate cached or mirrored repository", http.StatusForbidden)
 		return
 	}
 
@@ -1067,6 +1070,10 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		}
 		source := strings.TrimSpace(r.FormValue("source"))
 		target := strings.TrimSpace(r.FormValue("target"))
+		if target == "_index" || target == "_refs" {
+			http.Error(w, "cannot modify reserved internal tag", http.StatusBadRequest)
+			return
+		}
 		if !isValidOCITagName(target) {
 			redirectWith(tagsURL, "err", fmt.Sprintf("invalid tag name %q", target))
 			return
@@ -1106,6 +1113,10 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 			return
 		}
 		tag := strings.TrimSpace(r.FormValue("tag"))
+		if tag == "_index" || tag == "_refs" {
+			http.Error(w, "cannot delete reserved internal tag", http.StatusBadRequest)
+			return
+		}
 		if tag == "" {
 			redirectWith(tagsURL, "err", "tag name is required")
 			return

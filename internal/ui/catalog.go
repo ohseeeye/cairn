@@ -400,7 +400,7 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		Tabs:           tabs,
 		Items:          filtered,
 		TotalCount:     len(items),
-		CanCreateGit:   h.opts.AllowManage && (h.opts.Auth == nil || p.HasAnyAction(auth.ActionPush)),
+		CanCreateGit:   h.opts.AllowManage && h.opts.GitEnabled && (h.opts.Auth == nil || p.HasAnyAction(auth.ActionPush)),
 		FlashMsg:       r.URL.Query().Get("msg"),
 		FlashErr:       r.URL.Query().Get("err"),
 	}

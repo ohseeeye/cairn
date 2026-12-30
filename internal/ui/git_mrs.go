@@ -320,11 +320,20 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 		renderErr(http.StatusBadRequest, fmt.Sprintf("Target branch %q does not exist.", targetBranch))
 		return
 	}
+	const (
+		maxMRTitleBytes = 256
+		maxMRBodyBytes  = 64 << 10 // 64 KiB
+	)
 	if title == "" {
 		title = fmt.Sprintf("Merge %s into %s", sourceBranch, targetBranch)
 	}
-	if len(title) > 200 {
-		title = title[:200]
+	if len(title) > maxMRTitleBytes {
+		renderErr(http.StatusBadRequest, fmt.Sprintf("Title must not exceed %d characters.", maxMRTitleBytes))
+		return
+	}
+	if len(desc) > maxMRBodyBytes {
+		renderErr(http.StatusBadRequest, "Description exceeds the 64 KiB limit.")
+		return
 	}
 
 	author := p.DisplayName()
@@ -503,6 +512,10 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 	body := strings.TrimSpace(r.FormValue("body"))
 	if body == "" {
 		redirectWithFlash(w, r, detailURL, "err", "Comment body must not be empty")
+		return
+	}
+	if len(body) > 64<<10 {
+		redirectWithFlash(w, r, detailURL, "err", "Comment body exceeds 64 KiB limit")
 		return
 	}
 	author := p.DisplayName()

@@ -17,6 +17,9 @@ type UIConfig struct {
 	// SessionTTL sets the browser login session lifetime when UI login is enabled
 	// (Go duration string such as "24h"). Empty uses ociui's default (24h).
 	SessionTTL string `yaml:"session_ttl"`
+	// SessionSecretFile is an optional path to a file containing the HMAC key
+	// used to sign browser session cookies (recommended for multi-replica S3).
+	SessionSecretFile string `yaml:"session_secret_file"`
 }
 
 // IsEnabled reports whether the web UI is enabled (default true).
