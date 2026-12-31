@@ -159,24 +159,40 @@ const layoutHTML = `<!DOCTYPE html>
     }
     .topbar-inner {
       max-width: 1120px; margin: 0 auto; padding: 0 20px;
-      height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      min-height: 58px; display: flex; align-items: center; gap: 16px;
     }
     .brand {
-      display: flex; align-items: center; gap: 10px;
+      display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
       font-weight: 700; font-size: 1.08rem; color: var(--text); letter-spacing: -0.01em;
     }
     .brand:hover { text-decoration: none; }
     .brand img { width: 28px; height: 28px; }
-    .nav { display: flex; align-items: center; gap: 6px; }
+    .nav {
+      display: flex; align-items: center; gap: 4px;
+      min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+    }
+    .nav::-webkit-scrollbar { display: none; }
     .nav a {
       color: var(--muted); padding: 6px 12px; border-radius: 7px; font-size: 0.9rem; font-weight: 500;
+      white-space: nowrap; flex: 0 0 auto;
     }
     .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
     .nav a.active { color: var(--accent); background: var(--accent-soft); }
-    .auth-box { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+    .auth-box {
+      display: flex; align-items: center; gap: 8px; font-size: 0.85rem;
+      margin-left: auto; min-width: 0; flex: 0 1 auto;
+    }
     .user-pill {
       padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
       border: 1px solid var(--border); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.8rem;
+      max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    @media (max-width: 720px) {
+      .topbar-inner { padding: 10px 16px; gap: 8px 12px; flex-wrap: wrap; }
+      .nav { order: 3; flex: 1 0 100%; border-top: 1px solid var(--border); padding-top: 6px; margin-top: 2px; }
+      .nav a { padding: 5px 10px; font-size: 0.86rem; }
+      .user-pill { max-width: 170px; font-size: 0.76rem; }
+      .cd-toolbar { position: static; }
     }
     .btn {
       display: inline-flex; align-items: center; gap: 6px;
@@ -526,21 +542,19 @@ const layoutHTML = `<!DOCTYPE html>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div style="display:flex;align-items:center;gap:20px;">
-        <a class="brand" href="/">
-          <img src="/favicon.svg" alt="Cairn logo">
-          <span>cairn</span>
-        </a>
-        <nav class="nav">
-          <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
-          <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
-          <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
-          {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
-        </nav>
-      </div>
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="Cairn logo">
+        <span>cairn</span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
+        <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
+        <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
+        {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
+      </nav>
       <div class="auth-box">
         {{if .SignedIn}}
-          <span class="user-pill">{{.Principal}}</span>
+          <span class="user-pill" title="{{.Principal}}">{{.Principal}}</span>
           {{if .CanSignOut}}
             <form method="POST" action="/_logout" style="margin:0;">
               <button type="submit" class="btn">Sign out</button>
