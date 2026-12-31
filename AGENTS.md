@@ -37,7 +37,7 @@ Other tasks (see `Taskfile.yml`):
 | `internal/storage` | Storage interfaces (`CatalogSearch`, `ManifestSearch`, `CIStore`, `MergeRequestStore`), OCI CAS, labels, GC, upstream cache | `storage.go`, `labels.go`, `cache.go`, `gc.go`, `mergerequests.go`, `ci.go` |
 | `internal/storage/sqlite` | Default persistent SQLite + blob backend (pure-Go `zombiezen.com/go/sqlite`) | `registry.go`, `schema.sql`, `reader.go`, `writer.go` |
 | `internal/packages` | `/pkg/<name>` `Router`, `Module` interface, tag encoding, streaming, upstream pull-through helpers | `packages.go`, `upstream.go`, `http.go`, `index.go`, `stream.go` |
-| `internal/packages/<eco>` | Individual ecosystems: `apt`, `cargo`, `composer`, `generic`, `gomod`, `maven`, `npm`, `nuget`, `pypi`, `rubygems` | `<eco>.go` (+ `*_test.go`) |
+| `internal/packages/<eco>` | Individual ecosystems: `apt`, `cargo`, `composer`, `generic`, `gomod`, `maven`, `npm`, `nuget`, `pypi`, `rubygems` | `<eco>.go` (wiring/routing/index), `publish.go`, `read.go`, `upstream.go` (+ `apt/{deb,index,pgp,source_publish,store}.go`) |
 | `internal/git` | OCI-backed Git store (`<repo>/git`), Smart Protocol v1/v2, HTTP & SSH transports, merge, revwalk, signatures | `store.go`, `protocol.go`, `http.go`, `ssh.go`, `merge.go`, `revwalk.go` |
 | `internal/ci` | Pipeline manager, compose/container executor, artifact publishing, auto-SemVer tagging | `runner.go`, `executor.go`, `compose.go`, `publish.go`, `versioning.go` |
 | `internal/mirror` | Scheduled OCI pull-mirror runner | `oci.go` |
