@@ -6,6 +6,7 @@ import (
 	"iter"
 	"net/http"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -41,7 +42,11 @@ type scopedRegistry struct {
 	auth *BasicAuthenticator
 }
 
-var _ oci.Registry = (*scopedRegistry)(nil)
+var (
+	_ oci.Registry              = (*scopedRegistry)(nil)
+	_ storage.RepositoryCreator = (*scopedRegistry)(nil)
+	_ storage.RepositoryDeleter = (*scopedRegistry)(nil)
+)
 
 func (s *scopedRegistry) principal(ctx context.Context) (Principal, bool) {
 	if p, ok := PrincipalFromContext(ctx); ok {
@@ -214,6 +219,20 @@ func (s *scopedRegistry) DeleteTag(ctx context.Context, repo, tag string) error 
 		return err
 	}
 	return s.Registry.DeleteTag(ctx, repo, tag)
+}
+
+func (s *scopedRegistry) CreateRepository(ctx context.Context, repo string) error {
+	if err := s.check(ctx, repo, ActionPush); err != nil {
+		return err
+	}
+	return storage.CreateRepository(ctx, s.Registry, repo)
+}
+
+func (s *scopedRegistry) DeleteRepository(ctx context.Context, repo string) error {
+	if err := s.check(ctx, repo, ActionDelete); err != nil {
+		return err
+	}
+	return storage.DeleteRepository(ctx, s.Registry, repo)
 }
 
 type scopedHistoryRegistry struct {

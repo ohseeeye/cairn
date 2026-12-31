@@ -60,20 +60,23 @@ type packageArchive struct {
 
 type pkgFilesPageData struct {
 	basePageData
-	Ecosystem   string
-	EcoLabel    string
-	Repo        string
-	DisplayName string
-	Version     string
-	Filename    string
-	PackageURL  string
-	OCIURL      string
-	CurrentPath string
-	Breadcrumbs []gitBreadcrumb
-	ParentURL   string
-	Entries     []gitTreeEntry
-	ReadmeName  string
-	ReadmeHTML  template.HTML
+	Ecosystem    string
+	EcoLabel     string
+	Repo         string
+	DisplayName  string
+	Version      string
+	Filename     string
+	PackageURL   string
+	FilesURL     string
+	SettingsURL  string
+	ShowSettings bool
+	OCIURL       string
+	CurrentPath  string
+	Breadcrumbs  []gitBreadcrumb
+	ParentURL    string
+	Entries      []gitTreeEntry
+	ReadmeName   string
+	ReadmeHTML   template.HTML
 	// Single-file view fields (when ViewingFile is true):
 	ViewingFile  bool
 	ViewFilename string
@@ -660,6 +663,8 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 	filesBase := pkgURL + "/-/files/" + url.PathEscape(version)
 	rawBase := pkgURL + "/-/raw/" + url.PathEscape(version)
 	ociURL := "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", version)
+	settingsURL := pkgURL + "/-/settings"
+	showSettings := h.canAccessRepoSettings(p, repo) || h.isMirrored(repo)
 
 	// Check if subPath refers to a file first.
 	if subPath != "" {
@@ -674,6 +679,9 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 				Version:      version,
 				Filename:     arch.Filename,
 				PackageURL:   pkgURL,
+				FilesURL:     filesBase,
+				SettingsURL:  settingsURL,
+				ShowSettings: showSettings,
 				OCIURL:       ociURL,
 				CurrentPath:  subPath,
 				Breadcrumbs:  buildArchiveBreadcrumbs(displayName, filesBase, subPath),
@@ -747,6 +755,9 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 		Version:      version,
 		Filename:     arch.Filename,
 		PackageURL:   pkgURL,
+		FilesURL:     filesBase,
+		SettingsURL:  settingsURL,
+		ShowSettings: showSettings,
 		OCIURL:       ociURL,
 		CurrentPath:  subPath,
 		Breadcrumbs:  buildArchiveBreadcrumbs(displayName, filesBase, subPath),

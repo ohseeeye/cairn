@@ -178,7 +178,8 @@ WHERE created_at < ?
   AND NOT EXISTS (SELECT 1 FROM repository_blob WHERE repository_id = repository.id)
   AND NOT EXISTS (SELECT 1 FROM manifests WHERE repository_id = repository.id)
   AND NOT EXISTS (SELECT 1 FROM tag WHERE repository_id = repository.id)
-  AND NOT EXISTS (SELECT 1 FROM upload WHERE repository_id = repository.id)`
+  AND NOT EXISTS (SELECT 1 FROM upload WHERE repository_id = repository.id)
+  AND NOT EXISTS (SELECT 1 FROM repo_labels WHERE repo = repository.name AND label_key = 'origin' AND label_value = 'hosted')`
 		if err := rows(conn, emptyReposSQL, func(s *sqlite.Stmt) error {
 			emptyRepos = append(emptyRepos, emptyRepo{
 				id:   s.ColumnInt64(0),

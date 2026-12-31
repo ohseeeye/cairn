@@ -73,6 +73,7 @@ type ociTagsPageData struct {
 	EcoLabel      string
 	ForgeURL      string
 	PullSnippet   string
+	PushSnippet   string
 	Tags          []ociTagRow
 	InternalTags  []ociTagRow
 	CanPush       bool
@@ -83,6 +84,8 @@ type ociTagsPageData struct {
 	IsPublic      bool
 	UserLabels    []labelPill
 	CanEditLabels bool
+	ShowSettings  bool
+	SettingsURL   string
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -221,7 +224,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, true)
+			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, summary.TagCount > 0)
 			forgeURL := ""
 			if ecoKey == "git" {
 				forgeURL = "/git/" + displayName
@@ -405,8 +408,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		tagNames = append(tagNames, tag)
 	}
 	if len(tagNames) == 0 {
-		// Still allow viewing an empty/deleted repo if flash message is present; otherwise 404.
-		if r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
+		exists, _ := h.repoExistsInRegistry(ctx, repo)
+		if !exists && r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -442,9 +445,14 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 	}
 
 	pullSnippet := ""
-	if ecoKey == "oci" && len(userTags) > 0 {
-		host := registryHostFromBase(packages.ExternalBaseURL(r, h.opts.ExternalURL))
-		pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
+	pushSnippet := ""
+	if ecoKey == "oci" {
+		if len(userTags) > 0 {
+			host := registryHostFromBase(packages.ExternalBaseURL(r, h.opts.ExternalURL))
+			pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
+		} else {
+			pushSnippet = ociPushSnippet(r, h.opts.ExternalURL, repo)
+		}
 	}
 
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
@@ -456,6 +464,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		EcoLabel:      ecoLabel,
 		ForgeURL:      forgeURL,
 		PullSnippet:   pullSnippet,
+		PushSnippet:   pushSnippet,
 		Tags:          userTags,
 		InternalTags:  internalTags,
 		CanPush:       h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionPush),
@@ -466,6 +475,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		IsPublic:      isPublic,
 		UserLabels:    userLabels,
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
+		ShowSettings:  h.canAccessRepoSettings(p, repo) || isMirrored,
+		SettingsURL:   "/_oci/" + repo + "/-/settings",
 		CurrentURL:    "/_oci/" + repo + "/tags/list",
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -751,6 +762,10 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 }
 
 func (h *handler) handleOCISubroute(w http.ResponseWriter, r *http.Request, p auth.Principal, repo, sub string) {
+	if sub == "settings" {
+		h.handleOCISettings(w, r, p, repo)
+		return
+	}
 	kind, tail, ok := strings.Cut(sub, "/")
 	if !ok || tail == "" {
 		http.NotFound(w, r)
@@ -1142,6 +1157,46 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 			return
 		}
 		redirectWith(tagsURL, "msg", fmt.Sprintf("Deleted manifest %s", shortDigest(dig)))
+
+	case "delete-repo":
+		if !p.Can(repo, auth.ActionDelete) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		settingsURL := safeNextURL(r.FormValue("settings_url"))
+		if settingsURL == "/" {
+			settingsURL = "/_oci/" + repo + "/-/settings"
+		}
+		if isMirrored {
+			redirectWith(settingsURL, "err", "cannot delete a mirrored repository (remove it from mirrors.oci first)")
+			return
+		}
+		confirm := strings.TrimSpace(r.FormValue("confirm"))
+		okConfirm, canonDisplay := confirmMatchesRepo(confirm, repo)
+		if !okConfirm {
+			redirectWith(settingsURL, "err", fmt.Sprintf("Confirmation must match %q", canonDisplay))
+			return
+		}
+		if err := storage.DeleteRepository(r.Context(), h.scopedReg, repo); err != nil {
+			redirectWith(settingsURL, "err", "failed to delete repository: "+err.Error())
+			return
+		}
+		cleanupCtx := context.WithoutCancel(r.Context())
+		if h.opts.Labels != nil {
+			_ = h.opts.Labels.DeleteRepoLabels(cleanupCtx, repo)
+		}
+		if h.opts.MergeRequests != nil {
+			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+		}
+		if h.opts.CIStore != nil {
+			_ = h.opts.CIStore.DeleteRepoCIRuns(cleanupCtx, repo)
+		}
+		next := safeNextURL(r.FormValue("next"))
+		if isCached {
+			redirectWith(next, "msg", fmt.Sprintf("Purged cached repository %s", canonDisplay))
+			return
+		}
+		redirectWith(next, "msg", fmt.Sprintf("Deleted %s", canonDisplay))
 
 	case "labels":
 		if h.opts.Labels == nil || !p.FullAccess {

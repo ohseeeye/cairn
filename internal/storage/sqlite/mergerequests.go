@@ -191,7 +191,7 @@ func (r *Registry) ListMRComments(ctx context.Context, repo string, number int) 
 	var out []storage.MRComment
 	err := r.withConn(ctx, false, func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn,
-			`SELECT id, repo, mr_number, author, body, created_at
+			`SELECT id, repo, mr_number, author, body, file_path, line, side, created_at
 			 FROM mr_comments
 			 WHERE repo = ? AND mr_number = ?
 			 ORDER BY created_at ASC, id ASC`,
@@ -204,7 +204,10 @@ func (r *Registry) ListMRComments(ctx context.Context, repo string, number int) 
 						MRNumber:  stmt.ColumnInt(2),
 						Author:    stmt.ColumnText(3),
 						Body:      stmt.ColumnText(4),
-						CreatedAt: time.Unix(0, stmt.ColumnInt64(5)).UTC(),
+						FilePath:  stmt.ColumnText(5),
+						Line:      stmt.ColumnInt(6),
+						Side:      stmt.ColumnText(7),
+						CreatedAt: time.Unix(0, stmt.ColumnInt64(8)).UTC(),
 					})
 					return nil
 				},
@@ -238,12 +241,14 @@ func (r *Registry) AddMRComment(ctx context.Context, comment storage.MRComment) 
 			return storage.ErrMergeRequestNotFound
 		}
 		return sqlitex.ExecuteTransient(conn,
-			`INSERT INTO mr_comments (id, repo, mr_number, author, body, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO mr_comments (id, repo, mr_number, author, body, file_path, line, side, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			&sqlitex.ExecOptions{
 				Args: []any{
 					comment.ID, comment.Repo, comment.MRNumber,
-					comment.Author, comment.Body, comment.CreatedAt.UnixNano(),
+					comment.Author, comment.Body,
+					comment.FilePath, comment.Line, comment.Side,
+					comment.CreatedAt.UnixNano(),
 				},
 			})
 	})

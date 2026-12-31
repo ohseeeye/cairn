@@ -398,8 +398,8 @@ func (s *Store) DeleteRef(ctx context.Context, ociRepo, fullRef string) (*RepoSt
 	})
 }
 
-// DeleteRepo removes the repository's _refs tag so it is no longer served or
-// listed; unreferenced pack/idx/manifest blobs are subsequently reclaimed by GC.
+// DeleteRepo removes the Git repository from storage so it is no longer served
+// or listed; unreferenced pack/idx/manifest blobs are reclaimed by GC.
 func (s *Store) DeleteRepo(ctx context.Context, ociRepo string) error {
 	cur, _, err := s.LoadState(ctx, ociRepo)
 	if err != nil {
@@ -408,7 +408,7 @@ func (s *Store) DeleteRepo(ctx context.Context, ociRepo string) error {
 	if cur == nil {
 		return ErrRepoNotFound
 	}
-	return s.reg.DeleteTag(ctx, ociRepo, refsTag)
+	return storage.DeleteRepository(ctx, s.reg, ociRepo)
 }
 
 func (s *Store) commitState(ctx context.Context, ociRepo string, st *RepoState, prevDigest oci.Digest) error {

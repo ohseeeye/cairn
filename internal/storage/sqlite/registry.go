@@ -154,6 +154,13 @@ CREATE TABLE IF NOT EXISTS ci_jobs (
 PRAGMA user_version=7;
 `
 
+const inlineMRCommentsMigration = `
+ALTER TABLE mr_comments ADD COLUMN file_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE mr_comments ADD COLUMN line INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mr_comments ADD COLUMN side TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=8;
+`
+
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -183,6 +190,8 @@ var (
 	_ storage.MergeRequestStore = (*Registry)(nil)
 	_ storage.CIStore           = (*Registry)(nil)
 	_ storage.GarbageCollector  = (*Registry)(nil)
+	_ storage.RepositoryCreator = (*Registry)(nil)
+	_ storage.RepositoryDeleter = (*Registry)(nil)
 )
 
 // SparseView returns a lightweight handle sharing this Registry's SQLite pool
@@ -269,7 +278,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 2:
 			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
 				return err
@@ -283,7 +295,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 3:
 			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
 				return err
@@ -294,7 +309,10 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 4:
 			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
 				return err
@@ -302,15 +320,26 @@ func New(dir string, opts *Options) (*Registry, error) {
 			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 5:
 			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
 				return err
 			}
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 6:
-			return sqlitex.ExecuteScript(conn, ciMigration, nil)
+			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
+				return err
+			}
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
 		case 7:
+			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
+		case 8:
 			return nil
 		default:
 			return fmt.Errorf("unsupported metadata schema version %d", version)

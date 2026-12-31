@@ -356,10 +356,10 @@ func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
 		return rec
 	}
 
-	// 1. Catalog shows "+ New Git Repo" button and GET /git/-/new renders form.
+	// 1. Catalog shows "+ New Repo" button and GET /git/-/new renders form.
 	rec := get("/")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/git/-/new") {
-		t.Fatalf("catalog missing + New Git Repo button: %d", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `href="/new"`) {
+		t.Fatalf("catalog missing + New Repo button: %d", rec.Code)
 	}
 	rec = get("/git/-/new")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Create Git Repository") {

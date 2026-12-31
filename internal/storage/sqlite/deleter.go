@@ -3,7 +3,11 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"time"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 	"zombiezen.com/go/sqlite"
@@ -116,5 +120,66 @@ func (r *Registry) PruneEmptyRepository(ctx context.Context, repo string) error 
 			return err
 		}
 		return execute(conn, "DELETE FROM repository WHERE id=?", id)
+	})
+}
+
+// DeleteRepository atomically removes repo and all of its tags, manifests,
+// repository-blob links, tag history, and upload records. Content-addressed
+// blob files in blobs/ are left intact so other repositories sharing the same
+// digest are unaffected; unreferenced blobs are reclaimed by GC.
+func (r *Registry) DeleteRepository(ctx context.Context, repo string) error {
+	var uploadSessions []string
+	err := r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		id, err := repository(conn, repo, false)
+		if err != nil {
+			return err
+		}
+		if err := rows(conn, "SELECT session FROM upload WHERE repository_id=?", func(s *sqlite.Stmt) error {
+			uploadSessions = append(uploadSessions, s.ColumnText(0))
+			return nil
+		}, id); err != nil {
+			return err
+		}
+		// Delete manifests first because manifests references repository_blob
+		// without ON DELETE CASCADE; deleting manifests cascades tag,
+		// manifest_blob, manifest_manifest, and manifest_annotations.
+		if err := execute(conn, "DELETE FROM manifests WHERE repository_id=?", id); err != nil {
+			return err
+		}
+		// Deleting repository cascades repository_blob, tag_history, and upload.
+		return execute(conn, "DELETE FROM repository WHERE id=?", id)
+	})
+	if err != nil {
+		return err
+	}
+	for _, sess := range uploadSessions {
+		_ = os.Remove(filepath.Join(r.dir, "uploads", sess))
+	}
+	return nil
+}
+
+// CreateRepository pre-creates an empty repository record and stamps it with
+// origin=hosted so garbage collection preserves it until explicitly deleted or
+// populated. Returns [storage.ErrRepoExists] if repo already exists.
+func (r *Registry) CreateRepository(ctx context.Context, repo string) error {
+	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
+		return oci.ErrNameInvalid
+	}
+	now := time.Now().UnixNano()
+	return r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		existing, err := integer(conn, "SELECT id FROM repository WHERE name=?", repo)
+		if err != nil {
+			return err
+		}
+		if existing != 0 {
+			return storage.ErrRepoExists
+		}
+		if err := execute(conn, "INSERT INTO repository(name,created_at) VALUES (?,?)", repo, now); err != nil {
+			return err
+		}
+		return execute(conn, `INSERT INTO repo_labels (repo, label_key, label_value, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(repo, label_key) DO UPDATE SET label_value = excluded.label_value, updated_at = excluded.updated_at`,
+			repo, storage.LabelOrigin, storage.OriginHosted, now)
 	})
 }
