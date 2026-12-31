@@ -1,0 +1,71 @@
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <h1 style="margin:0 0 4px;">OCI Explorer</h1>
+    <p style="margin:0;color:var(--muted);font-size:0.9rem;">Browse raw OCI repositories, tags, manifests, layers, and backing artifacts.</p>
+  </div>
+</div>
+
+<form class="search-bar" method="GET" action="/_oci">
+  {{if ne .Scope "all"}}<input type="hidden" name="scope" value="{{.Scope}}">{{end}}
+  <input type="search" name="q" value="{{.Query}}" placeholder="Filter OCI repositories...">
+  <button type="submit" class="btn btn-primary">Search</button>
+  {{if .Query}}<a class="btn" href="/_oci">Clear</a>{{end}}
+</form>
+
+<div class="tabs">
+  <a class="tab-pill {{if eq .Scope "all"}}active{{end}}" href="/_oci{{if .Query}}?q={{.Query}}{{end}}">All ({{.TotalCount}})</a>
+  <a class="tab-pill {{if eq .Scope "oci"}}active{{end}}" href="/_oci?scope=oci{{if .Query}}&amp;q={{.Query}}{{end}}">Container &amp; OCI Images</a>
+  <a class="tab-pill {{if eq .Scope "backing"}}active{{end}}" href="/_oci?scope=backing{{if .Query}}&amp;q={{.Query}}{{end}}">Package &amp; Git Artifacts</a>
+  <a class="tab-pill {{if eq .Scope "cached"}}active{{end}}" href="/_oci?scope=cached{{if .Query}}&amp;q={{.Query}}{{end}}">Cached Upstreams</a>
+</div>
+
+{{if .Rows}}
+  <div class="card" style="padding:0;overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Type</th>
+          <th>Tags</th>
+          <th>Updated</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Rows}}
+          <tr>
+            <td class="mono" style="font-weight:600;">
+              <a href="{{.TagsURL}}">{{.Repo}}</a>
+              {{if .IsPublic}}<span class="badge badge-pub" style="margin-left:6px;">Public</span>{{end}}
+              {{if .IsMirrored}}<span class="badge badge-mirror" style="margin-left:6px;">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+              {{if .IsCached}}<span class="badge badge-cache" style="margin-left:6px;">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            </td>
+            <td><span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span></td>
+            <td class="mono">{{if gt .TagCount 0}}{{.TagCount}}{{else}}&mdash;{{end}}</td>
+            <td style="color:var(--muted);font-size:0.84rem;">{{if .UpdatedLabel}}{{.UpdatedLabel}}{{else}}&mdash;{{end}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              {{if .ForgeURL}}<a href="{{.ForgeURL}}" style="margin-right:10px;">Forge View</a>{{end}}
+              <a href="{{.TagsURL}}">Tags &rarr;</a>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.FilteredCount}}</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
+{{else}}
+  <div class="card empty">
+    <h2>No OCI repositories found</h2>
+    <p>Push an image via <code class="mono">docker push</code> or <code class="mono">oras push</code> to get started.</p>
+  </div>
+{{end}}

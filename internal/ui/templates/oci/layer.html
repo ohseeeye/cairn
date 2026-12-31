@@ -1,0 +1,85 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/_oci">OCI Explorer</a>
+  &nbsp;/&nbsp;
+  <a class="mono" href="{{.TagsURL}}">{{.Repo}}</a>
+  &nbsp;/&nbsp;
+  <span class="mono">layer {{.ShortDigest}}</span>
+</div>
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-oci">Layer Filesystem</span>
+      <span class="badge badge-tag">{{.ShortDigest}}</span>
+      {{if .Truncated}}<span class="badge badge-warn">first 10,000 entries shown</span>{{end}}
+    </div>
+    <h1 class="mono" style="font-size:1.35rem;">{{.Repo}}</h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <a class="btn" href="{{.TagsURL}}">&larr; Repository Tags</a>
+    <a class="btn" href="{{.BlobURL}}">Download Layer</a>
+  </div>
+</div>
+
+<div class="breadcrumbs mono">
+  {{range $i, $c := .Breadcrumbs}}
+    {{if $i}}<span>/</span>{{end}}
+    <a href="{{$c.URL}}">{{$c.Name}}</a>
+  {{end}}
+</div>
+
+{{if .ViewingFile}}
+  <div class="card" style="padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.86rem;">
+        <strong>{{.ViewFilename}}</strong>
+        <span style="color:var(--muted);margin-left:10px;">{{.SizeLabel}}{{if .LineCount}} &middot; {{.LineCount}} lines{{end}}{{if .LangName}} &middot; {{.LangName}}{{end}}</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .IsMarkdown}}
+          <a class="btn" href="{{.ToggleURL}}" style="padding:4px 10px;font-size:0.8rem;">{{if .RenderAsMD}}Source{{else}}Rendered{{end}}</a>
+        {{end}}
+        <a class="btn" href="{{.RawURL}}" style="padding:4px 10px;font-size:0.8rem;">Raw</a>
+      </div>
+    </div>
+    {{if .IsTooLarge}}
+      <div class="empty">
+        <p>File is too large ({{.SizeLabel}}) to preview inline.</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .IsImage}}
+      <div class="image-stage"><img src="{{.RawURL}}" alt="{{.ViewFilename}}"></div>
+    {{else if .IsBinary}}
+      <div class="empty">
+        <p>Binary file ({{.SizeLabel}}).</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .RenderAsMD}}
+      <div style="padding:22px;"><article class="markdown-body">{{.MarkdownHTML}}</article></div>
+    {{else}}
+      <div class="code-wrap">{{.CodeHTML}}</div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card" style="padding:0;overflow:hidden;">
+    <table class="tree-table">
+      <tbody>
+        {{if .ParentURL}}
+          <tr><td class="mono" colspan="2"><a href="{{.ParentURL}}">..</a></td></tr>
+        {{end}}
+        {{range .Entries}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}

@@ -1,0 +1,51 @@
+
+<div class="breadcrumbs mono">
+  <a href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">{{.Repo.DisplayName}}</a>
+  {{range .Breadcrumbs}}
+    <span>/</span>
+    <a href="{{.URL}}">{{.Name}}</a>
+  {{end}}
+</div>
+
+<div class="card" style="padding:0;overflow:hidden;">
+  <div class="blob-header">
+    <div class="mono" style="font-size:0.85rem;">
+      <strong>{{.Filename}}</strong>
+      <span style="color:var(--muted);margin-left:8px;">{{.SizeLabel}}{{if .LineCount}} &middot; {{.LineCount}} lines{{end}}{{if .LangName}} &middot; {{.LangName}}{{end}}</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      {{if .IsMarkdown}}
+        <a class="btn" href="{{.ToggleURL}}">{{if .RenderAsMD}}Source{{else}}Rendered{{end}}</a>
+      {{end}}
+      {{if .RawCode}}
+        <button type="button" class="btn" data-copy-target="raw-blob-payload">Copy</button>
+      {{end}}
+      <a class="btn" href="{{.RawURL}}">Raw</a>
+    </div>
+  </div>
+
+  {{if .IsImage}}
+    <div class="image-stage">
+      <img src="{{.RawURL}}" alt="{{.CurrentPath}}">
+    </div>
+  {{else if .IsBinary}}
+    <div class="empty">
+      <h2>Binary file</h2>
+      <p>Binary content ({{.SizeLabel}}) cannot be displayed inline.</p>
+      <p><a class="btn btn-primary" href="{{.RawURL}}" download="{{.Filename}}">Download raw file</a></p>
+    </div>
+  {{else if .IsTooLarge}}
+    <div class="empty">
+      <h2>File too large to render inline</h2>
+      <p>This file is {{.SizeLabel}} (inline preview limit is 2 MiB).</p>
+      <p><a class="btn btn-primary" href="{{.RawURL}}" download="{{.Filename}}">Download raw file</a></p>
+    </div>
+  {{else if .RenderAsMD}}
+    <div style="padding:24px 28px;">
+      <article class="markdown-body">{{.MarkdownHTML}}</article>
+    </div>
+  {{else}}
+    <div class="code-wrap">{{.CodeHTML}}</div>
+  {{end}}
+  {{if .RawCode}}<textarea id="raw-blob-payload" style="display:none;">{{.RawCode}}</textarea>{{end}}
+</div>

@@ -1,0 +1,36 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/_oci">OCI Explorer</a>
+  &nbsp;/&nbsp;
+  <a class="mono" href="{{.TagsURL}}">{{.Repo}}</a>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
+    </div>
+    <h1 class="mono" style="font-size:1.45rem;"><a href="{{.TagsURL}}" style="color:var(--text);">{{.Repo}}</a></h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .ForgeURL}}<a class="btn" href="{{.ForgeURL}}">Open {{.EcoLabel}} View &rarr;</a>{{end}}
+  </div>
+</div>
+
+<nav class="git-tabbar" aria-label="OCI repository sections">
+  <a class="git-tab" href="{{.TagsURL}}">Tags</a>
+  <a class="git-tab active" href="{{.SettingsURL}}">Settings</a>
+</nav>

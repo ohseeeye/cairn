@@ -1,0 +1,37 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type=git">Git</a>
+</div>
+
+<div class="card" style="max-width:560px;margin:0 auto;">
+  <h1 style="margin:0 0 6px;font-size:1.35rem;">Create Git Repository</h1>
+  <p style="margin:0 0 18px;color:var(--muted);font-size:0.9rem;">Initialize an empty OCI-backed Git repository ready for <code class="mono">git push</code>.</p>
+
+  {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+
+  <form method="POST" action="/git/-/new">
+    <div class="field">
+      <label for="repo-name">Repository path</label>
+      <input id="repo-name" name="name" type="text" value="{{.Name}}" placeholder="owner/my-project" required autofocus>
+    </div>
+    <div class="field">
+      <label for="default-branch">Default branch</label>
+      <input id="default-branch" name="default_branch" type="text" value="{{.DefaultBranch}}" placeholder="main">
+    </div>
+    {{if .CanSetPublic}}
+      <div class="field">
+        <label for="repo-vis">Visibility</label>
+        <select id="repo-vis" name="visibility" class="ref-select" style="width:100%;">
+          <option value="private" {{if not .Public}}selected{{end}}>Private (default)</option>
+          <option value="public" {{if .Public}}selected{{end}}>Public (visibility=public)</option>
+        </select>
+      </div>
+    {{end}}
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">
+      <a class="btn" href="/?type=git">Cancel</a>
+      <button type="submit" class="btn btn-primary">Create repository</button>
+    </div>
+  </form>
+</div>

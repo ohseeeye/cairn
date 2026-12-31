@@ -1,0 +1,97 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+  &nbsp;/&nbsp;
+  <a href="{{.PackageURL}}">{{.DisplayName}}</a>
+</div>
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      <span class="badge badge-tag">{{.Version}}</span>
+      {{if .Filename}}<span class="mono" style="font-size:0.82rem;color:var(--muted);">{{.Filename}}</span>{{end}}
+    </div>
+    <h1><a href="{{.PackageURL}}" style="color:var(--text);">{{.DisplayName}}</a></h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
+  </div>
+</div>
+
+<nav class="git-tabbar" aria-label="Package sections">
+  <a class="git-tab" href="{{.PackageURL}}">Overview</a>
+  <a class="git-tab active" href="{{.FilesURL}}">Files</a>
+  {{if .ShowSettings}}<a class="git-tab" href="{{.SettingsURL}}">Settings</a>{{end}}
+</nav>
+
+<div class="breadcrumbs mono">
+  {{range $i, $c := .Breadcrumbs}}
+    {{if $i}}<span>/</span>{{end}}
+    <a href="{{$c.URL}}">{{$c.Name}}</a>
+  {{end}}
+</div>
+
+{{if .ViewingFile}}
+  <div class="card" style="padding:0;overflow:hidden;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.86rem;">
+        <strong>{{.ViewFilename}}</strong>
+        <span style="color:var(--muted);margin-left:10px;">{{.SizeLabel}}{{if .LineCount}} &middot; {{.LineCount}} lines{{end}}{{if .LangName}} &middot; {{.LangName}}{{end}}</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {{if .IsMarkdown}}
+          <a class="btn" href="{{.ToggleURL}}" style="padding:4px 10px;font-size:0.8rem;">{{if .RenderAsMD}}Source{{else}}Rendered{{end}}</a>
+        {{end}}
+        <a class="btn" href="{{.RawURL}}" style="padding:4px 10px;font-size:0.8rem;">Raw</a>
+      </div>
+    </div>
+    {{if .IsTooLarge}}
+      <div class="empty">
+        <p>File is too large ({{.SizeLabel}}) to render inline.</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .IsImage}}
+      <div class="image-stage"><img src="{{.RawURL}}" alt="{{.ViewFilename}}"></div>
+    {{else if .IsBinary}}
+      <div class="empty">
+        <p>Binary file ({{.SizeLabel}}).</p>
+        <a class="btn" href="{{.RawURL}}">Download Raw File</a>
+      </div>
+    {{else if .RenderAsMD}}
+      <div style="padding:22px;"><article class="markdown-body">{{.MarkdownHTML}}</article></div>
+    {{else}}
+      <div class="code-wrap">{{.CodeHTML}}</div>
+    {{end}}
+  </div>
+{{else}}
+  <div class="card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+    <table class="tree-table">
+      <tbody>
+        {{if .ParentURL}}
+          <tr>
+            <td class="mono" colspan="2"><a href="{{.ParentURL}}">..</a></td>
+          </tr>
+        {{end}}
+        {{range .Entries}}
+          <tr>
+            <td class="mono">
+              <span class="tree-icon">{{if .IsDir}}&#x1F4C1;{{else}}&#x1F4C4;{{end}}</span>
+              <a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a>
+            </td>
+            <td class="mono" style="text-align:right;color:var(--muted);font-size:0.82rem;">{{if not .IsDir}}{{.Size}}{{end}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  {{if .ReadmeHTML}}
+    <div class="card">
+      <div class="snippet-label" style="margin-bottom:14px;">{{.ReadmeName}}</div>
+      <article class="markdown-body">{{.ReadmeHTML}}</article>
+    </div>
+  {{end}}
+{{end}}

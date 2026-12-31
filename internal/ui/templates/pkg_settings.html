@@ -1,0 +1,37 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/?type={{.Ecosystem}}">{{.EcoLabel}}</a>
+  &nbsp;/&nbsp;
+  <a href="{{.PackageURL}}">{{.DisplayName}}</a>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
+    </div>
+    <h1><a href="{{.PackageURL}}" style="color:var(--text);">{{.DisplayName}}</a></h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
+  </div>
+</div>
+
+<nav class="git-tabbar" aria-label="Package sections">
+  <a class="git-tab" href="{{.PackageURL}}">Overview</a>
+  {{if .FilesURL}}<a class="git-tab" href="{{.FilesURL}}">Files</a>{{end}}
+  <a class="git-tab active" href="{{.SettingsURL}}">Settings</a>
+</nav>

@@ -1,0 +1,144 @@
+
+<h1 style="margin:0 0 18px;font-size:1.45rem;">Registry Status</h1>
+
+<div class="kv-grid">
+  <div class="kv">
+    <div class="kv-k">Storage Backend</div>
+    <div class="kv-v mono">{{.Status.Storage}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Authentication</div>
+    <div class="kv-v mono">{{.Status.AuthMode}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Anonymous Pull</div>
+    <div class="kv-v">{{if .Status.AnonymousPull}}Enabled{{else}}Disabled{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">UI Management</div>
+    <div class="kv-v">{{if .Status.AllowManage}}Enabled{{else}}Read-only{{end}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Git SSH</div>
+    <div class="kv-v">
+      {{if .Status.SSHListen}}
+        <span class="mono">{{if .Status.SSHExternalURL}}{{.Status.SSHExternalURL}}{{else}}{{.Status.SSHListen}}{{end}}</span>
+      {{else}}
+        Disabled
+      {{end}}
+      {{if .Status.RequireSignedPushes}}
+        <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">Signed pushes required</div>
+      {{end}}
+    </div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Compose CI Runner</div>
+    <div class="kv-v">
+      {{if .Status.CIEnabled}}
+        Enabled <span style="font-size:0.82rem;font-weight:400;color:var(--muted);">({{.Status.CIRuntime}} &middot; concurrency {{.Status.CIConcurrency}})</span>
+      {{else}}
+        Disabled
+      {{end}}
+    </div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Background GC</div>
+    <div class="kv-v">
+      {{if .GC.Enabled}}
+        Every {{.GC.Interval}} <span style="font-size:0.8rem;font-weight:400;color:var(--muted);">(grace {{.GC.GracePeriod}})</span>
+        {{if .GC.HasLast}}
+          <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">
+            {{if .GC.Last.Err}}Last error: {{.GC.Last.Err}}{{else}}Last sweep: {{.GC.Last.ManifestsDeleted}}m / {{.GC.Last.BlobsDeleted}}b ({{.GCBytesFreed}} freed){{end}}
+          </div>
+        {{end}}
+      {{else}}
+        <span style="color:var(--muted);">Disabled</span>
+      {{end}}
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+  <table>
+    <thead>
+      <tr>
+        <th>Ecosystem</th>
+        <th>Endpoint</th>
+        <th>Status</th>
+        <th>Pull-Through Upstreams</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="badge badge-oci">OCI</span> Containers &amp; Artifacts</td>
+        <td class="mono">{{.BaseURL}}/v2/</td>
+        <td>Enabled</td>
+        <td>
+          {{if .Status.OCIUpstreams}}
+            {{range .Status.OCIUpstreams}}
+              <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}} ({{join .Match ", "}})</div>
+            {{end}}
+          {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+        </td>
+      </tr>
+      {{range .Status.Ecosystems}}
+        <tr>
+          <td><span class="badge badge-{{.Name}}">{{.DisplayName}}</span></td>
+          <td class="mono">{{$.BaseURL}}{{.MountPath}}</td>
+          <td>{{if .Enabled}}Enabled{{else}}<span style="color:var(--muted);">Disabled</span>{{end}}</td>
+          <td>
+            {{if .Upstreams}}
+              {{range .Upstreams}}
+                <div class="mono" style="font-size:0.82rem;">{{.Name}} &rarr; {{.Target}}{{if .IndexTTL}} (ttl {{.IndexTTL}}){{end}}{{if .Exclude}} [exclude: {{join .Exclude ", "}}]{{end}}</div>
+              {{end}}
+            {{else}}<span style="color:var(--muted);">Hosted only</span>{{end}}
+          </td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+{{if .Mirrors}}
+  <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>OCI Mirror</th>
+          <th>Source</th>
+          <th>Repos</th>
+          <th>Interval</th>
+          <th>Last Sync</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Mirrors}}
+          <tr>
+            <td class="mono" style="font-weight:600;">{{.Name}}</td>
+            <td class="mono">{{.Host}}</td>
+            <td>{{.RepoCount}}</td>
+            <td class="mono">{{.Interval}}</td>
+            <td class="mono" style="font-size:0.82rem;">
+              {{if .HasLast}}
+                {{.TagsSynced}} synced, {{.TagsSkipped}} unchanged{{if .TagsPruned}}, {{.TagsPruned}} pruned{{end}}
+                {{if .Errors}}<span class="badge badge-warn" style="margin-left:6px;">{{len .Errors}} err</span>{{end}}
+              {{else}}
+                <span style="color:var(--muted);">Scheduled</span>
+              {{end}}
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+<div class="card">
+  <div class="snippet-label">Operational Probes</div>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;" class="mono">
+    <a href="/healthz">/healthz</a>
+    <a href="/readyz">/readyz</a>
+    <a href="/v2/">/v2/</a>
+    <a href="/_oci">Raw OCI Explorer</a>
+  </div>
+</div>

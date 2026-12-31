@@ -1,0 +1,72 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Back to catalog</a>
+</div>
+
+<div class="card" style="max-width:580px;margin:0 auto;">
+  <h1 style="margin:0 0 6px;font-size:1.35rem;">Create Repository</h1>
+  <p style="margin:0 0 18px;color:var(--muted);font-size:0.9rem;">Initialize a repository and optionally pre-configure visibility and access-control labels before pushing content.</p>
+
+  {{if .Error}}<div class="alert">{{.Error}}</div>{{end}}
+
+  <form method="POST" action="/new">
+    <div class="field">
+      <label for="repo-type">Type</label>
+      <select id="repo-type" name="type" class="ref-select" style="width:100%;padding:9px 12px;font-size:0.92rem;">
+        {{range .Types}}
+          <option value="{{.Key}}" data-placeholder="{{.Placeholder}}" data-hint="{{.Hint}}" {{if eq .Key $.SelectedType}}selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="repo-name">Name</label>
+      <input id="repo-name" name="name" type="text" value="{{.Name}}" placeholder="owner/my-project" required autofocus>
+      <div id="repo-name-hint" style="font-size:0.8rem;color:var(--muted);"></div>
+    </div>
+
+    <div class="field" id="default-branch-field"{{if ne .SelectedType "git"}} style="display:none;"{{end}}>
+      <label for="default-branch">Default branch</label>
+      <input id="default-branch" name="default_branch" type="text" value="{{.DefaultBranch}}" placeholder="main">
+    </div>
+
+    {{if .CanSetLabels}}
+      <div class="field">
+        <label for="repo-vis">Visibility</label>
+        <select id="repo-vis" name="visibility" class="ref-select" style="width:100%;padding:9px 12px;font-size:0.92rem;">
+          <option value="private" {{if not .Public}}selected{{end}}>Private (default)</option>
+          <option value="public" {{if .Public}}selected{{end}}>Public (visibility=public)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="repo-labels">Labels <span style="color:var(--muted);font-weight:400;">(optional)</span></label>
+        <input id="repo-labels" name="labels" type="text" value="{{.LabelsRaw}}" placeholder="project=cairn, team=platform">
+        <div style="font-size:0.8rem;color:var(--muted);">Comma-separated <code class="mono">key=value</code> pairs for catalog filtering and label-based access policies.</div>
+      </div>
+    {{end}}
+
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">
+      <a class="btn" href="/">Cancel</a>
+      <button type="submit" class="btn btn-primary">Create repository</button>
+    </div>
+  </form>
+</div>
+
+<script>
+(function() {
+  var sel = document.getElementById("repo-type");
+  var nameInput = document.getElementById("repo-name");
+  var hintEl = document.getElementById("repo-name-hint");
+  var branchField = document.getElementById("default-branch-field");
+  if (!sel) return;
+  function sync() {
+    var opt = sel.options[sel.selectedIndex];
+    if (!opt) return;
+    nameInput.placeholder = opt.getAttribute("data-placeholder") || "";
+    hintEl.textContent = opt.getAttribute("data-hint") || "";
+    if (branchField) branchField.style.display = sel.value === "git" ? "" : "none";
+  }
+  sel.addEventListener("change", sync);
+  sync();
+})();
+</script>
