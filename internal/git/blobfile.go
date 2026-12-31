@@ -138,7 +138,7 @@ func (l *lockedIndex) snapshotEntries(byOffset bool) (idxfile.EntryIter, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer it.Close()
+	defer func() { _ = it.Close() }()
 	var entries []*idxfile.Entry
 	for {
 		e, err := it.Next()

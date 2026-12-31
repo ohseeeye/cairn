@@ -91,7 +91,7 @@ func (h *handler) loadGoDetail(ctx context.Context, repo, baseURL string) (packa
 		if _, rBytes := arch.findReadme(""); len(rBytes) > 0 {
 			if res, err := renderMarkdown(rBytes, "", "", ""); err == nil {
 				detail.ReadmeHTML = res.HTML
-				detail.basePageData.HasMermaid = res.HasMermaid
+				detail.HasMermaid = res.HasMermaid
 			}
 		}
 	}
@@ -202,7 +202,7 @@ func (h *handler) loadNPMDetail(ctx context.Context, repo, baseURL string) (pack
 		Versions: rows,
 	}
 	if hasMermaid {
-		out.basePageData.HasMermaid = true
+		out.HasMermaid = true
 	}
 	return out, nil
 }

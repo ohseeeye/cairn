@@ -26,7 +26,7 @@ const (
 
 	CIEventPush   = "push"
 	CIEventTag    = "tag"
-	CIEventMR     = "mr"
+	CIEventPR     = "pr"
 	CIEventManual = "manual"
 
 	ociCIRepo         = "cairn-internal/ci-runs"
@@ -55,11 +55,11 @@ type CIRun struct {
 	ID           string     `json:"id"`
 	Repo         string     `json:"repo"` // OCI repo name, e.g. "acme/app/git"
 	Number       int        `json:"number"`
-	Event        string     `json:"event"`         // "push", "tag", "mr", "manual"
+	Event        string     `json:"event"`         // "push", "tag", "pr", "manual"
 	Ref          string     `json:"ref"`           // e.g. "refs/heads/main", "refs/tags/v1.0.0"
 	RefName      string     `json:"ref_name"`      // short name, e.g. "main", "v1.0.0"
-	TargetBranch string     `json:"target_branch"` // set for MR events
-	MRNumber     int        `json:"mr_number,omitempty"`
+	TargetBranch string     `json:"target_branch"` // set for PR events
+	PRNumber     int        `json:"pr_number,omitempty"`
 	CommitSHA    string     `json:"commit_sha"`
 	TriggerUser  string     `json:"trigger_user,omitempty"`
 	Status       string     `json:"status"` // queued, running, passed, failed, canceled, skipped
@@ -93,6 +93,7 @@ type CIStore interface {
 	CreateCIRun(ctx context.Context, run CIRun, jobs []CIJob) (CIRun, error)
 	UpdateCIRun(ctx context.Context, run CIRun) error
 	UpdateCIJob(ctx context.Context, job CIJob) error
+	FailIncompleteCIRuns(ctx context.Context, reason string) (int, error)
 	DeleteRepoCIRuns(ctx context.Context, repo string) error
 }
 
@@ -345,6 +346,49 @@ func (s *OCICIStore) UpdateCIJob(ctx context.Context, job CIJob) error {
 		doc.Jobs = append(doc.Jobs, job)
 		return true, nil
 	})
+}
+
+func (s *OCICIStore) FailIncompleteCIRuns(ctx context.Context, reason string) (int, error) {
+	if reason == "" {
+		reason = "interrupted by server restart"
+	}
+	now := time.Now().UTC()
+	var count int
+	err := s.mutate(ctx, func(doc *ociCIDoc) (bool, error) {
+		changed := false
+		affected := make(map[string]bool)
+		for i := range doc.Runs {
+			st := doc.Runs[i].Status
+			if st == CIStatusQueued || st == CIStatusRunning {
+				doc.Runs[i].Status = CIStatusFailed
+				if doc.Runs[i].Error == "" {
+					doc.Runs[i].Error = reason
+				}
+				doc.Runs[i].FinishedAt = &now
+				affected[doc.Runs[i].ID] = true
+				count++
+				changed = true
+			}
+		}
+		if changed {
+			for i := range doc.Jobs {
+				st := doc.Jobs[i].Status
+				if affected[doc.Jobs[i].RunID] && (st == CIStatusQueued || st == CIStatusRunning) {
+					doc.Jobs[i].Status = CIStatusFailed
+					if doc.Jobs[i].ExitCode == 0 {
+						doc.Jobs[i].ExitCode = 1
+					}
+					if doc.Jobs[i].Logs != "" && !bytes.HasSuffix([]byte(doc.Jobs[i].Logs), []byte("\n")) {
+						doc.Jobs[i].Logs += "\n"
+					}
+					doc.Jobs[i].Logs += "ERROR: " + reason + "\n"
+					doc.Jobs[i].FinishedAt = &now
+				}
+			}
+		}
+		return changed, nil
+	})
+	return count, err
 }
 
 func (s *OCICIStore) DeleteRepoCIRuns(ctx context.Context, repo string) error {

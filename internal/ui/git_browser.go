@@ -86,8 +86,8 @@ type gitRepoHeader struct {
 	CanEditLabels bool
 	CanPush       bool
 	CanDelete     bool
-	HasMRs        bool
-	OpenMRCount   int
+	HasPRs        bool
+	OpenPRCount   int
 	HasCI         bool
 	CurrentURL    string
 	FlashMsg      string
@@ -200,7 +200,7 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	objStore := store.OpenObjectStore(r.Context(), ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	baseURL := packages.ExternalBaseURL(r, h.opts.ExternalURL)
 
@@ -243,8 +243,8 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitCommitDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "refs":
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
-	case "mrs":
-		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
+	case "prs":
+		h.handleGitPRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "ci":
 		h.handleGitCIGet(w, r, p, st, ociRepo, displayName, baseURL, sub)
 	case "diff-data":
@@ -415,7 +415,7 @@ func cleanSubPath(p string) string {
 func isHexString(s string) bool {
 	for i := range len(s) {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -501,8 +501,8 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
 		CanPush:       h.opts.AllowManage && p.Can(ociRepo, auth.ActionPush),
 		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
-		HasMRs:        h.opts.MergeRequests != nil,
-		OpenMRCount:   h.openMRCount(r, ociRepo),
+		HasPRs:        h.opts.PullRequests != nil,
+		OpenPRCount:   h.openPRCount(r, ociRepo),
 		HasCI:         h.opts.CIStore != nil || h.opts.CIManager != nil,
 		CurrentURL:    r.URL.Path,
 		FlashMsg:      r.URL.Query().Get("msg"),

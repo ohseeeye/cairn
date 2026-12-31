@@ -32,13 +32,13 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 		"main.go": "package main\n\nfunc main() {\n\tprintln(\"v2\")\n\tprintln(\"extra\")\n}\n",
 	})
 
-	mr, err := backend.CreateMergeRequest(t.Context(), storage.MergeRequest{
+	pr, err := backend.CreatePullRequest(t.Context(), storage.PullRequest{
 		Repo:         ociRepo,
 		Title:        "Update greeting",
 		Author:       "alice",
 		SourceBranch: "feat",
 		TargetBranch: "main",
-		State:        storage.MRStateOpen,
+		State:        storage.PRStateOpen,
 		BaseSHA:      baseCommit.String(),
 		HeadSHA:      headCommit.String(),
 	})
@@ -51,10 +51,10 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 	if _, err := backend.CreateCIRun(t.Context(), storage.CIRun{
 		ID:        "ci-fail-1",
 		Repo:      ociRepo,
-		Event:     storage.CIEventMR,
+		Event:     storage.CIEventPR,
 		Ref:       "refs/heads/feat",
 		RefName:   "feat",
-		MRNumber:  mr.Number,
+		PRNumber:  pr.Number,
 		CommitSHA: headCommit.String(),
 		Status:    storage.CIStatusFailed,
 		CreatedAt: now,
@@ -71,13 +71,13 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 	}
 
 	h, err := ui.New(ui.Options{
-		Registry:      backend,
-		Catalog:       backend,
-		Manifests:     backend,
-		MergeRequests: backend,
-		CIStore:       backend,
-		AllowManage:   true,
-		GitEnabled:    true,
+		Registry:     backend,
+		Catalog:      backend,
+		Manifests:    backend,
+		PullRequests: backend,
+		CIStore:      backend,
+		AllowManage:  true,
+		GitEnabled:   true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 
 	// 2. Post an inline review comment via JSON.
 	commentPayload := `{"body":"Consider using log.Println instead.","file_path":"main.go","line":4,"side":"additions"}`
-	postReq := httptest.NewRequest(http.MethodPost, "http://cairn.local/git/acme/diffs/-/mrs/1/comment", bytes.NewBufferString(commentPayload))
+	postReq := httptest.NewRequest(http.MethodPost, "http://cairn.local/git/acme/diffs/-/prs/1/comment", bytes.NewBufferString(commentPayload))
 	postReq.Header.Set("Content-Type", "application/json")
 	postReq.Header.Set("Accept", "application/json")
 	postRec := httptest.NewRecorder()
@@ -120,11 +120,11 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 		t.Fatalf("POST inline comment = %d %q; want 201", postRec.Code, postRec.Body.String())
 	}
 
-	// 3. GET /-/diff-data?mr=1 returns full patch, inline comment, and CI annotation.
+	// 3. GET /-/diff-data?pr=1 returns full patch, inline comment, and CI annotation.
 	diffRec := httptest.NewRecorder()
-	h.ServeHTTP(diffRec, httptest.NewRequest(http.MethodGet, "http://cairn.local/git/acme/diffs/-/diff-data?mr=1", nil))
+	h.ServeHTTP(diffRec, httptest.NewRequest(http.MethodGet, "http://cairn.local/git/acme/diffs/-/diff-data?pr=1", nil))
 	if diffRec.Code != http.StatusOK {
-		t.Fatalf("GET diff-data?mr=1 = %d %q", diffRec.Code, diffRec.Body.String())
+		t.Fatalf("GET diff-data?pr=1 = %d %q", diffRec.Code, diffRec.Body.String())
 	}
 	var diffResp struct {
 		Patch      string `json:"patch"`
@@ -168,9 +168,9 @@ func TestPierreDiffsAssetsEndpointsInlineCommentsAndCIAnnotations(t *testing.T) 
 		t.Fatalf("unexpected diff-file payload: %s", fileRec.Body.String())
 	}
 
-	// 5. MR, Commit, and Compare HTML pages mount cairn-diff-app + script.
+	// 5. PR, Commit, and Compare HTML pages mount cairn-diff-app + script.
 	for _, p := range []string{
-		"/git/acme/diffs/-/mrs/1",
+		"/git/acme/diffs/-/prs/1",
 		"/git/acme/diffs/-/commit/" + headCommit.String(),
 		"/git/acme/diffs/-/compare/main...feat",
 	} {

@@ -1,13 +1,13 @@
 
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
   <div class="tabs" style="margin-bottom:0;">
-    <a class="tab-pill {{if eq .StateFilter "open"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs?state=open">Open <span class="tab-count">{{.OpenCount}}</span></a>
-    <a class="tab-pill {{if eq .StateFilter "merged"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs?state=merged">Merged <span class="tab-count">{{.MergedCount}}</span></a>
-    <a class="tab-pill {{if eq .StateFilter "closed"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs?state=closed">Closed <span class="tab-count">{{.ClosedCount}}</span></a>
-    <a class="tab-pill {{if eq .StateFilter "all"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs?state=all">All</a>
+    <a class="tab-pill {{if eq .StateFilter "open"}}active{{end}}" href="{{.Repo.BasePath}}/-/prs?state=open">Open <span class="tab-count">{{.OpenCount}}</span></a>
+    <a class="tab-pill {{if eq .StateFilter "merged"}}active{{end}}" href="{{.Repo.BasePath}}/-/prs?state=merged">Merged <span class="tab-count">{{.MergedCount}}</span></a>
+    <a class="tab-pill {{if eq .StateFilter "closed"}}active{{end}}" href="{{.Repo.BasePath}}/-/prs?state=closed">Closed <span class="tab-count">{{.ClosedCount}}</span></a>
+    <a class="tab-pill {{if eq .StateFilter "all"}}active{{end}}" href="{{.Repo.BasePath}}/-/prs?state=all">All</a>
   </div>
   {{if .Repo.CanPush}}
-    <a class="btn btn-primary" href="{{.Repo.BasePath}}/-/mrs/new">+ New Merge Request</a>
+    <a class="btn btn-primary" href="{{.Repo.BasePath}}/-/prs/new">+ New Pull Request</a>
   {{end}}
 </div>
 
@@ -27,7 +27,7 @@
               {{end}}
             </td>
             <td>
-              <a href="{{.URL}}" style="font-weight:600;color:var(--text);">!{{.Number}} {{.Title}}</a>
+              <a href="{{.URL}}" style="font-weight:600;color:var(--text);">#{{.Number}} {{.Title}}</a>
               <div style="font-size:0.8rem;color:var(--muted);margin-top:2px;">
                 <code class="mono">{{.SourceBranch}}</code> &rarr; <code class="mono">{{.TargetBranch}}</code>
                 &middot; opened by <strong>{{.Author}}</strong> on {{.CreatedAt}}
@@ -39,8 +39,8 @@
     </table>
   {{else}}
     <div class="empty">
-      <h2>No {{if ne .StateFilter "all"}}{{.StateFilter}} {{end}}merge requests</h2>
-      <p>Push a feature branch and open a merge request to review diffs and merge directly into <code class="mono">{{.Repo.DefaultBranch}}</code>.</p>
+      <h2>No {{if ne .StateFilter "all"}}{{.StateFilter}} {{end}}pull requests</h2>
+      <p>Push a feature branch and open a pull request to review diffs and merge directly into <code class="mono">{{.Repo.DefaultBranch}}</code>.</p>
     </div>
   {{end}}
 </div>

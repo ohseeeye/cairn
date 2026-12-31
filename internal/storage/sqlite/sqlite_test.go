@@ -145,49 +145,12 @@ func TestCoreOCIOperationsAndTagHistory(t *testing.T) {
 	}
 }
 
-func TestSchemaV2MigratesToV3(t *testing.T) {
+func TestSchemaVersion1AndUnsupportedRejected(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "metadata.db")
-
-	// Seed a v2 database matching upstream ocisqlite schema version 2.
-	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadWrite|sqlite.OpenCreate|sqlite.OpenWAL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2Schema := `
-CREATE TABLE repository (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
-CREATE TABLE blobs (digest TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), created_at INTEGER NOT NULL);
-CREATE TABLE repository_blob (repository_id INTEGER NOT NULL REFERENCES repository(id) ON DELETE CASCADE, digest TEXT NOT NULL REFERENCES blobs(digest), created_at INTEGER NOT NULL, PRIMARY KEY (repository_id, digest));
-CREATE INDEX repository_blob_digest ON repository_blob(digest);
-CREATE TABLE manifests (repository_id INTEGER NOT NULL, digest TEXT NOT NULL, media_type TEXT NOT NULL, artifact_type TEXT NOT NULL, subject TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (repository_id, digest), FOREIGN KEY (repository_id, digest) REFERENCES repository_blob(repository_id, digest));
-CREATE INDEX manifests_subject ON manifests(repository_id, subject, digest);
-CREATE TABLE manifest_blob (repository_id INTEGER NOT NULL, manifest TEXT NOT NULL, blob_digest TEXT NOT NULL, PRIMARY KEY (repository_id, manifest, blob_digest), FOREIGN KEY (repository_id, manifest) REFERENCES manifests(repository_id, digest) ON DELETE CASCADE);
-CREATE INDEX manifest_blob_digest ON manifest_blob(repository_id, blob_digest);
-CREATE TABLE manifest_manifest (repository_id INTEGER NOT NULL, manifest TEXT NOT NULL, child_digest TEXT NOT NULL, PRIMARY KEY (repository_id, manifest, child_digest), FOREIGN KEY (repository_id, manifest) REFERENCES manifests(repository_id, digest) ON DELETE CASCADE);
-CREATE INDEX manifest_manifest_child ON manifest_manifest(repository_id, child_digest);
-CREATE TABLE manifest_annotations (repository_id INTEGER NOT NULL, manifest TEXT NOT NULL, annotation_key TEXT NOT NULL, annotation_value TEXT NOT NULL, PRIMARY KEY (repository_id, manifest, annotation_key), FOREIGN KEY (repository_id, manifest) REFERENCES manifests(repository_id, digest) ON DELETE CASCADE);
-CREATE TABLE tag (repository_id INTEGER NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (repository_id, name), FOREIGN KEY (repository_id, digest) REFERENCES manifests(repository_id, digest) ON DELETE CASCADE);
-CREATE INDEX tag_digest ON tag(repository_id, digest);
-CREATE TABLE tag_history (id INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL REFERENCES repository(id) ON DELETE CASCADE, tag TEXT NOT NULL, digest TEXT NOT NULL, media_type TEXT NOT NULL, artifact_type TEXT NOT NULL, size INTEGER NOT NULL CHECK (size >= 0), event_type TEXT NOT NULL CHECK (event_type IN ('created', 'deleted')), created_at INTEGER NOT NULL);
-CREATE INDEX tag_history_time ON tag_history(repository_id, tag, created_at DESC);
-CREATE INDEX tag_history_digest ON tag_history(repository_id, tag, digest, created_at DESC);
-CREATE TABLE upload (session TEXT PRIMARY KEY, repository_id INTEGER NOT NULL REFERENCES repository(id) ON DELETE CASCADE, size INTEGER NOT NULL DEFAULT 0 CHECK (size >= 0), created_at INTEGER NOT NULL, last_upload_at INTEGER NOT NULL);
-CREATE INDEX upload_repository ON upload(repository_id);
-PRAGMA user_version = 2;
-`
-	if err := sqlitex.ExecuteScript(conn, v2Schema, nil); err != nil {
-		_ = conn.Close()
-		t.Fatal(err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	r, err := New(dir, nil)
 	if err != nil {
-		t.Fatalf("New on v2 db failed: %v", err)
+		t.Fatalf("New failed: %v", err)
 	}
-	defer r.Close()
 
 	var version int64
 	if err := r.withConn(t.Context(), false, func(conn *sqlite.Conn) error {
@@ -195,32 +158,60 @@ PRAGMA user_version = 2;
 		version, err = integer(conn, "PRAGMA user_version")
 		return err
 	}); err != nil {
+		_ = r.Close()
 		t.Fatal(err)
 	}
-	if version != 8 {
-		t.Fatalf("user_version = %d; want 8", version)
+	if version != 1 {
+		_ = r.Close()
+		t.Fatalf("user_version = %d; want 1", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
-		t.Fatalf("SetLabels on migrated DB: %v", err)
+		_ = r.Close()
+		t.Fatalf("SetLabels: %v", err)
 	}
 	got, err := r.GetLabels(t.Context(), "acme/app")
 	if err != nil || got["visibility"] != "public" {
+		_ = r.Close()
 		t.Fatalf("GetLabels = (%v, %v); want visibility=public", got, err)
 	}
 	if _, err := r.AddUserKey(t.Context(), storage.UserKey{
 		ID: "k1", Username: "alice", Kind: storage.UserKeyKindSSH, Name: "laptop", Fingerprint: "SHA256:test", PublicKey: "ssh-ed25519 AAAA",
 	}); err != nil {
-		t.Fatalf("AddUserKey on migrated DB: %v", err)
+		_ = r.Close()
+		t.Fatalf("AddUserKey: %v", err)
 	}
-	if _, err := r.CreateMergeRequest(t.Context(), storage.MergeRequest{
-		Repo: "acme/app/git", Title: "Test MR", Author: "alice", SourceBranch: "feat", TargetBranch: "main",
+	if _, err := r.CreatePullRequest(t.Context(), storage.PullRequest{
+		Repo: "acme/app/git", Title: "Test PR", Author: "alice", SourceBranch: "feat", TargetBranch: "main",
 	}); err != nil {
-		t.Fatalf("CreateMergeRequest on migrated DB: %v", err)
+		_ = r.Close()
+		t.Fatalf("CreatePullRequest: %v", err)
 	}
 	if _, err := r.CreateCIRun(t.Context(), storage.CIRun{
 		ID: "r1", Repo: "acme/app/git", Event: storage.CIEventPush, Ref: "refs/heads/main", RefName: "main", CommitSHA: "deadbeef", Status: storage.CIStatusQueued,
 	}, []storage.CIJob{{RunID: "r1", Repo: "acme/app/git", Name: "test", Status: storage.CIStatusQueued}}); err != nil {
-		t.Fatalf("CreateCIRun on migrated DB: %v", err)
+		_ = r.Close()
+		t.Fatalf("CreateCIRun: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsupported future/legacy schema versions must be rejected cleanly.
+	badDir := t.TempDir()
+	dbPath := filepath.Join(badDir, "metadata.db")
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadWrite|sqlite.OpenCreate|sqlite.OpenWAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlitex.ExecuteScript(conn, "PRAGMA user_version = 99;", nil); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(badDir, nil); err == nil {
+		t.Fatal("expected New to fail on unsupported schema version 99")
 	}
 }
 

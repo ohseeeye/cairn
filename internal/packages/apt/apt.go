@@ -133,7 +133,7 @@ func RepoForPackage(pkgName string) (string, error) {
 	sum := sha256.Sum256([]byte(pkgName))
 	candidate = san + "-h" + hex.EncodeToString(sum[:4]) + "/" + ModuleName
 	if !ociref.IsValidRepository(candidate) || len(candidate) > 255 {
-		return "", fmt.Errorf("Debian package %q cannot be mapped to a valid OCI repository", pkgName)
+		return "", fmt.Errorf("debian package %q cannot be mapped to a valid OCI repository", pkgName)
 	}
 	return candidate, nil
 }

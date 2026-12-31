@@ -448,25 +448,25 @@ func TestGitConcurrentPushesToDifferentBranches(t *testing.T) {
 			defer wg.Done()
 			dir := filepath.Join(t.TempDir(), fmt.Sprintf("w%d", id))
 			if out, err := runGitErr(t, t.TempDir(), "clone", repoURL, dir); err != nil {
-				errs <- fmt.Errorf("worker %d clone: %v (%s)", id, err, out)
+				errs <- fmt.Errorf("worker %d clone: %w (%s)", id, err, out)
 				return
 			}
 			branch := fmt.Sprintf("branch-%d", id)
 			if out, err := runGitErr(t, dir, "checkout", "-b", branch); err != nil {
-				errs <- fmt.Errorf("worker %d checkout: %v (%s)", id, err, out)
+				errs <- fmt.Errorf("worker %d checkout: %w (%s)", id, err, out)
 				return
 			}
 			writeFile(t, filepath.Join(dir, fmt.Sprintf("file-%d.txt", id)), fmt.Sprintf("worker %d\n", id))
 			if out, err := runGitErr(t, dir, "add", "."); err != nil {
-				errs <- fmt.Errorf("worker %d add: %v (%s)", id, err, out)
+				errs <- fmt.Errorf("worker %d add: %w (%s)", id, err, out)
 				return
 			}
 			if out, err := runGitErr(t, dir, "commit", "-m", fmt.Sprintf("commit %d", id)); err != nil {
-				errs <- fmt.Errorf("worker %d commit: %v (%s)", id, err, out)
+				errs <- fmt.Errorf("worker %d commit: %w (%s)", id, err, out)
 				return
 			}
 			if out, err := runGitErr(t, dir, "push", "origin", branch); err != nil {
-				errs <- fmt.Errorf("worker %d push: %v (%s)", id, err, out)
+				errs <- fmt.Errorf("worker %d push: %w (%s)", id, err, out)
 				return
 			}
 		}(i)

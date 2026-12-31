@@ -3,25 +3,25 @@
   <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
     <div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-        {{if eq .MR.State "open"}}
+        {{if eq .PR.State "open"}}
           <span class="badge badge-pub">Open</span>
-        {{else if eq .MR.State "merged"}}
+        {{else if eq .PR.State "merged"}}
           <span class="badge badge-mirror">Merged</span>
         {{else}}
           <span class="badge badge-tag">Closed</span>
         {{end}}
-        <span class="mono" style="font-size:0.84rem;color:var(--muted);">!{{.MR.Number}}</span>
+        <span class="mono" style="font-size:0.84rem;color:var(--muted);">#{{.PR.Number}}</span>
         <span class="mono" style="font-size:0.84rem;color:var(--muted);">
-          <strong>{{.MR.SourceBranch}}</strong> &rarr; <strong>{{.MR.TargetBranch}}</strong>
+          <strong>{{.PR.SourceBranch}}</strong> &rarr; <strong>{{.PR.TargetBranch}}</strong>
         </span>
       </div>
-      <h2 style="margin:0 0 6px;font-size:1.3rem;">{{.MR.Title}}</h2>
+      <h2 style="margin:0 0 6px;font-size:1.3rem;">{{.PR.Title}}</h2>
       <div style="font-size:0.85rem;color:var(--muted);">
-        Opened by <strong>{{.MR.Author}}</strong> &middot; {{.CreatedAtLabel}}
+        Opened by <strong>{{.PR.Author}}</strong> &middot; {{.CreatedAtLabel}}
       </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
-      <a class="btn" href="{{.Repo.BasePath}}/-/mrs">&larr; All MRs</a>
+      <a class="btn" href="{{.Repo.BasePath}}/-/prs">&larr; All PRs</a>
     </div>
   </div>
   {{if .DescriptionHTML}}
@@ -29,15 +29,31 @@
       <article class="markdown-body">{{.DescriptionHTML}}</article>
     </div>
   {{end}}
+  {{if .Repo.CanPush}}
+    <details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+      <summary style="cursor:pointer;font-size:0.84rem;color:var(--muted);font-weight:500;">Edit title &amp; description</summary>
+      <form method="POST" action="{{.Repo.BasePath}}/-/prs/{{.PR.Number}}/edit" style="margin-top:12px;">
+        <div class="field">
+          <label for="pr-edit-title">Title</label>
+          <input id="pr-edit-title" name="title" type="text" value="{{.PR.Title}}" required maxlength="256">
+        </div>
+        <div class="field">
+          <label for="pr-edit-desc">Description (Markdown supported)</label>
+          <textarea id="pr-edit-desc" name="description" rows="5" placeholder="Summarize what changed and why..." style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:0.9rem;">{{.PR.Description}}</textarea>
+        </div>
+        <button type="submit" class="btn btn-primary">Save changes</button>
+      </form>
+    </details>
+  {{end}}
 </div>
 
-{{if eq .MR.State "merged"}}
+{{if eq .PR.State "merged"}}
   <div class="card" style="margin-bottom:18px;border-color:#7c3aed;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
       <div>
         <span class="badge badge-mirror" style="margin-right:8px;">Merged</span>
-        Merged into <code class="mono">{{.MR.TargetBranch}}</code> by <strong>{{.MR.MergedBy}}</strong>
-        {{if .MR.MergeMethod}}via <code class="mono">{{.MR.MergeMethod}}</code>{{end}}
+        Merged into <code class="mono">{{.PR.TargetBranch}}</code> by <strong>{{.PR.MergedBy}}</strong>
+        {{if .PR.MergeMethod}}via <code class="mono">{{.PR.MergeMethod}}</code>{{end}}
         {{if .MergedAtLabel}}&middot; {{.MergedAtLabel}}{{end}}
       </div>
       {{if .MergeCommitURL}}
@@ -45,12 +61,12 @@
       {{end}}
     </div>
   </div>
-{{else if eq .MR.State "closed"}}
+{{else if eq .PR.State "closed"}}
   <div class="card" style="margin-bottom:18px;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-      <div style="color:var(--muted);">This merge request is closed{{if .ClosedAtLabel}} ({{.ClosedAtLabel}}){{end}}.</div>
+      <div style="color:var(--muted);">This pull request is closed{{if .ClosedAtLabel}} ({{.ClosedAtLabel}}){{end}}.</div>
       {{if .Repo.CanPush}}
-        <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/reopen" style="margin:0;">
+        <form method="POST" action="{{.Repo.BasePath}}/-/prs/{{.PR.Number}}/reopen" style="margin:0;">
           <button type="submit" class="btn">Reopen</button>
         </form>
       {{end}}
@@ -85,15 +101,15 @@
     {{end}}
     {{if or .SourceMissing .TargetMissing}}
       <div style="color:var(--danger);font-size:0.9rem;margin-bottom:12px;">
-        {{if .SourceMissing}}Source branch <code class="mono">{{.MR.SourceBranch}}</code> no longer exists.{{end}}
-        {{if .TargetMissing}}Target branch <code class="mono">{{.MR.TargetBranch}}</code> no longer exists.{{end}}
+        {{if .SourceMissing}}Source branch <code class="mono">{{.PR.SourceBranch}}</code> no longer exists.{{end}}
+        {{if .TargetMissing}}Target branch <code class="mono">{{.PR.TargetBranch}}</code> no longer exists.{{end}}
       </div>
     {{else if .MergeCheckErr}}
       <div class="alert">{{.MergeCheckErr}}</div>
     {{else if .MergeCheck}}
       {{if .MergeCheck.AlreadyMerged}}
         <div style="color:var(--muted);font-size:0.9rem;margin-bottom:12px;">
-          <code class="mono">{{.MR.SourceBranch}}</code> has no unmerged commits relative to <code class="mono">{{.MR.TargetBranch}}</code>.
+          <code class="mono">{{.PR.SourceBranch}}</code> has no unmerged commits relative to <code class="mono">{{.PR.TargetBranch}}</code>.
         </div>
       {{else if .MergeCheck.Mergeable}}
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
@@ -104,9 +120,9 @@
         </div>
         {{if .Repo.CanPush}}
           {{if and .RequireSignedPushes (not .MergeCheck.CanFastForward)}}
-            <div style="color:var(--muted);font-size:0.88rem;">Fast-forward merge is required when <code class="mono">require_signed_pushes</code> is enabled; rebase <code class="mono">{{.MR.SourceBranch}}</code> onto <code class="mono">{{.MR.TargetBranch}}</code> locally with signed commits and push.</div>
+            <div style="color:var(--muted);font-size:0.88rem;">Fast-forward merge is required when <code class="mono">require_signed_pushes</code> is enabled; rebase <code class="mono">{{.PR.SourceBranch}}</code> onto <code class="mono">{{.PR.TargetBranch}}</code> locally with signed commits and push.</div>
           {{else}}
-            <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/merge" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <form method="POST" action="{{.Repo.BasePath}}/-/prs/{{.PR.Number}}/merge" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
               <input type="hidden" name="head_sha" value="{{.LiveHeadSHA}}">
               <select name="method" class="ref-select" aria-label="Merge strategy">
                 {{if not .RequireSignedPushes}}
@@ -118,7 +134,7 @@
               {{if .Repo.CanDelete}}
                 <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.86rem;color:var(--muted);cursor:pointer;">
                   <input type="checkbox" name="delete_source" value="1">
-                  Delete <code class="mono">{{.MR.SourceBranch}}</code>
+                  Delete <code class="mono">{{.PR.SourceBranch}}</code>
                 </label>
               {{end}}
               <button type="submit" class="btn btn-primary">Merge</button>
@@ -129,14 +145,14 @@
         <div style="margin-bottom:12px;">
           <span class="badge badge-warn" style="margin-right:8px;">Merge conflict</span>
           <span style="font-size:0.9rem;">Conflicting file(s): <code class="mono">{{join .MergeCheck.Conflicts ", "}}</code></span>
-          <p style="margin:8px 0 0;font-size:0.84rem;color:var(--muted);">Resolve locally with <code class="mono">git fetch origin &amp;&amp; git rebase origin/{{.MR.TargetBranch}}</code> and push to update this MR.</p>
+          <p style="margin:8px 0 0;font-size:0.84rem;color:var(--muted);">Resolve locally with <code class="mono">git fetch origin &amp;&amp; git rebase origin/{{.PR.TargetBranch}}</code> and push to update this PR.</p>
         </div>
       {{end}}
     {{end}}
     {{if .Repo.CanPush}}
       <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
-        <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/close" style="margin:0;">
-          <button type="submit" class="btn">Close MR</button>
+        <form method="POST" action="{{.Repo.BasePath}}/-/prs/{{.PR.Number}}/close" style="margin:0;">
+          <button type="submit" class="btn">Close PR</button>
         </form>
       </div>
     {{end}}
@@ -147,7 +163,7 @@
   <details class="card collapsible-card" style="padding:0;overflow:hidden;margin-bottom:20px;">
     <summary class="blob-header">
       <strong><span class="collapsible-caret">&#9656;</span>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
-      <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.MR.TargetBranch}} &rarr; {{.MR.SourceBranch}}</span>
+      <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.PR.TargetBranch}} &rarr; {{.PR.SourceBranch}}</span>
     </summary>
     <div style="overflow-x:auto;">
       <table>
@@ -181,10 +197,10 @@
     </div>
   {{end}}
   {{if .CanComment}}
-    <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/comment">
+    <form method="POST" action="{{.Repo.BasePath}}/-/prs/{{.PR.Number}}/comment">
       <div class="field">
-        <label for="mr-comment-body">Leave a comment</label>
-        <textarea id="mr-comment-body" name="body" rows="3" placeholder="Add a review note or comment (Markdown supported)..." required style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:0.9rem;"></textarea>
+        <label for="pr-comment-body">Leave a comment</label>
+        <textarea id="pr-comment-body" name="body" rows="3" placeholder="Add a review note or comment (Markdown supported)..." required style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:0.9rem;"></textarea>
       </div>
       <button type="submit" class="btn btn-primary">Comment</button>
     </form>
@@ -192,7 +208,7 @@
 </div>
 
 {{if .Files}}
-  <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-comment-url="{{.CommentURL}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}" data-scope-key="mr:{{.Repo.OCIRepo}}:{{.MR.Number}}">
+  <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-comment-url="{{.CommentURL}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}" data-scope-key="pr:{{.Repo.OCIRepo}}:{{.PR.Number}}">
   <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
     Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
     (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /

@@ -112,7 +112,7 @@ func seedTestGitCommit(t *testing.T, store *gitpkg.Store, ociRepo, displayName, 
 	return commitHash
 }
 
-func TestGitCIPagesBadgesAndMRPreview(t *testing.T) {
+func TestGitCIPagesBadgesAndPRPreview(t *testing.T) {
 	backend, err := sqlite.New(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -138,25 +138,25 @@ func TestGitCIPagesBadgesAndMRPreview(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	// Seed an open MR from feat -> main.
-	mr, err := backend.CreateMergeRequest(t.Context(), storage.MergeRequest{
+	// Seed an open PR from feat -> main.
+	pr, err := backend.CreatePullRequest(t.Context(), storage.PullRequest{
 		Repo: ociRepo, Title: "Cool feature", Author: "alice",
 		SourceBranch: "feat", TargetBranch: "main",
-		State: storage.MRStateOpen, BaseSHA: mainCommit.String(), HeadSHA: featCommit.String(),
+		State: storage.PRStateOpen, BaseSHA: mainCommit.String(), HeadSHA: featCommit.String(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	h, err := ui.New(ui.Options{
-		Registry:      backend,
-		Catalog:       backend,
-		Manifests:     backend,
-		MergeRequests: backend,
-		CIStore:       backend,
-		CIManager:     mgr,
-		AllowManage:   true,
-		GitEnabled:    true,
+		Registry:     backend,
+		Catalog:      backend,
+		Manifests:    backend,
+		PullRequests: backend,
+		CIStore:      backend,
+		CIManager:    mgr,
+		AllowManage:  true,
+		GitEnabled:   true,
 		Status: ui.StatusInfo{
 			Storage:       "sqlite",
 			CIEnabled:     true,
@@ -188,7 +188,7 @@ func TestGitCIPagesBadgesAndMRPreview(t *testing.T) {
 		{"/git/acme/web/-/ci/1", "passed test"},
 		{"/git/acme/web", "CI: passed"},
 		{"/git/acme/web/-/commit/" + mainCommit.String(), "CI #1: passed"},
-		{"/git/acme/web/-/mrs/1", "Will release v0.1.0 on merge"},
+		{"/git/acme/web/-/prs/1", "Will release v0.1.0 on merge"},
 		{"/status", "Compose CI Runner"},
 	} {
 		rec := httptest.NewRecorder()
@@ -201,5 +201,5 @@ func TestGitCIPagesBadgesAndMRPreview(t *testing.T) {
 			t.Errorf("GET %s body missing %q", tc.path, tc.want)
 		}
 	}
-	_ = mr
+	_ = pr
 }

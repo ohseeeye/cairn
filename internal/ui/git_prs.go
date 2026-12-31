@@ -16,7 +16,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 )
 
-type gitMRRow struct {
+type gitPRRow struct {
 	Number       int
 	Title        string
 	Author       string
@@ -27,17 +27,17 @@ type gitMRRow struct {
 	URL          string
 }
 
-type gitMRListPageData struct {
+type gitPRListPageData struct {
 	basePageData
 	Repo        gitRepoHeader
 	StateFilter string
 	OpenCount   int
 	MergedCount int
 	ClosedCount int
-	Items       []gitMRRow
+	Items       []gitPRRow
 }
 
-type gitMRNewPageData struct {
+type gitPRNewPageData struct {
 	basePageData
 	Repo         gitRepoHeader
 	Branches     []string
@@ -48,7 +48,7 @@ type gitMRNewPageData struct {
 	Error        string
 }
 
-type gitMRCommentView struct {
+type gitPRCommentView struct {
 	Author    string
 	CreatedAt string
 	BodyHTML  template.HTML
@@ -57,7 +57,7 @@ type gitMRCommentView struct {
 	Side      string
 }
 
-type gitMRCIJobView struct {
+type gitPRCIJobView struct {
 	Name        string
 	Status      string
 	StatusClass string
@@ -66,10 +66,10 @@ type gitMRCIJobView struct {
 	URL         string
 }
 
-type gitMRDetailPageData struct {
+type gitPRDetailPageData struct {
 	basePageData
 	Repo                gitRepoHeader
-	MR                  storage.MergeRequest
+	PR                  storage.PullRequest
 	LiveHeadSHA         string
 	RequireSignedPushes bool
 	DescriptionHTML     template.HTML
@@ -83,7 +83,7 @@ type gitMRDetailPageData struct {
 	SourceMissing       bool
 	TargetMissing       bool
 	CanComment          bool
-	Comments            []gitMRCommentView
+	Comments            []gitPRCommentView
 	Commits             []gitCommitSummary
 	CommitsTrimmed      bool
 	Files               []gitDiffFile
@@ -93,14 +93,14 @@ type gitMRDetailPageData struct {
 	CIRun               *storage.CIRun
 	CIClass             string
 	CIRunURL            string
-	CIJobs              []gitMRCIJobView
+	CIJobs              []gitPRCIJobView
 	ReleasePreviewTag   string
 	DiffDataURL         string
 	DiffFileURL         string
 	CommentURL          string
 }
 
-func (h *handler) handleGitMRGet(
+func (h *handler) handleGitPRGet(
 	w http.ResponseWriter,
 	r *http.Request,
 	p auth.Principal,
@@ -108,16 +108,16 @@ func (h *handler) handleGitMRGet(
 	objStore *gitpkg.ObjectStore,
 	ociRepo, displayName, baseURL, sub string,
 ) {
-	if h.opts.MergeRequests == nil {
+	if h.opts.PullRequests == nil {
 		http.NotFound(w, r)
 		return
 	}
 	sub = strings.Trim(sub, "/")
-	switch {
-	case sub == "":
-		h.renderGitMRList(w, r, p, st, ociRepo, displayName, baseURL)
-	case sub == "new":
-		h.renderGitMRNew(w, r, p, st, ociRepo, displayName, baseURL, http.StatusOK,
+	switch sub {
+	case "":
+		h.renderGitPRList(w, r, p, st, ociRepo, displayName, baseURL)
+	case "new":
+		h.renderGitPRNew(w, r, p, st, ociRepo, displayName, baseURL, http.StatusOK,
 			strings.TrimSpace(r.URL.Query().Get("source")),
 			strings.TrimSpace(r.URL.Query().Get("target")),
 			strings.TrimSpace(r.URL.Query().Get("title")),
@@ -128,17 +128,17 @@ func (h *handler) handleGitMRGet(
 			http.NotFound(w, r)
 			return
 		}
-		h.renderGitMRDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, num)
+		h.renderGitPRDetail(w, r, p, st, objStore, ociRepo, displayName, baseURL, num)
 	}
 }
 
-func (h *handler) handleGitMRPost(
+func (h *handler) handleGitPRPost(
 	w http.ResponseWriter,
 	r *http.Request,
 	p auth.Principal,
 	ociRepo, displayName, sub string,
 ) {
-	if h.opts.MergeRequests == nil {
+	if h.opts.PullRequests == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -150,7 +150,7 @@ func (h *handler) handleGitMRPost(
 	}
 	sub = strings.Trim(sub, "/")
 	if sub == "new" {
-		h.handleGitMRCreateSubmit(w, r, p, ociRepo, displayName)
+		h.handleGitPRCreateSubmit(w, r, p, ociRepo, displayName)
 		return
 	}
 
@@ -166,69 +166,71 @@ func (h *handler) handleGitMRPost(
 	}
 
 	switch op {
+	case "edit":
+		h.handleGitPREditSubmit(w, r, p, ociRepo, displayName, num)
 	case "comment":
-		h.handleGitMRCommentSubmit(w, r, p, ociRepo, displayName, num)
+		h.handleGitPRCommentSubmit(w, r, p, ociRepo, displayName, num)
 	case "merge":
-		h.handleGitMRMergeSubmit(w, r, p, ociRepo, displayName, num)
+		h.handleGitPRMergeSubmit(w, r, p, ociRepo, displayName, num)
 	case "close":
-		h.handleGitMRStateChange(w, r, p, ociRepo, displayName, num, storage.MRStateClosed)
+		h.handleGitPRStateChange(w, r, p, ociRepo, displayName, num, storage.PRStateClosed)
 	case "reopen":
-		h.handleGitMRStateChange(w, r, p, ociRepo, displayName, num, storage.MRStateOpen)
+		h.handleGitPRStateChange(w, r, p, ociRepo, displayName, num, storage.PRStateOpen)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (h *handler) renderGitMRList(
+func (h *handler) renderGitPRList(
 	w http.ResponseWriter,
 	r *http.Request,
 	p auth.Principal,
 	st *gitpkg.RepoState,
 	ociRepo, displayName, baseURL string,
 ) {
-	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "mrs")
-	all, err := h.opts.MergeRequests.ListMergeRequests(r.Context(), ociRepo, "")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "prs")
+	all, err := h.opts.PullRequests.ListPullRequests(r.Context(), ociRepo, "")
 	if err != nil {
-		http.Error(w, "failed to list merge requests", http.StatusInternalServerError)
+		http.Error(w, "failed to list pull requests", http.StatusInternalServerError)
 		return
 	}
 
 	stateFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
 	switch stateFilter {
-	case storage.MRStateOpen, storage.MRStateMerged, storage.MRStateClosed, "all":
+	case storage.PRStateOpen, storage.PRStateMerged, storage.PRStateClosed, "all":
 	default:
-		stateFilter = storage.MRStateOpen
+		stateFilter = storage.PRStateOpen
 	}
 
 	var openCount, mergedCount, closedCount int
-	var rows []gitMRRow
-	for _, mr := range all {
-		switch mr.State {
-		case storage.MRStateOpen:
+	var rows []gitPRRow
+	for _, pr := range all {
+		switch pr.State {
+		case storage.PRStateOpen:
 			openCount++
-		case storage.MRStateMerged:
+		case storage.PRStateMerged:
 			mergedCount++
-		case storage.MRStateClosed:
+		case storage.PRStateClosed:
 			closedCount++
 		}
-		if stateFilter != "all" && mr.State != stateFilter {
+		if stateFilter != "all" && pr.State != stateFilter {
 			continue
 		}
-		rows = append(rows, gitMRRow{
-			Number:       mr.Number,
-			Title:        mr.Title,
-			Author:       mr.Author,
-			SourceBranch: mr.SourceBranch,
-			TargetBranch: mr.TargetBranch,
-			State:        mr.State,
-			CreatedAt:    mr.CreatedAt.UTC().Format("2006-01-02"),
-			URL:          fmt.Sprintf("%s/-/mrs/%d", header.BasePath, mr.Number),
+		rows = append(rows, gitPRRow{
+			Number:       pr.Number,
+			Title:        pr.Title,
+			Author:       pr.Author,
+			SourceBranch: pr.SourceBranch,
+			TargetBranch: pr.TargetBranch,
+			State:        pr.State,
+			CreatedAt:    pr.CreatedAt.UTC().Format("2006-01-02"),
+			URL:          fmt.Sprintf("%s/-/prs/%d", header.BasePath, pr.Number),
 		})
 	}
-	header.OpenMRCount = openCount
+	header.OpenPRCount = openCount
 
-	data := gitMRListPageData{
-		basePageData: h.baseData(r, p, "Merge Requests · "+displayName, "catalog"),
+	data := gitPRListPageData{
+		basePageData: h.baseData(r, p, "Pull Requests · "+displayName, "catalog"),
 		Repo:         header,
 		StateFilter:  stateFilter,
 		OpenCount:    openCount,
@@ -236,7 +238,7 @@ func (h *handler) renderGitMRList(
 		ClosedCount:  closedCount,
 		Items:        rows,
 	}
-	renderTemplate(w, r, gitMRListTmpl, data)
+	renderTemplate(w, r, gitPRListTmpl, data)
 }
 
 func sortedBranchNames(st *gitpkg.RepoState) []string {
@@ -249,7 +251,7 @@ func sortedBranchNames(st *gitpkg.RepoState) []string {
 	return branches
 }
 
-func (h *handler) renderGitMRNew(
+func (h *handler) renderGitPRNew(
 	w http.ResponseWriter,
 	r *http.Request,
 	p auth.Principal,
@@ -258,7 +260,7 @@ func (h *handler) renderGitMRNew(
 	status int,
 	sourceBranch, targetBranch, title, desc, errMsg string,
 ) {
-	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "mrs")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "prs")
 	if !header.CanPush {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -278,8 +280,8 @@ func (h *handler) renderGitMRNew(
 	if title == "" && sourceBranch != "" && sourceBranch != targetBranch {
 		title = fmt.Sprintf("Merge %s into %s", sourceBranch, targetBranch)
 	}
-	data := gitMRNewPageData{
-		basePageData: h.baseData(r, p, "New Merge Request · "+displayName, "catalog"),
+	data := gitPRNewPageData{
+		basePageData: h.baseData(r, p, "New Pull Request · "+displayName, "catalog"),
 		Repo:         header,
 		Branches:     branches,
 		SourceBranch: sourceBranch,
@@ -288,10 +290,10 @@ func (h *handler) renderGitMRNew(
 		Description:  desc,
 		Error:        errMsg,
 	}
-	renderTemplateStatus(w, r, status, gitMRNewTmpl, data)
+	renderTemplateStatus(w, r, status, gitPRNewTmpl, data)
 }
 
-func (h *handler) renderGitMRDetail(
+func (h *handler) renderGitPRDetail(
 	w http.ResponseWriter,
 	r *http.Request,
 	p auth.Principal,
@@ -300,33 +302,33 @@ func (h *handler) renderGitMRDetail(
 	ociRepo, displayName, baseURL string,
 	number int,
 ) {
-	mr, err := h.opts.MergeRequests.GetMergeRequest(r.Context(), ociRepo, number)
+	pr, err := h.opts.PullRequests.GetPullRequest(r.Context(), ociRepo, number)
 	if err != nil {
-		if errors.Is(err, storage.ErrMergeRequestNotFound) {
+		if errors.Is(err, storage.ErrPullRequestNotFound) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, "failed to load merge request", http.StatusInternalServerError)
+		http.Error(w, "failed to load pull request", http.StatusInternalServerError)
 		return
 	}
 
-	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "mrs")
+	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "prs")
 
 	var descHTML template.HTML
 	var hasMermaid bool
-	if strings.TrimSpace(mr.Description) != "" {
-		if res, err := renderMarkdown([]byte(mr.Description), "", "", ""); err == nil {
+	if strings.TrimSpace(pr.Description) != "" {
+		if res, err := renderMarkdown([]byte(pr.Description), "", "", ""); err == nil {
 			descHTML = res.HTML
 			hasMermaid = res.HasMermaid
 		}
 	}
 
-	rawComments, err := h.opts.MergeRequests.ListMRComments(r.Context(), ociRepo, number)
+	rawComments, err := h.opts.PullRequests.ListPRComments(r.Context(), ociRepo, number)
 	if err != nil {
 		http.Error(w, "failed to load comments", http.StatusInternalServerError)
 		return
 	}
-	comments := make([]gitMRCommentView, 0, len(rawComments))
+	comments := make([]gitPRCommentView, 0, len(rawComments))
 	for _, c := range rawComments {
 		var bodyHTML template.HTML
 		if res, err := renderMarkdown([]byte(c.Body), "", "", ""); err == nil {
@@ -335,7 +337,7 @@ func (h *handler) renderGitMRDetail(
 				hasMermaid = true
 			}
 		}
-		comments = append(comments, gitMRCommentView{
+		comments = append(comments, gitPRCommentView{
 			Author:    c.Author,
 			CreatedAt: c.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
 			BodyHTML:  bodyHTML,
@@ -345,19 +347,19 @@ func (h *handler) renderGitMRDetail(
 		})
 	}
 
-	// Resolve live base/head commits for open MRs (falling back to snapshotted
-	// SHAs for merged/closed MRs whose source branch may have been deleted).
-	baseSHA := mr.BaseSHA
-	headSHA := mr.HeadSHA
+	// Resolve live base/head commits for open PRs (falling back to snapshotted
+	// SHAs for merged/closed PRs whose source branch may have been deleted).
+	baseSHA := pr.BaseSHA
+	headSHA := pr.HeadSHA
 	var (
 		mergeCheck    *gitpkg.MergeCheck
 		mergeCheckErr string
 		sourceMissing bool
 		targetMissing bool
 	)
-	if mr.State == storage.MRStateOpen {
-		liveTarget := st.Refs["refs/heads/"+mr.TargetBranch]
-		liveSource := st.Refs["refs/heads/"+mr.SourceBranch]
+	if pr.State == storage.PRStateOpen {
+		liveTarget := st.Refs["refs/heads/"+pr.TargetBranch]
+		liveSource := st.Refs["refs/heads/"+pr.SourceBranch]
 		if liveTarget == "" {
 			targetMissing = true
 		} else {
@@ -370,7 +372,7 @@ func (h *handler) renderGitMRDetail(
 		}
 		if !sourceMissing && !targetMissing {
 			store := gitpkg.NewStore(h.scopedReg)
-			if chk, err := store.CheckMergeability(r.Context(), ociRepo, mr.SourceBranch, mr.TargetBranch); err == nil {
+			if chk, err := store.CheckMergeability(r.Context(), ociRepo, pr.SourceBranch, pr.TargetBranch); err == nil {
 				mergeCheck = &chk
 			} else {
 				mergeCheckErr = err.Error()
@@ -403,14 +405,14 @@ func (h *handler) renderGitMRDetail(
 		}
 	}
 
-	base := h.baseData(r, p, fmt.Sprintf("!%d %s · %s", mr.Number, mr.Title, displayName), "catalog")
+	base := h.baseData(r, p, fmt.Sprintf("#%d %s · %s", pr.Number, pr.Title, displayName), "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
 	base.HasDiffs = len(files) > 0
 
 	var ciRun *storage.CIRun
 	var ciClass, ciRunURL, releasePreview string
-	var ciJobs []gitMRCIJobView
+	var ciJobs []gitPRCIJobView
 	if h.opts.CIStore != nil && headSHA != "" {
 		if run, err := h.opts.CIStore.LatestCIRunForCommit(r.Context(), ociRepo, headSHA); err == nil && run != nil {
 			ciRun = run
@@ -418,7 +420,7 @@ func (h *handler) renderGitMRDetail(
 			ciRunURL = fmt.Sprintf("%s/-/ci/%d", header.BasePath, run.Number)
 			if _, jobs, err := h.opts.CIStore.GetCIRun(r.Context(), ociRepo, run.Number); err == nil {
 				for _, j := range jobs {
-					ciJobs = append(ciJobs, gitMRCIJobView{
+					ciJobs = append(ciJobs, gitPRCIJobView{
 						Name:        j.Name,
 						Status:      j.Status,
 						StatusClass: ciStatusBadgeClass(j.Status),
@@ -430,20 +432,20 @@ func (h *handler) renderGitMRDetail(
 			}
 		}
 	}
-	if mr.State == storage.MRStateOpen && h.opts.CIManager != nil && !sourceMissing && !targetMissing {
-		if tag, ok := h.opts.CIManager.PreviewMRReleaseTag(r.Context(), ociRepo, mr.TargetBranch, mr.SourceBranch); ok {
+	if pr.State == storage.PRStateOpen && h.opts.CIManager != nil && !sourceMissing && !targetMissing {
+		if tag, ok := h.opts.CIManager.PreviewPRReleaseTag(r.Context(), ociRepo, pr.TargetBranch, pr.SourceBranch); ok {
 			releasePreview = tag
 		}
 	}
 
-	data := gitMRDetailPageData{
+	data := gitPRDetailPageData{
 		basePageData:        base,
 		Repo:                header,
-		MR:                  *mr,
+		PR:                  *pr,
 		LiveHeadSHA:         headSHA,
 		RequireSignedPushes: h.opts.Status.RequireSignedPushes,
 		DescriptionHTML:     descHTML,
-		CreatedAtLabel:      mr.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
+		CreatedAtLabel:      pr.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
 		MergeCheck:          mergeCheck,
 		MergeCheckErr:       mergeCheckErr,
 		SourceMissing:       sourceMissing,
@@ -461,35 +463,35 @@ func (h *handler) renderGitMRDetail(
 		CIRunURL:            ciRunURL,
 		CIJobs:              ciJobs,
 		ReleasePreviewTag:   releasePreview,
-		DiffDataURL:         fmt.Sprintf("%s/-/diff-data?mr=%d", header.BasePath, mr.Number),
+		DiffDataURL:         fmt.Sprintf("%s/-/diff-data?pr=%d", header.BasePath, pr.Number),
 		DiffFileURL:         header.BasePath + "/-/diff-file",
-		CommentURL:          fmt.Sprintf("%s/-/mrs/%d/comment", header.BasePath, mr.Number),
+		CommentURL:          fmt.Sprintf("%s/-/prs/%d/comment", header.BasePath, pr.Number),
 	}
-	if mr.MergedAt != nil {
-		data.MergedAtLabel = mr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
+	if pr.MergedAt != nil {
+		data.MergedAtLabel = pr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
 	}
-	if mr.ClosedAt != nil {
-		data.ClosedAtLabel = mr.ClosedAt.UTC().Format("2006-01-02 15:04 UTC")
+	if pr.ClosedAt != nil {
+		data.ClosedAtLabel = pr.ClosedAt.UTC().Format("2006-01-02 15:04 UTC")
 	}
-	if len(mr.MergeSHA) >= 8 {
-		data.ShortMergeSHA = mr.MergeSHA[:8]
-		data.MergeCommitURL = header.BasePath + "/-/commit/" + mr.MergeSHA
+	if len(pr.MergeSHA) >= 8 {
+		data.ShortMergeSHA = pr.MergeSHA[:8]
+		data.MergeCommitURL = header.BasePath + "/-/commit/" + pr.MergeSHA
 	}
-	renderTemplate(w, r, gitMRDetailTmpl, data)
+	renderTemplate(w, r, gitPRDetailTmpl, data)
 }
 
-func (h *handler) openMRCount(ctx *http.Request, ociRepo string) int {
-	if h.opts.MergeRequests == nil {
+func (h *handler) openPRCount(ctx *http.Request, ociRepo string) int {
+	if h.opts.PullRequests == nil {
 		return 0
 	}
-	open, err := h.opts.MergeRequests.ListMergeRequests(ctx.Context(), ociRepo, storage.MRStateOpen)
+	open, err := h.opts.PullRequests.ListPullRequests(ctx.Context(), ociRepo, storage.PRStateOpen)
 	if err != nil {
 		return 0
 	}
 	return len(open)
 }
 
-func mrCreateURL(basePath, sourceBranch, targetBranch string) string {
+func prCreateURL(basePath, sourceBranch, targetBranch string) string {
 	v := url.Values{}
 	if sourceBranch != "" {
 		v.Set("source", sourceBranch)
@@ -497,5 +499,5 @@ func mrCreateURL(basePath, sourceBranch, targetBranch string) string {
 	if targetBranch != "" {
 		v.Set("target", targetBranch)
 	}
-	return basePath + "/-/mrs/new?" + v.Encode()
+	return basePath + "/-/prs/new?" + v.Encode()
 }

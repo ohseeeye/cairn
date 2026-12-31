@@ -14,8 +14,26 @@
   --code-text: #e2e8f0;
   --radius: 10px;
 }
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-2: #1e293b;
+  --border: #1f2937;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.15);
+  --gold: #fbbf24;
+  --danger: #f87171;
+  --code-bg: #020617;
+  --code-text: #e2e8f0;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #0b1120;
     --surface: #111827;
     --surface-2: #1e293b;
@@ -71,10 +89,31 @@ a:hover { text-decoration: underline; }
   margin-left: auto; min-width: 0; flex: 0 1 auto;
 }
 .user-pill {
-  padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
+  display: inline-flex; align-items: center;
+  padding: 5px 11px; border-radius: 999px; background: var(--surface-2);
   border: 1px solid var(--border); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.8rem;
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-decoration: none;
 }
+.user-pill:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.user-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.theme-toggle {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+  cursor: pointer; flex: 0 0 auto;
+}
+.theme-toggle:hover { color: var(--text); background: var(--surface-2); border-color: var(--accent); }
+.theme-seg {
+  display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  background: var(--surface-2);
+}
+.theme-seg-btn {
+  border: 0; background: transparent; color: var(--muted);
+  padding: 6px 13px; font-size: 0.84rem; font-weight: 500; cursor: pointer;
+}
+.theme-seg-btn:hover { color: var(--text); }
+.theme-seg-btn.active { background: var(--accent); color: #ffffff; }
 @media (max-width: 720px) {
   .topbar-inner { padding: 10px 16px; gap: 8px 12px; flex-wrap: wrap; }
   .nav { order: 3; flex: 1 0 100%; border-top: 1px solid var(--border); padding-top: 6px; margin-top: 2px; }
@@ -142,20 +181,33 @@ main.wide { max-width: 1520px; }
 .badge-pub    { background: rgba(22,163,74,0.16); color: #15803d; text-transform: none; }
 .badge-cache  { background: rgba(14,165,233,0.14); color: var(--accent); text-transform: none; font-family: ui-monospace, monospace; }
 .badge-mirror { background: rgba(124,58,237,0.14); color: #6d28d9; text-transform: none; font-family: ui-monospace, monospace; }
+:root[data-theme="dark"] .badge-pub    { color: #4ade80; }
+:root[data-theme="dark"] .badge-mirror { color: #c4b5fd; }
+:root[data-theme="dark"] .badge-git   { color: #fb923c; }
+:root[data-theme="dark"] .badge-go    { color: #38bdf8; }
+:root[data-theme="dark"] .badge-npm   { color: #f87171; }
+:root[data-theme="dark"] .badge-pypi  { color: #60a5fa; }
+:root[data-theme="dark"] .badge-cargo { color: #fbbf24; }
+:root[data-theme="dark"] .badge-nuget    { color: #818cf8; }
+:root[data-theme="dark"] .badge-composer { color: #a78bfa; }
+:root[data-theme="dark"] .badge-maven    { color: #2dd4bf; }
+:root[data-theme="dark"] .badge-rubygems { color: #f472b6; }
+:root[data-theme="dark"] .badge-generic  { color: #34d399; }
+:root[data-theme="dark"] .badge-apt      { color: #fb7185; }
 @media (prefers-color-scheme: dark) {
-  .badge-pub    { color: #4ade80; }
-  .badge-mirror { color: #c4b5fd; }
-  .badge-git   { color: #fb923c; }
-  .badge-go    { color: #38bdf8; }
-  .badge-npm   { color: #f87171; }
-  .badge-pypi  { color: #60a5fa; }
-  .badge-cargo { color: #fbbf24; }
-  .badge-nuget    { color: #818cf8; }
-  .badge-composer { color: #a78bfa; }
-  .badge-maven    { color: #2dd4bf; }
-  .badge-rubygems { color: #f472b6; }
-  .badge-generic  { color: #34d399; }
-  .badge-apt      { color: #fb7185; }
+  :root:not([data-theme="light"]) .badge-pub    { color: #4ade80; }
+  :root:not([data-theme="light"]) .badge-mirror { color: #c4b5fd; }
+  :root:not([data-theme="light"]) .badge-git   { color: #fb923c; }
+  :root:not([data-theme="light"]) .badge-go    { color: #38bdf8; }
+  :root:not([data-theme="light"]) .badge-npm   { color: #f87171; }
+  :root:not([data-theme="light"]) .badge-pypi  { color: #60a5fa; }
+  :root:not([data-theme="light"]) .badge-cargo { color: #fbbf24; }
+  :root:not([data-theme="light"]) .badge-nuget    { color: #818cf8; }
+  :root:not([data-theme="light"]) .badge-composer { color: #a78bfa; }
+  :root:not([data-theme="light"]) .badge-maven    { color: #2dd4bf; }
+  :root:not([data-theme="light"]) .badge-rubygems { color: #f472b6; }
+  :root:not([data-theme="light"]) .badge-generic  { color: #34d399; }
+  :root:not([data-theme="light"]) .badge-apt      { color: #fb7185; }
 }
 .repo-list { display: flex; flex-direction: column; gap: 10px; }
 .repo-row {

@@ -1,4 +1,4 @@
--- Schema version 7. Content lives in blobs/<algorithm>/<encoded digest>.
+-- Schema version 1. Content lives in blobs/<algorithm>/<encoded digest>.
 CREATE TABLE repository (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -105,7 +105,7 @@ CREATE TABLE user_keys (
     UNIQUE(kind, fingerprint)
 );
 CREATE INDEX user_keys_username ON user_keys(username, created_at DESC);
-CREATE TABLE merge_requests (
+CREATE TABLE pull_requests (
     repo TEXT NOT NULL,
     number INTEGER NOT NULL,
     title TEXT NOT NULL,
@@ -125,20 +125,20 @@ CREATE TABLE merge_requests (
     closed_at INTEGER,
     PRIMARY KEY (repo, number)
 );
-CREATE INDEX merge_requests_repo_state ON merge_requests(repo, state, number DESC);
-CREATE TABLE mr_comments (
+CREATE INDEX pull_requests_repo_state ON pull_requests(repo, state, number DESC);
+CREATE TABLE pr_comments (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
-    mr_number INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
     author TEXT NOT NULL,
     body TEXT NOT NULL,
     file_path TEXT NOT NULL DEFAULT '',
     line INTEGER NOT NULL DEFAULT 0,
     side TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
+    FOREIGN KEY (repo, pr_number) REFERENCES pull_requests(repo, number) ON DELETE CASCADE
 );
-CREATE INDEX mr_comments_mr ON mr_comments(repo, mr_number, created_at ASC);
+CREATE INDEX pr_comments_pr ON pr_comments(repo, pr_number, created_at ASC);
 CREATE TABLE ci_runs (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -147,7 +147,7 @@ CREATE TABLE ci_runs (
     ref TEXT NOT NULL,
     ref_name TEXT NOT NULL,
     target_branch TEXT NOT NULL DEFAULT '',
-    mr_number INTEGER NOT NULL DEFAULT 0,
+    pr_number INTEGER NOT NULL DEFAULT 0,
     commit_sha TEXT NOT NULL,
     trigger_user TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
@@ -174,4 +174,4 @@ CREATE TABLE ci_jobs (
     PRIMARY KEY (repo, run_number, name),
     FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
 );
-PRAGMA user_version = 8;
+PRAGMA user_version = 1;

@@ -18,6 +18,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/config"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -328,11 +329,11 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 	}
 
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, st.ciRuns, nil, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.pullRequests, st.ciRuns, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}
-	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci", "/keys"} {
+	for _, p := range []string{"/", "/status", "/favicon.svg", "/_oci", "/profile"} {
 		rec := httptest.NewRecorder()
 		uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5000"+p, nil))
 		if rec.Code != http.StatusOK {
@@ -428,7 +429,7 @@ func TestCatchAllOCIUpstreamDoesNotHijackHostedPackagesGitOrUI(t *testing.T) {
 
 	// 3. UI Git repo creation wired to st.hosted must succeed without hitting the OCI upstream.
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, st.ciRuns, nil, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.pullRequests, st.ciRuns, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}
@@ -460,5 +461,35 @@ func TestCatchAllOCIUpstreamDoesNotHijackHostedPackagesGitOrUI(t *testing.T) {
 		if storage.IsStagingRepo(summary.Name) {
 			t.Fatalf("st.catalog.Catalog leaked staging repo %q", summary.Name)
 		}
+	}
+}
+
+func TestVersionAndBackupSubcommands(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"version"}, nil, &stdout, &stderr); err != nil {
+		t.Fatalf("run(version): %v", err)
+	}
+	if !strings.HasPrefix(stdout.String(), "cairn ") {
+		t.Fatalf("version stdout = %q; want prefix 'cairn '", stdout.String())
+	}
+
+	dataDir := t.TempDir()
+	reg, err := sqlite.New(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	outDir := filepath.Join(t.TempDir(), "backup-out")
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"backup", "-data", dataDir, "-out", outDir}, nil, &stdout, &stderr); err != nil {
+		t.Fatalf("run(backup): %v (stderr=%q)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "backup complete:") {
+		t.Fatalf("backup stdout = %q; want backup complete", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "metadata.db")); err != nil {
+		t.Fatalf("backup missing metadata.db: %v", err)
 	}
 }

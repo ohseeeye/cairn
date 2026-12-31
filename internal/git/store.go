@@ -1057,7 +1057,7 @@ func (s *Store) compactToL1(ctx context.Context, ociRepo string, st *RepoState, 
 	}
 
 	deltaStore := s.OpenObjectStore(ctx, ociRepo, deltaPacks)
-	defer deltaStore.Close()
+	defer func() { _ = deltaStore.Close() }()
 
 	// Collect unique object hashes from L0+L1 not already stored in L2.
 	// Only reads .idx metadata in memory — L2's packfile bytes are never fetched.
@@ -1156,7 +1156,7 @@ func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) 
 	}
 
 	objStore := s.OpenObjectStore(ctx, ociRepo, oldPacks)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	wants := make([]plumbing.Hash, 0, len(st.Refs))
 	for _, oidHex := range st.Refs {
@@ -1210,7 +1210,7 @@ func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) 
 			if len(curOIDs) > 0 {
 				checkStore := s.OpenObjectStore(ctx, ociRepo, nextPacks)
 				verifyErr := verifyConnectivity(checkStore, nil, curOIDs)
-				checkStore.Close()
+				_ = checkStore.Close()
 				if verifyErr != nil {
 					return errCompactionStale
 				}

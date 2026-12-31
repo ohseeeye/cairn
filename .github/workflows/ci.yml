@@ -38,6 +38,10 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
       - run: CGO_ENABLED=0 go build -o /dev/null .
 
   e2e:

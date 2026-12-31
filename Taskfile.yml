@@ -23,6 +23,7 @@ tasks:
           exit 1
         fi
       - go vet ./...
+      - golangci-lint run ./...
       - CGO_ENABLED=0 go build -o /dev/null .
 
   fmt:

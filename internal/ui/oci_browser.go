@@ -339,8 +339,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		internalTags  []ociTagRow
 		artifactTypes []string
 		totalUserTags int
-		page          = 1
-		totalPages    = 1
+		page          int
+		totalPages    int
 		showingStart  int
 		showingEnd    int
 	)

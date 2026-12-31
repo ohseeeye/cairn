@@ -7,7 +7,12 @@ COPY assets ./assets
 COPY internal ./internal
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /cairn .
+ARG VERSION=dev
+ARG COMMIT=
+ARG BUILD_DATE=
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+    -o /cairn .
 RUN mkdir -p /runtime/data /runtime/tmp && chown 65532:65532 /runtime/data && chmod 1777 /runtime/tmp
 
 FROM alpine:3.21 AS ci

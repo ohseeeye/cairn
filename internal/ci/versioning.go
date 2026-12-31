@@ -2,7 +2,6 @@ package ci
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -193,9 +192,9 @@ func ComputeNextVersion(ctx context.Context, store *git.Store, ociRepo, headOID 
 	return computeNextVersion(ctx, store, ociRepo, "", headOID, cfg)
 }
 
-// PreviewMRVersion estimates the SemVer tag that merging headOID into targetOID
+// PreviewPRVersion estimates the SemVer tag that merging headOID into targetOID
 // will release when `x-cairn.versioning: auto` is enabled.
-func PreviewMRVersion(ctx context.Context, store *git.Store, ociRepo, targetOID, headOID string, cfg VersioningConfig) (*VersionDecision, error) {
+func PreviewPRVersion(ctx context.Context, store *git.Store, ociRepo, targetOID, headOID string, cfg VersioningConfig) (*VersionDecision, error) {
 	return computeNextVersion(ctx, store, ociRepo, targetOID, headOID, cfg)
 }
 
@@ -208,7 +207,7 @@ func computeNextVersion(ctx context.Context, store *git.Store, ociRepo, extraTag
 		return nil, git.ErrRepoNotFound
 	}
 	objStore := store.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	prefix := cfg.EffectivePrefix()
 
@@ -534,6 +533,3 @@ func sanitizeOCITag(s string) string {
 	}
 	return out
 }
-
-// errSkipRelease is used internally when auto-versioning skips a release.
-var errSkipRelease = errors.New("release skipped by commit message directive")

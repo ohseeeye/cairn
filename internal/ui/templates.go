@@ -22,7 +22,6 @@ type basePageData struct {
 	AuthEnabled bool
 	SignedIn    bool
 	CanSignOut  bool
-	ShowKeysNav bool
 	Principal   string
 	BaseURL     string
 	ChromaCSS   template.CSS
@@ -91,7 +90,7 @@ var (
 	pkgFilesTmpl      = mustParsePage("pkg_files", "package_files.html")
 	statusTmpl        = mustParsePage("status", "status.html")
 	loginTmpl         = mustParsePage("login", "login.html")
-	keysTmpl          = mustParsePage("keys", "keys.html")
+	profileTmpl       = mustParsePage("profile", "profile.html")
 	newRepoTmpl       = mustParsePage("new_repo", "new_repo.html")
 	pkgSettingsTmpl   = mustParsePage("pkg_settings", "pkg_settings.html", "repo_settings_cards.html")
 	ociSettingsTmpl   = mustParsePage("oci_settings", "oci_settings.html", "repo_settings_cards.html")
@@ -106,9 +105,9 @@ var (
 	gitNewRepoTmpl      = mustParsePage("git_new_repo", "git/new_repo.html")
 	gitCIListTmpl       = mustParsePage("git_ci_list", "git/header.html", "git/ci_list.html")
 	gitCIDetailTmpl     = mustParsePage("git_ci_detail", "git/header.html", "git/ci_detail.html")
-	gitMRListTmpl       = mustParsePage("git_mr_list", "git/header.html", "git/mr_list.html")
-	gitMRNewTmpl        = mustParsePage("git_mr_new", "git/header.html", "git/mr_new.html")
-	gitMRDetailTmpl     = mustParsePage("git_mr_detail", "git/header.html", "git/mr_detail.html")
+	gitPRListTmpl       = mustParsePage("git_pr_list", "git/header.html", "git/pr_list.html")
+	gitPRNewTmpl        = mustParsePage("git_pr_new", "git/header.html", "git/pr_new.html")
+	gitPRDetailTmpl     = mustParsePage("git_pr_detail", "git/header.html", "git/pr_detail.html")
 
 	ociReposTmpl    = mustParsePage("oci_repos", "oci/repos.html")
 	ociTagsTmpl     = mustParsePage("oci_tags", "oci/tags.html")

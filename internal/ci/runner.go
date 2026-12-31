@@ -46,7 +46,14 @@ type Manager struct {
 	wg         sync.WaitGroup
 
 	activeMu sync.Mutex
-	active   map[string]context.CancelFunc // key: repo + "\x00" + number
+	active   map[string]activeRun // key: repo + "\x00" + number
+}
+
+type activeRun struct {
+	repo   string
+	ref    string
+	event  string
+	cancel context.CancelFunc
 }
 
 // NewManager creates a CI pipeline manager.
@@ -74,7 +81,32 @@ func NewManager(opts ManagerOptions) *Manager {
 		sem:        make(chan struct{}, conc),
 		baseCtx:    ctx,
 		baseCancel: cancel,
-		active:     make(map[string]context.CancelFunc),
+		active:     make(map[string]activeRun),
+	}
+}
+
+// Reconcile marks any queued/running CI runs left behind by a previous process
+// as failed and cleans up any orphaned CI containers, networks, or volumes.
+func (m *Manager) Reconcile(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	if m.store != nil {
+		if n, err := m.store.FailIncompleteCIRuns(ctx, "interrupted by server restart"); err != nil {
+			m.logger.Warn("ci: failed to reconcile incomplete runs on startup", "error", err)
+		} else if n > 0 {
+			m.logger.Info("ci: marked interrupted runs as failed on startup", "count", n)
+		}
+	}
+	type orphanCleaner interface {
+		CleanupOrphans(context.Context) error
+	}
+	if cleaner, ok := m.exec.(orphanCleaner); ok {
+		cleanCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := cleaner.CleanupOrphans(cleanCtx); err != nil {
+			m.logger.Warn("ci: orphan container cleanup failed", "error", err)
+		}
 	}
 }
 
@@ -114,7 +146,7 @@ func LoadComposeFromCommit(ctx context.Context, gitStore *git.Store, ociRepo, co
 		return nil, "", nil
 	}
 	objStore := gitStore.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	commit, err := object.GetCommit(objStore, plumbing.NewHash(commitSHA))
 	if err != nil {
@@ -170,20 +202,20 @@ func (m *Manager) TriggerPush(ctx context.Context, ociRepo, displayName, fullRef
 	})
 }
 
-// TriggerMR enqueues a CI pipeline for a Merge Request (publish jobs and
+// TriggerPR enqueues a CI pipeline for a Pull Request (publish jobs and
 // ephemeral push tokens are strictly blocked).
-func (m *Manager) TriggerMR(ctx context.Context, ociRepo, displayName string, mrNumber int, sourceBranch, targetBranch, commitSHA, triggerUser string) (*storage.CIRun, error) {
+func (m *Manager) TriggerPR(ctx context.Context, ociRepo, displayName string, prNumber int, sourceBranch, targetBranch, commitSHA, triggerUser string) (*storage.CIRun, error) {
 	if m == nil || m.store == nil || m.gitStore == nil {
 		return nil, nil
 	}
 	return m.enqueue(ctx, triggerRequest{
 		OCIRepo:      ociRepo,
 		DisplayName:  displayName,
-		Event:        storage.CIEventMR,
+		Event:        storage.CIEventPR,
 		Ref:          "refs/heads/" + strings.TrimPrefix(sourceBranch, "refs/heads/"),
 		RefName:      strings.TrimPrefix(sourceBranch, "refs/heads/"),
 		TargetBranch: strings.TrimPrefix(targetBranch, "refs/heads/"),
-		MRNumber:     mrNumber,
+		PRNumber:     prNumber,
 		CommitSHA:    commitSHA,
 		TriggerUser:  triggerUser,
 	})
@@ -236,17 +268,36 @@ func (m *Manager) CancelRun(ociRepo string, number int) bool {
 	}
 	key := activeRunKey(ociRepo, number)
 	m.activeMu.Lock()
-	cancel, ok := m.active[key]
+	entry, ok := m.active[key]
 	m.activeMu.Unlock()
-	if ok {
-		cancel()
+	if ok && entry.cancel != nil {
+		entry.cancel()
 	}
 	return ok
 }
 
-// PreviewMRReleaseTag returns the predicted SemVer tag that merging sourceBranch
+func (m *Manager) cancelSuperseded(ociRepo, fullRef string) {
+	if m == nil || fullRef == "" {
+		return
+	}
+	var toCancel []context.CancelFunc
+	m.activeMu.Lock()
+	for _, entry := range m.active {
+		if entry.repo == ociRepo && entry.ref == fullRef &&
+			(entry.event == storage.CIEventPush || entry.event == storage.CIEventPR) &&
+			entry.cancel != nil {
+			toCancel = append(toCancel, entry.cancel)
+		}
+	}
+	m.activeMu.Unlock()
+	for _, fn := range toCancel {
+		fn()
+	}
+}
+
+// PreviewPRReleaseTag returns the predicted SemVer tag that merging sourceBranch
 // into targetBranch will create if the repository enables `x-cairn.versioning: auto`.
-func (m *Manager) PreviewMRReleaseTag(ctx context.Context, ociRepo, targetBranch, sourceBranch string) (string, bool) {
+func (m *Manager) PreviewPRReleaseTag(ctx context.Context, ociRepo, targetBranch, sourceBranch string) (string, bool) {
 	if m == nil || m.gitStore == nil {
 		return "", false
 	}
@@ -277,7 +328,7 @@ func (m *Manager) PreviewMRReleaseTag(ctx context.Context, ociRepo, targetBranch
 	if strings.TrimPrefix(targetBranch, "refs/heads/") != autoBr {
 		return "", false
 	}
-	dec, err := PreviewMRVersion(ctx, m.gitStore, ociRepo, targetOID, sourceOID, cf.XCairn.Versioning)
+	dec, err := PreviewPRVersion(ctx, m.gitStore, ociRepo, targetOID, sourceOID, cf.XCairn.Versioning)
 	if err != nil || dec == nil || dec.Skip || dec.NextTag == "" {
 		return "", false
 	}
@@ -291,7 +342,7 @@ type triggerRequest struct {
 	Ref          string
 	RefName      string
 	TargetBranch string
-	MRNumber     int
+	PRNumber     int
 	CommitSHA    string
 	TriggerUser  string
 }
@@ -324,7 +375,7 @@ func (m *Manager) enqueue(ctx context.Context, tr triggerRequest) (*storage.CIRu
 			Ref:          tr.Ref,
 			RefName:      tr.RefName,
 			TargetBranch: tr.TargetBranch,
-			MRNumber:     tr.MRNumber,
+			PRNumber:     tr.PRNumber,
 			CommitSHA:    tr.CommitSHA,
 			TriggerUser:  tr.TriggerUser,
 			Status:       storage.CIStatusFailed,
@@ -375,7 +426,7 @@ func (m *Manager) enqueue(ctx context.Context, tr triggerRequest) (*storage.CIRu
 		Ref:          tr.Ref,
 		RefName:      tr.RefName,
 		TargetBranch: tr.TargetBranch,
-		MRNumber:     tr.MRNumber,
+		PRNumber:     tr.PRNumber,
 		CommitSHA:    tr.CommitSHA,
 		TriggerUser:  tr.TriggerUser,
 		Status:       storage.CIStatusQueued,
@@ -425,19 +476,32 @@ func (m *Manager) enqueue(ctx context.Context, tr triggerRequest) (*storage.CIRu
 		AutoVersion: autoVersion,
 	}
 
+	// Cancel any superseded in-progress push/PR runs for the same branch before
+	// starting the new run.
+	if tr.Event == storage.CIEventPush || tr.Event == storage.CIEventPR {
+		m.cancelSuperseded(tr.OCIRepo, tr.Ref)
+	}
+
+	runCtx, runCancel := context.WithCancel(m.baseCtx)
+	key := activeRunKey(created.Repo, created.Number)
+	m.activeMu.Lock()
+	m.active[key] = activeRun{
+		repo:   created.Repo,
+		ref:    created.Ref,
+		event:  created.Event,
+		cancel: runCancel,
+	}
+	m.activeMu.Unlock()
+
 	m.wg.Add(1)
-	go m.runAsync(req)
+	go m.runAsync(req, runCtx, runCancel)
 	return &created, nil
 }
 
-func (m *Manager) runAsync(req *PipelineRequest) {
+func (m *Manager) runAsync(req *PipelineRequest, runCtx context.Context, runCancel context.CancelFunc) {
 	defer m.wg.Done()
 
-	runCtx, runCancel := context.WithCancel(m.baseCtx)
 	key := activeRunKey(req.Run.Repo, req.Run.Number)
-	m.activeMu.Lock()
-	m.active[key] = runCancel
-	m.activeMu.Unlock()
 	defer func() {
 		runCancel()
 		m.activeMu.Lock()

@@ -20,7 +20,7 @@ type gitCIRunRow struct {
 	Event        string
 	RefName      string
 	TargetBranch string
-	MRNumber     int
+	PRNumber     int
 	ShortSHA     string
 	CommitURL    string
 	ReleaseTag   string
@@ -258,7 +258,7 @@ func (h *handler) renderGitCIList(
 				Event:        run.Event,
 				RefName:      run.RefName,
 				TargetBranch: run.TargetBranch,
-				MRNumber:     run.MRNumber,
+				PRNumber:     run.PRNumber,
 				ShortSHA:     shortSHA,
 				CommitURL:    header.BasePath + "/-/commit/" + run.CommitSHA,
 				ReleaseTag:   run.ReleaseTag,

@@ -43,7 +43,7 @@
             <td><span class="badge {{.StatusClass}}">{{.Status}}</span></td>
             <td>
               <span class="badge badge-tag">{{.Event}}</span>
-              {{if gt .MRNumber 0}}<a href="{{$.Repo.BasePath}}/-/mrs/{{.MRNumber}}" style="margin-left:4px;font-size:0.82rem;">!{{.MRNumber}}</a>{{end}}
+              {{if gt .PRNumber 0}}<a href="{{$.Repo.BasePath}}/-/prs/{{.PRNumber}}" style="margin-left:4px;font-size:0.82rem;">#{{.PRNumber}}</a>{{end}}
             </td>
             <td class="mono" style="font-size:0.84rem;">{{.RefName}}</td>
             <td class="mono" style="font-size:0.84rem;"><a href="{{.CommitURL}}">{{.ShortSHA}}</a></td>

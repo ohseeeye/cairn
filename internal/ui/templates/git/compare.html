@@ -16,7 +16,7 @@
     </select>
     <button type="submit" class="btn btn-primary">Compare</button>
     {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
-    {{if .CreateMRURL}}<a class="btn btn-primary" href="{{.CreateMRURL}}">Create Merge Request</a>{{end}}
+    {{if .CreatePRURL}}<a class="btn btn-primary" href="{{.CreatePRURL}}">Create Pull Request</a>{{end}}
     {{if .MergeBaseShort}}<span class="badge badge-tag mono" style="margin-left:auto;">merge-base {{.MergeBaseShort}}</span>{{end}}
   </form>
 </div>

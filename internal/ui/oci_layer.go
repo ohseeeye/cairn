@@ -196,8 +196,8 @@ func (h *handler) handleOCILayer(w http.ResponseWriter, r *http.Request, p auth.
 						data.ToggleURL = layerBase + "/" + escapePathSegments(subPath) + "?view=source"
 						if res, err := renderMarkdown(content, "", "", ""); err == nil {
 							data.MarkdownHTML = res.HTML
-							data.basePageData.HasMermaid = res.HasMermaid
-							data.basePageData.ChromaCSS = chromaThemeCSS()
+							data.HasMermaid = res.HasMermaid
+							data.ChromaCSS = chromaThemeCSS()
 						}
 					} else {
 						if data.IsMarkdown {
@@ -207,7 +207,7 @@ func (h *handler) handleOCILayer(w http.ResponseWriter, r *http.Request, p auth.
 						data.CodeHTML = codeHTML
 						data.LineCount = lineCount
 						data.LangName = lang
-						data.basePageData.ChromaCSS = chromaThemeCSS()
+						data.ChromaCSS = chromaThemeCSS()
 					}
 				}
 			}

@@ -69,6 +69,9 @@ func NewSSHServer(opts SSHOptions) (*SSHServer, error) {
 	if svc.KeyStore == nil {
 		svc.KeyStore = ks
 	}
+	if svc.ExternalURL == "" && opts.ExternalURL != "" {
+		svc.ExternalURL = strings.TrimRight(opts.ExternalURL, "/")
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -272,7 +275,7 @@ func (s *SSHServer) Serve(ctx context.Context, ln net.Listener, shutdownTimeout 
 }
 
 func (s *SSHServer) handleConn(ctx context.Context, rawConn net.Conn) {
-	defer rawConn.Close()
+	defer func() { _ = rawConn.Close() }()
 
 	// Unblock handshake and idle connections promptly when the server shuts down.
 	stopWatch := make(chan struct{})
@@ -291,7 +294,7 @@ func (s *SSHServer) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 	_ = rawConn.SetDeadline(time.Time{})
-	defer sshConn.Close()
+	defer func() { _ = sshConn.Close() }()
 
 	stopSSHWatch := make(chan struct{})
 	defer close(stopSSHWatch)
@@ -381,7 +384,7 @@ type sshExitStatusPayload struct {
 }
 
 func (s *SSHServer) handleSession(ctx context.Context, principal auth.Principal, ch ssh.Channel, reqs <-chan *ssh.Request) {
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 
 	var gitProtocol string
 	idleTimer := time.NewTimer(sshSessionExecTimeout)
@@ -549,9 +552,7 @@ func parseSSHGitCommand(cmd string) (service, rawRepo string, ok bool) {
 	}
 	// Strip an explicit "/git/" mount prefix when someone uses an ssh:// URL
 	// mirroring the HTTP path (e.g. ssh://git@host:2222/git/acme/app.git).
-	if strings.HasPrefix(rest, "/git/") {
-		rest = strings.TrimPrefix(rest, "/git/")
-	}
+	rest = strings.TrimPrefix(rest, "/git/")
 	rest = strings.TrimPrefix(rest, "/")
 	if rest == "" {
 		return "", "", false

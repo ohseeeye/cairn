@@ -17,7 +17,12 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 )
 
-func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string) {
+const (
+	maxPRTitleBytes = 256
+	maxPRBodyBytes  = 64 << 10 // 64 KiB
+)
+
+func (h *handler) handleGitPRCreateSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string) {
 	if !p.Can(ociRepo, auth.ActionPush) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -39,7 +44,7 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 	baseURL := packages.ExternalBaseURL(r, h.opts.ExternalURL)
 
 	renderErr := func(status int, msg string) {
-		h.renderGitMRNew(w, r, p, st, ociRepo, displayName, baseURL, status, sourceBranch, targetBranch, title, desc, msg)
+		h.renderGitPRNew(w, r, p, st, ociRepo, displayName, baseURL, status, sourceBranch, targetBranch, title, desc, msg)
 	}
 
 	if sourceBranch == "" || targetBranch == "" {
@@ -60,18 +65,14 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 		renderErr(http.StatusBadRequest, fmt.Sprintf("Target branch %q does not exist.", targetBranch))
 		return
 	}
-	const (
-		maxMRTitleBytes = 256
-		maxMRBodyBytes  = 64 << 10 // 64 KiB
-	)
 	if title == "" {
 		title = fmt.Sprintf("Merge %s into %s", sourceBranch, targetBranch)
 	}
-	if len(title) > maxMRTitleBytes {
-		renderErr(http.StatusBadRequest, fmt.Sprintf("Title must not exceed %d characters.", maxMRTitleBytes))
+	if len(title) > maxPRTitleBytes {
+		renderErr(http.StatusBadRequest, fmt.Sprintf("Title must not exceed %d characters.", maxPRTitleBytes))
 		return
 	}
-	if len(desc) > maxMRBodyBytes {
+	if len(desc) > maxPRBodyBytes {
 		renderErr(http.StatusBadRequest, "Description exceeds the 64 KiB limit.")
 		return
 	}
@@ -80,35 +81,74 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 	if author == "" {
 		author = "local"
 	}
-	created, err := h.opts.MergeRequests.CreateMergeRequest(r.Context(), storage.MergeRequest{
+	created, err := h.opts.PullRequests.CreatePullRequest(r.Context(), storage.PullRequest{
 		Repo:         ociRepo,
 		Title:        title,
 		Description:  desc,
 		Author:       author,
 		SourceBranch: sourceBranch,
 		TargetBranch: targetBranch,
-		State:        storage.MRStateOpen,
+		State:        storage.PRStateOpen,
 		BaseSHA:      baseSHA,
 		HeadSHA:      headSHA,
 	})
 	if err != nil {
-		renderErr(http.StatusInternalServerError, "Failed to create merge request: "+err.Error())
+		renderErr(http.StatusInternalServerError, "Failed to create pull request: "+err.Error())
 		return
 	}
 	if h.opts.CIManager != nil {
-		_, _ = h.opts.CIManager.TriggerMR(r.Context(), ociRepo, displayName, created.Number, sourceBranch, targetBranch, headSHA, author)
+		_, _ = h.opts.CIManager.TriggerPR(r.Context(), ociRepo, displayName, created.Number, sourceBranch, targetBranch, headSHA, author)
 	}
-	redirectWithFlash(w, r, fmt.Sprintf("/git/%s/-/mrs/%d", displayName, created.Number), "msg", fmt.Sprintf("Opened merge request #%d", created.Number))
+	redirectWithFlash(w, r, fmt.Sprintf("/git/%s/-/prs/%d", displayName, created.Number), "msg", fmt.Sprintf("Opened pull request #%d", created.Number))
 }
 
-func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int) {
+func (h *handler) handleGitPREditSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int) {
+	if !p.Can(ociRepo, auth.ActionPush) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	detailURL := fmt.Sprintf("/git/%s/-/prs/%d", displayName, number)
+	pr, err := h.opts.PullRequests.GetPullRequest(r.Context(), ociRepo, number)
+	if err != nil {
+		if errors.Is(err, storage.ErrPullRequestNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		redirectWithFlash(w, r, detailURL, "err", err.Error())
+		return
+	}
+	title := strings.TrimSpace(r.FormValue("title"))
+	desc := strings.TrimSpace(r.FormValue("description"))
+	if title == "" {
+		redirectWithFlash(w, r, detailURL, "err", "Title must not be empty")
+		return
+	}
+	if len(title) > maxPRTitleBytes {
+		redirectWithFlash(w, r, detailURL, "err", fmt.Sprintf("Title must not exceed %d characters", maxPRTitleBytes))
+		return
+	}
+	if len(desc) > maxPRBodyBytes {
+		redirectWithFlash(w, r, detailURL, "err", "Description exceeds the 64 KiB limit")
+		return
+	}
+	pr.Title = title
+	pr.Description = desc
+	pr.UpdatedAt = time.Now().UTC()
+	if err := h.opts.PullRequests.UpdatePullRequest(r.Context(), *pr); err != nil {
+		redirectWithFlash(w, r, detailURL, "err", err.Error())
+		return
+	}
+	redirectWithFlash(w, r, detailURL, "msg", fmt.Sprintf("Updated pull request #%d", pr.Number))
+}
+
+func (h *handler) handleGitPRCommentSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int) {
 	if !p.Can(ociRepo, auth.ActionPull) || (h.opts.Auth != nil && p.Anonymous) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	isJSON := strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") ||
 		strings.Contains(r.Header.Get("Accept"), "application/json")
-	detailURL := fmt.Sprintf("/git/%s/-/mrs/%d", displayName, number)
+	detailURL := fmt.Sprintf("/git/%s/-/prs/%d", displayName, number)
 
 	var (
 		body     string
@@ -165,7 +205,7 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 		fail(http.StatusBadRequest, "Comment body must not be empty")
 		return
 	}
-	if len(body) > 64<<10 {
+	if len(body) > maxPRBodyBytes {
 		fail(http.StatusRequestEntityTooLarge, "Comment body exceeds 64 KiB limit")
 		return
 	}
@@ -175,10 +215,10 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 	}
 	var idBytes [12]byte
 	_, _ = rand.Read(idBytes[:])
-	created, err := h.opts.MergeRequests.AddMRComment(r.Context(), storage.MRComment{
+	created, err := h.opts.PullRequests.AddPRComment(r.Context(), storage.PRComment{
 		ID:       hex.EncodeToString(idBytes[:]),
 		Repo:     ociRepo,
-		MRNumber: number,
+		PRNumber: number,
 		Author:   author,
 		Body:     body,
 		FilePath: filePath,
@@ -206,23 +246,23 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 	redirectWithFlash(w, r, detailURL, "msg", "Comment added")
 }
 
-func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int) {
+func (h *handler) handleGitPRMergeSubmit(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int) {
 	if !p.Can(ociRepo, auth.ActionPush) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	detailURL := fmt.Sprintf("/git/%s/-/mrs/%d", displayName, number)
-	mr, err := h.opts.MergeRequests.GetMergeRequest(r.Context(), ociRepo, number)
+	detailURL := fmt.Sprintf("/git/%s/-/prs/%d", displayName, number)
+	pr, err := h.opts.PullRequests.GetPullRequest(r.Context(), ociRepo, number)
 	if err != nil {
-		if errors.Is(err, storage.ErrMergeRequestNotFound) {
+		if errors.Is(err, storage.ErrPullRequestNotFound) {
 			http.NotFound(w, r)
 			return
 		}
 		redirectWithFlash(w, r, detailURL, "err", err.Error())
 		return
 	}
-	if mr.State != storage.MRStateOpen {
-		redirectWithFlash(w, r, detailURL, "err", "Only open merge requests can be merged")
+	if pr.State != storage.PRStateOpen {
+		redirectWithFlash(w, r, detailURL, "err", "Only open pull requests can be merged")
 		return
 	}
 
@@ -258,17 +298,17 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 		authorEmail += "@cairn.local"
 	}
 
-	commitMsg := fmt.Sprintf("%s (!%d)", mr.Title, mr.Number)
+	commitMsg := fmt.Sprintf("%s (#%d)", pr.Title, pr.Number)
 	if method == gitpkg.MergeMethodMerge {
-		commitMsg = fmt.Sprintf("Merge branch %q into %s (!%d)\n\n%s", mr.SourceBranch, mr.TargetBranch, mr.Number, mr.Title)
-	} else if method == gitpkg.MergeMethodSquash && strings.TrimSpace(mr.Description) != "" {
-		commitMsg = fmt.Sprintf("%s (!%d)\n\n%s", mr.Title, mr.Number, strings.TrimSpace(mr.Description))
+		commitMsg = fmt.Sprintf("Merge pull request #%d from %s\n\n%s", pr.Number, pr.SourceBranch, pr.Title)
+	} else if method == gitpkg.MergeMethodSquash && strings.TrimSpace(pr.Description) != "" {
+		commitMsg = fmt.Sprintf("%s (#%d)\n\n%s", pr.Title, pr.Number, strings.TrimSpace(pr.Description))
 	}
 
 	store := gitpkg.NewStore(h.scopedReg)
 	res, err := store.MergeBranches(r.Context(), ociRepo, gitpkg.MergeOptions{
-		SourceBranch:       mr.SourceBranch,
-		TargetBranch:       mr.TargetBranch,
+		SourceBranch:       pr.SourceBranch,
+		TargetBranch:       pr.TargetBranch,
 		Method:             method,
 		AuthorName:         authorName,
 		AuthorEmail:        authorEmail,
@@ -279,10 +319,10 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		if errors.Is(err, gitpkg.ErrMergeRefChanged) {
 			if st, _, loadErr := store.LoadState(r.Context(), ociRepo); loadErr == nil && st != nil {
-				if liveHead := st.Refs["refs/heads/"+mr.SourceBranch]; liveHead != "" && liveHead != mr.HeadSHA {
-					mr.HeadSHA = liveHead
-					mr.UpdatedAt = time.Now().UTC()
-					_ = h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr)
+				if liveHead := st.Refs["refs/heads/"+pr.SourceBranch]; liveHead != "" && liveHead != pr.HeadSHA {
+					pr.HeadSHA = liveHead
+					pr.UpdatedAt = time.Now().UTC()
+					_ = h.opts.PullRequests.UpdatePullRequest(r.Context(), *pr)
 				}
 			}
 			redirectWithFlash(w, r, detailURL, "err", "Source branch changed since you loaded this page; please review the updated diff before merging")
@@ -293,63 +333,63 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 	}
 
 	now := time.Now().UTC()
-	mr.State = storage.MRStateMerged
-	mr.BaseSHA = res.BaseSHA
-	mr.HeadSHA = res.HeadSHA
-	mr.MergeSHA = res.MergeSHA
-	mr.MergeMethod = string(res.Method)
-	mr.MergedBy = authorName
-	mr.MergedAt = &now
-	mr.UpdatedAt = now
-	if err := h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr); err != nil {
-		redirectWithFlash(w, r, detailURL, "err", "Merged in Git, but failed to update MR record: "+err.Error())
+	pr.State = storage.PRStateMerged
+	pr.BaseSHA = res.BaseSHA
+	pr.HeadSHA = res.HeadSHA
+	pr.MergeSHA = res.MergeSHA
+	pr.MergeMethod = string(res.Method)
+	pr.MergedBy = authorName
+	pr.MergedAt = &now
+	pr.UpdatedAt = now
+	if err := h.opts.PullRequests.UpdatePullRequest(r.Context(), *pr); err != nil {
+		redirectWithFlash(w, r, detailURL, "err", "Merged in Git, but failed to update PR record: "+err.Error())
 		return
 	}
 	if h.opts.CIManager != nil {
-		_, _ = h.opts.CIManager.TriggerPush(r.Context(), ociRepo, displayName, "refs/heads/"+mr.TargetBranch, res.MergeSHA, authorName)
+		_, _ = h.opts.CIManager.TriggerPush(r.Context(), ociRepo, displayName, "refs/heads/"+pr.TargetBranch, res.MergeSHA, authorName)
 	}
 
-	msg := fmt.Sprintf("Merged !%d into %s (%s)", mr.Number, mr.TargetBranch, res.Method)
+	msg := fmt.Sprintf("Merged #%d into %s (%s)", pr.Number, pr.TargetBranch, res.Method)
 	if res.DeletedSourceBranch {
-		msg += fmt.Sprintf(" and deleted %s", mr.SourceBranch)
+		msg += fmt.Sprintf(" and deleted %s", pr.SourceBranch)
 	}
 	redirectWithFlash(w, r, detailURL, "msg", msg)
 }
 
-func (h *handler) handleGitMRStateChange(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int, newState string) {
+func (h *handler) handleGitPRStateChange(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName string, number int, newState string) {
 	if !p.Can(ociRepo, auth.ActionPush) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	detailURL := fmt.Sprintf("/git/%s/-/mrs/%d", displayName, number)
-	mr, err := h.opts.MergeRequests.GetMergeRequest(r.Context(), ociRepo, number)
+	detailURL := fmt.Sprintf("/git/%s/-/prs/%d", displayName, number)
+	pr, err := h.opts.PullRequests.GetPullRequest(r.Context(), ociRepo, number)
 	if err != nil {
-		if errors.Is(err, storage.ErrMergeRequestNotFound) {
+		if errors.Is(err, storage.ErrPullRequestNotFound) {
 			http.NotFound(w, r)
 			return
 		}
 		redirectWithFlash(w, r, detailURL, "err", err.Error())
 		return
 	}
-	if mr.State == storage.MRStateMerged {
-		redirectWithFlash(w, r, detailURL, "err", "Merged requests cannot change state")
+	if pr.State == storage.PRStateMerged {
+		redirectWithFlash(w, r, detailURL, "err", "Merged pull requests cannot change state")
 		return
 	}
 	now := time.Now().UTC()
-	mr.State = newState
-	mr.UpdatedAt = now
-	if newState == storage.MRStateClosed {
-		mr.ClosedAt = &now
+	pr.State = newState
+	pr.UpdatedAt = now
+	if newState == storage.PRStateClosed {
+		pr.ClosedAt = &now
 	} else {
-		mr.ClosedAt = nil
+		pr.ClosedAt = nil
 	}
-	if err := h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr); err != nil {
+	if err := h.opts.PullRequests.UpdatePullRequest(r.Context(), *pr); err != nil {
 		redirectWithFlash(w, r, detailURL, "err", err.Error())
 		return
 	}
 	verb := "Closed"
-	if newState == storage.MRStateOpen {
+	if newState == storage.PRStateOpen {
 		verb = "Reopened"
 	}
-	redirectWithFlash(w, r, detailURL, "msg", fmt.Sprintf("%s merge request #%d", verb, mr.Number))
+	redirectWithFlash(w, r, detailURL, "msg", fmt.Sprintf("%s pull request #%d", verb, pr.Number))
 }

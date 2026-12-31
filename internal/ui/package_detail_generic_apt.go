@@ -121,7 +121,7 @@ func (h *handler) loadGenericDetail(ctx context.Context, repo, baseURL string) (
 		Versions: rows,
 	}
 	if hasMermaid {
-		detail.basePageData.HasMermaid = true
+		detail.HasMermaid = true
 	}
 
 	// Link to companion Cairn Git repository if one exists for this package name.
@@ -152,7 +152,7 @@ func (h *handler) loadGitDetail(ctx context.Context, repo, baseURL string) (pack
 	}
 
 	objStore := store.OpenObjectStore(ctx, repo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	rows := make([]versionRow, 0, len(st.Refs))
 	for _, refName := range gitpkg.SortedRefNames(st.Refs) {
