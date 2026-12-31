@@ -308,25 +308,51 @@ const layoutHTML = `<!DOCTYPE html>
     .readme { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 0.9rem; color: var(--text); }
 
     /* Git code browser & Markdown */
-    .git-toolbar {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      flex-wrap: wrap; margin-bottom: 18px; max-width: 100%;
+    .git-tabbar {
+      display: flex; align-items: center; gap: 2px;
+      flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+      scrollbar-width: none; border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
     }
-    .git-toolbar > div { max-width: 100%; min-width: 0; }
-    .git-subnav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .git-tabbar::-webkit-scrollbar { display: none; }
+    .git-tab {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 9px 12px; margin-bottom: -1px;
+      border-bottom: 2px solid transparent;
+      color: var(--muted); font-size: 0.88rem; font-weight: 500;
+      white-space: nowrap; flex: 0 0 auto; text-decoration: none;
+    }
+    .git-tab:hover { color: var(--text); border-bottom-color: var(--border); text-decoration: none; }
+    .git-tab.active { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+    .git-code-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      flex-wrap: wrap; margin-bottom: 14px; max-width: 100%;
+    }
     .ref-select {
       padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
       background: var(--surface); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.82rem;
       max-width: 100%;
     }
+    .clone-menu { position: relative; }
+    .clone-menu > summary { list-style: none; user-select: none; }
+    .clone-menu > summary::-webkit-details-marker { display: none; }
+    .clone-popover {
+      position: absolute; right: 0; top: calc(100% + 6px);
+      width: min(390px, calc(100vw - 40px)); z-index: 25;
+      padding: 14px; box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+    }
+    .clone-popover-label {
+      font-size: 0.74rem; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px;
+    }
     .clone-pill {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 3px 4px 3px 10px; border-radius: 8px;
-      border: 1px solid var(--border); background: var(--surface); font-size: 0.8rem;
+      display: flex; align-items: center; gap: 8px;
+      padding: 4px 5px 4px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); font-size: 0.8rem;
       max-width: 100%; min-width: 0; overflow: hidden;
     }
     .clone-pill code {
-      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .clone-pill .btn { flex: 0 0 auto; white-space: nowrap; }
     .collapsible-card > summary {

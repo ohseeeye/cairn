@@ -70,50 +70,62 @@ const gitRepoHeaderHTML = `
       </details>
     {{end}}
     {{if .Repo.ReleasesURL}}<a class="btn" href="{{.Repo.ReleasesURL}}">Releases &rarr;</a>{{end}}
-    {{if gt .Repo.RefCount 0}}
-      <a class="btn" href="{{.Repo.TarGzURL}}">.tar.gz</a>
-      <a class="btn" href="{{.Repo.ZipURL}}">.zip</a>
-    {{end}}
-    <a class="btn" href="{{.Repo.OCIURL}}">Inspect OCI Artifact &rarr;</a>
+    <a class="btn" href="{{.Repo.OCIURL}}">Inspect OCI &rarr;</a>
   </div>
 </div>
 
-<div class="git-toolbar">
-  <div class="git-subnav">
-    <a class="tab-pill {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
-    <a class="tab-pill {{if eq .Repo.ActiveTab "commits"}}active{{end}}" href="{{.Repo.BasePath}}/-/commits/{{.Repo.CurrentRef}}">Commits</a>
-    <a class="tab-pill {{if eq .Repo.ActiveTab "refs"}}active{{end}}" href="{{.Repo.BasePath}}/-/refs">Branches &amp; Tags</a>
-    {{if .Repo.HasMRs}}
-      <a class="tab-pill {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
-    {{end}}
-    {{if .Repo.HasCI}}
-      <a class="tab-pill {{if eq .Repo.ActiveTab "ci"}}active{{end}}" href="{{.Repo.BasePath}}/-/ci">CI</a>
-    {{end}}
-    <a class="tab-pill {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
-    {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
-      <a class="tab-pill {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
-    {{end}}
-  </div>
-  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-    {{if .Repo.RefOptions}}
-      <select class="ref-select" aria-label="Switch branch or tag" onchange="if(this.value)location.href=this.value">
-        {{range .Repo.RefOptions}}
-          <option value="{{.URL}}" {{if .Active}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
-        {{end}}
-      </select>
-    {{end}}
-    <div class="clone-pill">
-      <code class="mono">{{.Repo.CloneURL}}</code>
-      <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.CloneURL}}">Copy HTTPS</button>
+<nav class="git-tabbar" aria-label="Repository sections">
+  <a class="git-tab {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
+  {{if .Repo.HasMRs}}
+    <a class="git-tab {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
+  {{end}}
+  {{if .Repo.HasCI}}
+    <a class="git-tab {{if eq .Repo.ActiveTab "ci"}}active{{end}}" href="{{.Repo.BasePath}}/-/ci">CI</a>
+  {{end}}
+  <a class="git-tab {{if eq .Repo.ActiveTab "commits"}}active{{end}}" href="{{.Repo.BasePath}}/-/commits/{{.Repo.CurrentRef}}">Commits</a>
+  <a class="git-tab {{if eq .Repo.ActiveTab "refs"}}active{{end}}" href="{{.Repo.BasePath}}/-/refs">Refs</a>
+  <a class="git-tab {{if eq .Repo.ActiveTab "compare"}}active{{end}}" href="{{.Repo.BasePath}}/-/compare">Compare</a>
+  {{if or .Repo.CanPush .Repo.CanDelete .Repo.CanEditLabels}}
+    <a class="git-tab {{if eq .Repo.ActiveTab "settings"}}active{{end}}" href="{{.Repo.BasePath}}/-/settings">Settings</a>
+  {{end}}
+</nav>
+
+{{if or (eq .Repo.ActiveTab "code") (eq .Repo.ActiveTab "commits")}}
+  <div class="git-code-bar">
+    <div>
+      {{if .Repo.RefOptions}}
+        <select class="ref-select" aria-label="Switch branch or tag" onchange="if(this.value)location.href=this.value">
+          {{range .Repo.RefOptions}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
+          {{end}}
+        </select>
+      {{end}}
     </div>
-    {{if .Repo.SSHCloneURL}}
-      <div class="clone-pill">
-        <code class="mono">{{.Repo.SSHCloneURL}}</code>
-        <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.SSHCloneURL}}">Copy SSH</button>
+    <details class="clone-menu">
+      <summary class="btn btn-primary">&lt;/&gt; Clone &#9662;</summary>
+      <div class="card clone-popover">
+        <div class="clone-popover-label">HTTPS</div>
+        <div class="clone-pill" style="margin-bottom:10px;">
+          <code class="mono">{{.Repo.CloneURL}}</code>
+          <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.CloneURL}}">Copy</button>
+        </div>
+        {{if .Repo.SSHCloneURL}}
+          <div class="clone-popover-label">SSH</div>
+          <div class="clone-pill" style="margin-bottom:10px;">
+            <code class="mono">{{.Repo.SSHCloneURL}}</code>
+            <button type="button" class="btn" style="padding:4px 9px;font-size:0.78rem;" data-copy="git clone {{.Repo.SSHCloneURL}}">Copy</button>
+          </div>
+        {{end}}
+        {{if gt .Repo.RefCount 0}}
+          <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;">
+            <a class="btn" style="flex:1;justify-content:center;font-size:0.8rem;" href="{{.Repo.TarGzURL}}">Download .tar.gz</a>
+            <a class="btn" style="flex:1;justify-content:center;font-size:0.8rem;" href="{{.Repo.ZipURL}}">Download .zip</a>
+          </div>
+        {{end}}
       </div>
-    {{end}}
+    </details>
   </div>
-</div>
+{{end}}
 `
 
 const gitTreeContentHTML = `
