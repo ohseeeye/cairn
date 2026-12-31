@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · Cairn</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <style>
+{{styles}}  </style>
+  {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="Cairn logo">
+        <span>cairn</span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
+        <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
+        <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
+        {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
+      </nav>
+      <div class="auth-box">
+        {{if .SignedIn}}
+          <span class="user-pill" title="{{.Principal}}">{{.Principal}}</span>
+          {{if .CanSignOut}}
+            <form method="POST" action="/_logout" style="margin:0;">
+              <button type="submit" class="btn">Sign out</button>
+            </form>
+          {{end}}
+        {{else if .AuthEnabled}}
+          <a class="btn" href="/_login">Sign in</a>
+        {{end}}
+      </div>
+    </div>
+  </header>
+  <main{{if .HasDiffs}} class="wide"{{end}}>
+    {{template "content" .}}
+  </main>
+  <script>
+    document.addEventListener("click", function (e) {
+      var btn = e.target.closest("[data-copy], [data-copy-target]");
+      if (!btn) return;
+      var text = btn.getAttribute("data-copy");
+      if (!text) {
+        var targetId = btn.getAttribute("data-copy-target");
+        var el = targetId && document.getElementById(targetId);
+        if (el) text = el.value || el.textContent;
+      }
+      if (navigator.clipboard && text) {
+        navigator.clipboard.writeText(text).then(function () {
+          var orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = orig; }, 1200);
+        });
+      }
+    });
+  </script>
+  {{if .HasDiffs}}
+  <script type="module" src="/assets/cairn-diffs.js"></script>
+  {{end}}
+  {{if .HasMermaid}}
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    const isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({ startOnLoad: true, theme: isDark ? 'dark' : 'default', securityLevel: 'strict' });
+  </script>
+  {{end}}
+</body>
+</html>

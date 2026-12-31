@@ -1,0 +1,71 @@
+
+<div class="card" style="margin-bottom:18px;">
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+    <div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <span class="badge {{.StatusClass}}">{{.Run.Status}}</span>
+        <span class="badge badge-tag">{{.Run.Event}}</span>
+        {{if .Run.ReleaseTag}}<span class="badge badge-pub mono">Release {{.Run.ReleaseTag}}</span>{{end}}
+        {{if gt .Run.MRNumber 0}}<a class="badge badge-tag" href="{{.Repo.BasePath}}/-/mrs/{{.Run.MRNumber}}">MR !{{.Run.MRNumber}}</a>{{end}}
+      </div>
+      <h2 style="margin:0 0 6px;font-size:1.25rem;">Pipeline #{{.Run.Number}} &middot; <code class="mono">{{.Run.RefName}}</code></h2>
+      <div style="font-size:0.86rem;color:var(--muted);">
+        Commit <a class="mono" href="{{.CommitURL}}">{{.ShortSHA}}</a>
+        {{if .Run.TriggerUser}}&middot; triggered by <strong>{{.Run.TriggerUser}}</strong>{{end}}
+        &middot; {{.CreatedAt}}
+        &middot; Duration: <span class="mono">{{.Duration}}</span>
+      </div>
+      {{if .Run.Error}}
+        <div class="alert" style="margin-top:12px;margin-bottom:0;">{{.Run.Error}}</div>
+      {{end}}
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <a class="btn" href="{{.Repo.BasePath}}/-/ci">&larr; All Runs</a>
+      {{if .CanControl}}
+        {{if .IsActive}}
+          <form method="POST" action="{{.Repo.BasePath}}/-/ci/{{.Run.Number}}/cancel" style="margin:0;">
+            <button type="submit" class="btn">Cancel</button>
+          </form>
+        {{else}}
+          <form method="POST" action="{{.Repo.BasePath}}/-/ci/{{.Run.Number}}/rerun" style="margin:0;">
+            <button type="submit" class="btn btn-primary">Re-run</button>
+          </form>
+        {{end}}
+      {{end}}
+    </div>
+  </div>
+</div>
+
+{{range .Jobs}}
+  <div id="job-{{.Name}}" class="card" style="padding:0;overflow:hidden;margin-bottom:16px;scroll-margin-top:80px;">
+    <div class="blob-header">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="badge {{.StatusClass}}">{{.Status}}</span>
+        <strong class="mono">{{.Name}}</strong>
+        {{if ne .ExitCode 0}}<span class="badge badge-warn mono">exit {{.ExitCode}}</span>{{end}}
+      </div>
+      <div class="mono" style="font-size:0.8rem;color:var(--muted);">{{.Duration}}</div>
+    </div>
+    {{if .Artifacts}}
+      <div style="padding:10px 16px;border-bottom:1px solid var(--border);background:var(--accent-soft);font-size:0.85rem;">
+        <strong style="margin-right:8px;">Published:</strong>
+        {{range .Artifacts}}
+          {{if .URL}}
+            <a class="badge badge-pub mono" href="{{.URL}}" style="margin-right:6px;">{{.Type}}: {{.Name}}</a>
+          {{else}}
+            <span class="badge badge-pub mono" style="margin-right:6px;">{{.Type}}: {{.Name}}</span>
+          {{end}}
+        {{end}}
+      </div>
+    {{end}}
+    {{if .Logs}}
+      <pre class="code" style="margin:0;border:0;border-radius:0;max-height:520px;overflow:auto;">{{.Logs}}</pre>
+    {{else}}
+      <div style="padding:14px 16px;font-size:0.84rem;color:var(--muted);">No log output yet.</div>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .IsActive}}
+  <script>setTimeout(function(){ window.location.reload(); }, 3500);</script>
+{{end}}

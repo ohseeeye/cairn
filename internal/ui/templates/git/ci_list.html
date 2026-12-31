@@ -1,0 +1,62 @@
+
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+  <div>
+    <h2 style="margin:0;font-size:1.2rem;">CI Pipelines</h2>
+    <p style="margin:4px 0 0;font-size:0.86rem;color:var(--muted);">Compose-native pipelines defined in <code class="mono">cairn.compose.yaml</code>.</p>
+  </div>
+  {{if .CanTrigger}}
+    <form method="POST" action="{{.Repo.BasePath}}/-/ci/run" style="display:flex;gap:8px;align-items:center;margin:0;">
+      <select name="ref" class="ref-select" aria-label="Ref to run">
+        {{range .Refs}}
+          <option value="{{.}}" {{if eq . $.Repo.DefaultBranch}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <button type="submit" class="btn btn-primary">Run Pipeline</button>
+    </form>
+  {{end}}
+</div>
+
+{{if not .CIEnabled}}
+  <div class="card" style="margin-bottom:16px;font-size:0.88rem;color:var(--muted);">
+    CI runner is currently disabled (<code class="mono">ci.enabled: false</code>). Historical runs are shown read-only.
+  </div>
+{{end}}
+
+{{if .Runs}}
+  <div class="card" style="padding:0;overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Run</th>
+          <th>Status</th>
+          <th>Trigger</th>
+          <th>Ref</th>
+          <th>Commit</th>
+          <th>Release</th>
+          <th style="text-align:right;">Duration</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Runs}}
+          <tr>
+            <td class="mono"><a href="{{.URL}}" style="font-weight:600;">#{{.Number}}</a></td>
+            <td><span class="badge {{.StatusClass}}">{{.Status}}</span></td>
+            <td>
+              <span class="badge badge-tag">{{.Event}}</span>
+              {{if gt .MRNumber 0}}<a href="{{$.Repo.BasePath}}/-/mrs/{{.MRNumber}}" style="margin-left:4px;font-size:0.82rem;">!{{.MRNumber}}</a>{{end}}
+            </td>
+            <td class="mono" style="font-size:0.84rem;">{{.RefName}}</td>
+            <td class="mono" style="font-size:0.84rem;"><a href="{{.CommitURL}}">{{.ShortSHA}}</a></td>
+            <td>{{if .ReleaseTag}}<span class="badge badge-pub mono">{{.ReleaseTag}}</span>{{else}}<span style="color:var(--muted);">—</span>{{end}}</td>
+            <td class="mono" style="text-align:right;font-size:0.82rem;color:var(--muted);">{{.Duration}} &middot; {{.CreatedAt}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{else}}
+  <div class="card empty">
+    <h2>No CI runs yet</h2>
+    <p>Add a <code class="mono">cairn.compose.yaml</code> file to this repository and push a commit to run your first Compose CI pipeline.</p>
+  </div>
+{{end}}

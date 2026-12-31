@@ -1,0 +1,212 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/_oci">OCI Explorer</a>
+  &nbsp;/&nbsp;
+  <a class="mono" href="{{.TagsURL}}">{{.Repo}}</a>
+  &nbsp;/&nbsp;
+  <span class="mono">{{.Ref}}</span>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="detail-header" style="margin-bottom:18px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      {{if .Tag}}<span class="badge badge-tag">:{{.Tag}}</span>{{end}}
+      {{if .ArtifactType}}<span class="badge badge-tag">{{.ArtifactType}}</span>{{else if .MediaType}}<span class="badge badge-tag">{{.MediaType}}</span>{{end}}
+      <span class="badge badge-tag">{{.TotalSize}}</span>
+    </div>
+    <h1 class="mono" style="font-size:1.35rem;word-break:break-all;">{{.Repo}}{{if .Tag}}:{{.Tag}}{{else}}@{{.ShortDigest}}{{end}}</h1>
+    {{if .Digest}}
+      <div class="mono" style="font-size:0.82rem;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span>{{.Digest}}</span>
+        <button type="button" class="btn" data-copy="{{.Digest}}" style="padding:2px 8px;font-size:0.74rem;">Copy Digest</button>
+      </div>
+    {{end}}
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .ForgeURL}}<a class="btn" href="{{.ForgeURL}}">Open {{.EcoLabel}} View &rarr;</a>{{end}}
+    <a class="btn" href="{{.TagsURL}}">&larr; All Tags</a>
+    {{if .CanPush}}
+      <details style="position:relative;">
+        <summary class="btn" style="list-style:none;">+ Add Tag</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:280px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo}}/retag">
+            <input type="hidden" name="source" value="{{.Digest}}">
+            <div class="field">
+              <label>New tag for this manifest</label>
+              <input name="target" type="text" placeholder="e.g. latest or v1" required pattern="[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}">
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Assign Tag</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
+    {{if .CanDelete}}
+      {{if .Tag}}
+        <form method="POST" action="/_manage/{{.Repo}}/delete-tag" style="margin:0;" onsubmit="return confirm('Delete tag {{.Tag}}?');">
+          <input type="hidden" name="tag" value="{{.Tag}}">
+          <button type="submit" class="btn" style="color:var(--danger);border-color:rgba(220,38,38,0.35);">Delete Tag</button>
+        </form>
+      {{end}}
+      {{if .Digest}}
+        <form method="POST" action="/_manage/{{.Repo}}/delete-manifest" style="margin:0;" onsubmit="return confirm('Permanently delete manifest {{.ShortDigest}} and any tags pointing to it?');">
+          <input type="hidden" name="digest" value="{{.Digest}}">
+          <button type="submit" class="btn" style="color:var(--danger);border-color:rgba(220,38,38,0.35);">Delete Manifest</button>
+        </form>
+      {{end}}
+    {{end}}
+  </div>
+</div>
+
+{{if .PullSnippet}}
+  <div class="card snippet-box" style="margin-bottom:20px;">
+    <div class="snippet-label">Pull Command</div>
+    <pre class="code">{{.PullSnippet}}</pre>
+    <button type="button" class="copy-btn" data-copy="{{.PullSnippet}}">Copy</button>
+  </div>
+{{end}}
+
+{{if .IsIndex}}
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+    <div class="blob-header">
+      <strong style="font-size:0.9rem;">Platform Manifests ({{len .Manifests}})</strong>
+    </div>
+    <table>
+      <thead><tr><th>Platform</th><th>Digest</th><th>Media Type</th><th>Size</th><th></th></tr></thead>
+      <tbody>
+        {{range .Manifests}}
+          <tr>
+            <td class="mono" style="font-weight:600;">
+              {{.Platform}}
+              {{if .Extra}}<span class="badge badge-tag" style="margin-left:6px;">{{.Extra}}</span>{{end}}
+            </td>
+            <td class="mono"><a href="{{.URL}}">{{.ShortDigest}}</a></td>
+            <td class="mono" style="font-size:0.8rem;color:var(--muted);">{{.MediaType}}</td>
+            <td class="mono">{{.Size}}</td>
+            <td style="text-align:right;"><a class="btn" href="{{.URL}}" style="padding:4px 10px;font-size:0.8rem;">Inspect &rarr;</a></td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+{{if .ImageConfig}}
+  <div class="card" style="margin-bottom:20px;">
+    <div class="snippet-label" style="margin-bottom:12px;">Container Image Configuration</div>
+    <div class="kv-grid" style="margin-bottom:0;">
+      {{if .ImageConfig.OS}}
+        <div class="kv"><div class="kv-k">Platform</div><div class="kv-v mono">{{.ImageConfig.OS}}/{{.ImageConfig.Architecture}}</div></div>
+      {{end}}
+      {{if .ImageConfig.Created}}
+        <div class="kv"><div class="kv-k">Created</div><div class="kv-v" style="font-size:0.92rem;">{{.ImageConfig.Created}}</div></div>
+      {{end}}
+      {{if .ImageConfig.Entrypoint}}
+        <div class="kv"><div class="kv-k">Entrypoint</div><div class="kv-v mono" style="font-size:0.86rem;">{{.ImageConfig.Entrypoint}}</div></div>
+      {{end}}
+      {{if .ImageConfig.Cmd}}
+        <div class="kv"><div class="kv-k">Command</div><div class="kv-v mono" style="font-size:0.86rem;">{{.ImageConfig.Cmd}}</div></div>
+      {{end}}
+      {{if .ImageConfig.WorkDir}}
+        <div class="kv"><div class="kv-k">Workdir</div><div class="kv-v mono" style="font-size:0.86rem;">{{.ImageConfig.WorkDir}}</div></div>
+      {{end}}
+      {{if .ImageConfig.User}}
+        <div class="kv"><div class="kv-k">User</div><div class="kv-v mono" style="font-size:0.86rem;">{{.ImageConfig.User}}</div></div>
+      {{end}}
+      {{if .ImageConfig.Ports}}
+        <div class="kv"><div class="kv-k">Exposed Ports</div><div class="kv-v mono" style="font-size:0.86rem;">{{join .ImageConfig.Ports ", "}}</div></div>
+      {{end}}
+    </div>
+  </div>
+{{end}}
+
+{{if .Layers}}
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+    <div class="blob-header">
+      <strong style="font-size:0.9rem;">Layers ({{len .Layers}})</strong>
+    </div>
+    <table>
+      <thead><tr><th>#</th><th>Digest</th><th>Title / Media Type</th><th>Size</th><th></th></tr></thead>
+      <tbody>
+        {{range .Layers}}
+          <tr>
+            <td class="mono" style="color:var(--muted);">{{.Index}}</td>
+            <td class="mono" style="font-size:0.82rem;">{{.Short}}</td>
+            <td class="mono" style="font-size:0.8rem;">
+              {{if .Title}}<div style="font-weight:600;">{{.Title}}</div>{{end}}
+              <div style="color:var(--muted);">{{.MediaType}}</div>
+            </td>
+            <td class="mono">{{.Size}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              {{if .CanBrowse}}<a class="btn" href="{{.BrowseURL}}" style="padding:4px 10px;font-size:0.8rem;margin-right:6px;">Browse Files</a>{{end}}
+              <a class="btn" href="{{.BlobURL}}" style="padding:4px 10px;font-size:0.8rem;">Download</a>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+{{if .Annotations}}
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+    <div class="blob-header"><strong style="font-size:0.9rem;">Annotations ({{len .Annotations}})</strong></div>
+    <table>
+      <thead><tr><th>Key</th><th>Value</th></tr></thead>
+      <tbody>
+        {{range .Annotations}}
+          <tr>
+            <td class="mono" style="font-size:0.82rem;color:var(--muted);">{{.Key}}</td>
+            <td class="mono" style="font-size:0.84rem;word-break:break-word;">{{.Value}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+{{if .Referrers}}
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+    <div class="blob-header"><strong style="font-size:0.9rem;">Referrers ({{len .Referrers}})</strong></div>
+    <table>
+      <thead><tr><th>Digest</th><th>Artifact Type</th><th>Size</th><th></th></tr></thead>
+      <tbody>
+        {{range .Referrers}}
+          <tr>
+            <td class="mono"><a href="{{.URL}}">{{.ShortDigest}}</a></td>
+            <td class="mono" style="font-size:0.82rem;">{{if .ArtifactType}}{{.ArtifactType}}{{else}}{{.MediaType}}{{end}}</td>
+            <td class="mono">{{.Size}}</td>
+            <td style="text-align:right;"><a class="btn" href="{{.URL}}" style="padding:4px 10px;font-size:0.8rem;">Inspect &rarr;</a></td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+{{if .ConfigJSON}}
+  <details class="card" style="margin-bottom:20px;padding:0;overflow:hidden;" {{if not .ImageConfig}}open{{end}}>
+    <summary class="blob-header" style="cursor:pointer;">
+      <span style="font-weight:600;font-size:0.9rem;">Config Blob <span class="mono" style="color:var(--muted);font-weight:400;margin-left:6px;">{{.ConfigSize}}</span></span>
+      <a class="btn" href="{{.ConfigBlobURL}}" style="padding:3px 9px;font-size:0.78rem;">Download Config</a>
+    </summary>
+    <div class="code-wrap">{{.ConfigJSON}}</div>
+  </details>
+{{end}}
+
+<details class="card" style="padding:0;overflow:hidden;">
+  <summary class="blob-header" style="cursor:pointer;">
+    <span style="font-weight:600;font-size:0.9rem;">Raw Manifest JSON</span>
+    <button type="button" class="btn" data-copy="{{.RawManifestTx}}" style="padding:3px 9px;font-size:0.78rem;">Copy JSON</button>
+  </summary>
+  <div class="code-wrap">{{.RawManifest}}</div>
+</details>

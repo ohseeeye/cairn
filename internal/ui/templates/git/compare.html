@@ -1,0 +1,100 @@
+
+<div class="card" style="margin-bottom:18px;">
+  <form method="GET" action="{{.Repo.BasePath}}/-/compare" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+    <label style="font-size:0.85rem;color:var(--muted);">Base:</label>
+    <select class="ref-select" name="base" aria-label="Base ref">
+      {{range .Repo.RefOptions}}
+        <option value="{{.Name}}" {{if eq .Name $.BaseRef}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
+      {{end}}
+    </select>
+    <span class="mono" style="color:var(--muted);">{{if .ThreeDot}}...{{else}}..{{end}}</span>
+    <label style="font-size:0.85rem;color:var(--muted);">Compare:</label>
+    <select class="ref-select" name="head" aria-label="Compare ref">
+      {{range .Repo.RefOptions}}
+        <option value="{{.Name}}" {{if eq .Name $.HeadRef}}selected{{end}}>{{if eq .Kind "tag"}}tag: {{end}}{{.Name}}</option>
+      {{end}}
+    </select>
+    <button type="submit" class="btn btn-primary">Compare</button>
+    {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
+    {{if .CreateMRURL}}<a class="btn btn-primary" href="{{.CreateMRURL}}">Create Merge Request</a>{{end}}
+    {{if .MergeBaseShort}}<span class="badge badge-tag mono" style="margin-left:auto;">merge-base {{.MergeBaseShort}}</span>{{end}}
+  </form>
+</div>
+
+{{if .Error}}
+  <div class="alert">{{.Error}}</div>
+{{else if .SameRef}}
+  <div class="card empty">
+    <h2>Nothing to compare</h2>
+    <p><code class="mono">{{.BaseRef}}</code> and <code class="mono">{{.HeadRef}}</code> point to the same commit. Pick two different branches or tags above.</p>
+  </div>
+{{else}}
+  {{if .Commits}}
+    <details class="card collapsible-card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+      <summary class="blob-header">
+        <strong><span class="collapsible-caret">&#9656;</span>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
+        <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.BaseRef}} &rarr; {{.HeadRef}}</span>
+      </summary>
+      <div style="overflow-x:auto;">
+        <table>
+          <tbody>
+            {{range .Commits}}
+              <tr>
+                <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
+                <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
+                <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
+                <td class="mono" style="text-align:right;white-space:nowrap;">
+                  {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
+                  <a href="{{.URL}}">{{.ShortHash}}</a>
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  {{end}}
+
+  {{if not .Files}}
+    <div class="card empty"><p>No file differences between these revisions.</p></div>
+  {{else}}
+    <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-scope-key="compare:{{.Repo.OCIRepo}}:{{.BaseRef}}:{{.HeadRef}}">
+    <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
+      Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
+      (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
+       <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
+      {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
+    </div>
+
+    {{range .Files}}
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+        <div class="blob-header">
+          <div class="mono" style="font-size:0.84rem;">
+            <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
+            <strong>{{.Name}}</strong>
+          </div>
+          <div class="mono" style="font-size:0.8rem;">
+            {{if .IsBinary}}
+              <span style="color:var(--muted);">binary</span>
+            {{else}}
+              <span style="color:#16a34a;">+{{.Added}}</span>
+              <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
+            {{end}}
+          </div>
+        </div>
+        {{if not .IsBinary}}
+          <div class="code-wrap">
+            <table class="diff-table">
+              <tbody>
+                {{range .Lines}}
+                  <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
+                {{end}}
+              </tbody>
+            </table>
+          </div>
+        {{end}}
+      </div>
+    {{end}}
+    </div>
+  {{end}}
+{{end}}

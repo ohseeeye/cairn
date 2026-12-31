@@ -1,0 +1,76 @@
+
+<div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+  <div class="blob-header"><strong>Branches ({{len .Branches}})</strong></div>
+  {{if .Branches}}
+    <table>
+      <tbody>
+        {{range .Branches}}
+          <tr>
+            <td class="mono" style="font-weight:600;">
+              <a href="{{.TreeURL}}">{{.Name}}</a>
+              {{if .IsHead}}<span class="badge badge-git" style="margin-left:6px;">default</span>{{end}}
+            </td>
+            <td style="color:var(--muted);">{{.Subject}}</td>
+            <td class="mono" style="color:var(--muted);font-size:0.8rem;white-space:nowrap;">{{.ShortOID}} &middot; {{.When}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <div style="display:inline-flex;gap:8px;align-items:center;">
+                {{if .CompareURL}}<a class="btn" style="padding:4px 9px;font-size:0.78rem;" href="{{.CompareURL}}">Compare</a>{{end}}
+                {{if and $.Repo.CanPush (not .IsHead)}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/default-branch" style="display:inline;margin:0;">
+                    <input type="hidden" name="branch" value="{{.Name}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;">Set default</button>
+                  </form>
+                {{end}}
+                {{if and $.Repo.CanDelete (not .IsHead)}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/delete-ref" style="display:inline;margin:0;" onsubmit="return confirm('Delete branch {{.Name}}?')">
+                    <input type="hidden" name="ref" value="{{.FullRef}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                  </form>
+                {{end}}
+                <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              </div>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <div class="empty"><p>No branches yet.</p></div>
+  {{end}}
+</div>
+
+<div class="card" style="padding:0;overflow-x:auto;">
+  <div class="blob-header"><strong>Tags ({{len .Tags}})</strong></div>
+  {{if .Tags}}
+    <table>
+      <tbody>
+        {{range .Tags}}
+          <tr>
+            <td class="mono" style="font-weight:600;">
+              <a href="{{.TreeURL}}">{{.Name}}</a>
+              {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-left:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-left:6px;">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-left:6px;">Invalid sig</span>{{end}}
+            </td>
+            <td style="color:var(--muted);">{{.Subject}}</td>
+            <td class="mono" style="color:var(--muted);font-size:0.8rem;white-space:nowrap;">{{.ShortOID}} &middot; {{.When}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <div style="display:inline-flex;gap:8px;align-items:center;">
+                {{if $.Repo.CanDelete}}
+                  <form method="POST" action="{{$.Repo.BasePath}}/-/delete-ref" style="display:inline;margin:0;" onsubmit="return confirm('Delete tag {{.Name}}?')">
+                    <input type="hidden" name="ref" value="{{.FullRef}}">
+                    <input type="hidden" name="next" value="{{$.Repo.BasePath}}/-/refs">
+                    <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                  </form>
+                {{end}}
+                <a href="{{.TarGzURL}}">.tar.gz</a> &middot; <a href="{{.ZipURL}}">.zip</a>
+              </div>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <div class="empty"><p>No tags yet.</p></div>
+  {{end}}
+</div>

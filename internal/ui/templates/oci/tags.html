@@ -1,0 +1,157 @@
+
+<div style="margin-bottom:14px;font-size:0.86rem;color:var(--muted);">
+  <a href="/">&larr; Catalog</a>
+  &nbsp;/&nbsp;
+  <a href="/_oci">OCI Explorer</a>
+  &nbsp;/&nbsp;
+  <span class="mono">{{.Repo}}</span>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="detail-header" style="margin-bottom:16px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+      <span class="badge badge-tag">{{.TotalTags}} {{if eq .TotalTags 1}}tag{{else}}tags{{end}}</span>
+      {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+      {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
+    </div>
+    <h1 class="mono" style="font-size:1.45rem;">{{.Repo}}</h1>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    {{if .ForgeURL}}<a class="btn" href="{{.ForgeURL}}">Open {{.EcoLabel}} View &rarr;</a>{{end}}
+    {{if and .CanPush (or .Tags .InternalTags)}}
+      <details style="position:relative;">
+        <summary class="btn btn-primary" style="list-style:none;">+ Add Tag</summary>
+        <div class="card" style="position:absolute;right:0;top:42px;width:300px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
+          <form method="POST" action="/_manage/{{.Repo}}/retag">
+            <div class="field">
+              <label>Source tag</label>
+              <select name="source" class="ref-select" style="width:100%;padding:8px;">
+                {{range .Tags}}<option value="{{.Tag}}">{{.Tag}} ({{.ShortDigest}})</option>{{end}}
+                {{range .InternalTags}}<option value="{{.Tag}}">{{.Tag}} ({{.ShortDigest}})</option>{{end}}
+              </select>
+            </div>
+            <div class="field">
+              <label>New tag name</label>
+              <input name="target" type="text" placeholder="e.g. latest or prod" required pattern="[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}">
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Create Tag</button>
+          </form>
+        </div>
+      </details>
+    {{end}}
+  </div>
+</div>
+
+<nav class="git-tabbar" aria-label="OCI repository sections">
+  <a class="git-tab active" href="{{.CurrentURL}}">Tags</a>
+  {{if .ShowSettings}}<a class="git-tab" href="{{.SettingsURL}}">Settings</a>{{end}}
+</nav>
+
+{{if .PullSnippet}}
+  <div class="card snippet-box" style="margin-bottom:20px;">
+    <div class="snippet-label">Pull Image</div>
+    <pre class="code">{{.PullSnippet}}</pre>
+    <button type="button" class="copy-btn" data-copy="{{.PullSnippet}}">Copy</button>
+  </div>
+{{end}}
+
+{{if .Tags}}
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Tag</th>
+          <th>Digest</th>
+          <th>Type</th>
+          <th>Platforms</th>
+          <th>Size</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Tags}}
+          <tr>
+            <td class="mono" style="font-weight:600;"><a href="{{.DetailURL}}">{{.Tag}}</a></td>
+            <td class="mono" style="font-size:0.82rem;color:var(--muted);">
+              {{.ShortDigest}}
+              {{if .Digest}}<button type="button" class="btn" data-copy="{{.Digest}}" style="padding:2px 7px;font-size:0.72rem;margin-left:6px;">Copy</button>{{end}}
+            </td>
+            <td><span class="badge badge-tag">{{.TypeLabel}}</span></td>
+            <td class="mono" style="font-size:0.8rem;color:var(--muted);">{{if .Platforms}}{{.Platforms}}{{else}}&mdash;{{end}}</td>
+            <td class="mono">{{.Size}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <a class="btn" href="{{.DetailURL}}" style="padding:4px 10px;font-size:0.8rem;">Inspect</a>
+              {{if $.CanDelete}}
+                <form method="POST" action="/_manage/{{$.Repo}}/delete-tag" style="display:inline;margin-left:6px;" onsubmit="return confirm('Delete tag {{.Tag}} from {{$.Repo}}?');">
+                  <input type="hidden" name="tag" value="{{.Tag}}">
+                  <button type="submit" class="btn" style="padding:4px 10px;font-size:0.8rem;color:var(--danger);border-color:rgba(220,38,38,0.35);">Delete</button>
+                </form>
+              {{end}}
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:-8px 0 20px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.TotalTags}} tags</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
+{{else if not .InternalTags}}
+  {{if .PushSnippet}}
+    <div class="card snippet-box" style="margin-bottom:20px;">
+      <div class="snippet-label">Push Your First Image</div>
+      <pre class="code">{{.PushSnippet}}</pre>
+      <button type="button" class="copy-btn" data-copy="{{.PushSnippet}}">Copy</button>
+    </div>
+  {{end}}
+  <div class="card empty" style="margin-bottom:20px;">
+    <h2>Empty OCI repository</h2>
+    <p>No tags have been pushed to <code class="mono">{{.Repo}}</code> yet.{{if .ShowSettings}} Configure visibility and labels in <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
+  </div>
+{{end}}
+
+{{if .InternalTags}}
+  <details class="card" {{if not .Tags}}open{{end}}>
+    <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;color:var(--muted);">
+      Internal Index / Refs Tags ({{len .InternalTags}})
+    </summary>
+    <p style="margin:8px 0 12px;font-size:0.84rem;color:var(--muted);">
+      Atomic metadata tags maintained by Cairn for package indexes (<code class="mono">_index</code>) and Git references (<code class="mono">_refs</code>).
+    </p>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr><th>Tag</th><th>Digest</th><th>Type</th><th>Size</th><th></th></tr>
+        </thead>
+        <tbody>
+          {{range .InternalTags}}
+            <tr>
+              <td class="mono" style="font-weight:600;"><a href="{{.DetailURL}}">{{.Tag}}</a></td>
+              <td class="mono" style="font-size:0.82rem;color:var(--muted);">{{.ShortDigest}}</td>
+              <td><span class="badge badge-tag">{{.TypeLabel}}</span></td>
+              <td class="mono">{{.Size}}</td>
+              <td style="text-align:right;"><a class="btn" href="{{.DetailURL}}" style="padding:4px 10px;font-size:0.8rem;">Inspect</a></td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+{{end}}

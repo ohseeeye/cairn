@@ -1,0 +1,72 @@
+
+{{if .IsEmptyRepo}}
+  <div class="card empty">
+    <h2>Empty Git repository</h2>
+    <p>Push your first commits to this repository:</p>
+    <pre class="code" style="text-align:left;max-width:640px;margin:14px auto;">git init -b {{.Repo.DefaultBranch}}
+git remote add origin {{if .Repo.SSHCloneURL}}{{.Repo.SSHCloneURL}}{{else}}{{.Repo.CloneURL}}{{end}}
+git push -u origin {{.Repo.DefaultBranch}}</pre>
+  </div>
+{{else}}
+  {{if .Breadcrumbs}}
+    <div class="breadcrumbs mono">
+      <a href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">{{.Repo.DisplayName}}</a>
+      {{range .Breadcrumbs}}
+        <span>/</span>
+        <a href="{{.URL}}">{{.Name}}</a>
+      {{end}}
+    </div>
+  {{end}}
+
+  {{if .HeadCommit}}
+    <div class="commit-bar">
+      <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+        <strong>{{.HeadCommit.AuthorName}}</strong>
+        <a href="{{.HeadCommit.URL}}" style="color:var(--text);margin-left:6px;">{{.HeadCommit.Subject}}</a>
+      </div>
+      <div class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;display:flex;align-items:center;gap:6px;">
+        {{if .HeadCommit.CIStatus}}<a class="badge {{.HeadCommit.CIClass}}" href="{{.HeadCommit.CIRunURL}}" title="CI run #{{.HeadCommit.CIRunNumber}}: {{.HeadCommit.CIStatus}}">CI: {{.HeadCommit.CIStatus}}</a>{{end}}
+        {{if eq .HeadCommit.SigStatus "verified"}}<span class="badge badge-pub" title="Signed by {{.HeadCommit.SigSigner}} ({{.HeadCommit.SigFormat}} {{.HeadCommit.SigKeyID}})">Verified</span>{{else if eq .HeadCommit.SigStatus "unverified"}}<span class="badge badge-tag" title="{{.HeadCommit.SigReason}}">Unverified</span>{{else if eq .HeadCommit.SigStatus "invalid"}}<span class="badge badge-warn" title="{{.HeadCommit.SigReason}}">Invalid sig</span>{{end}}
+        <a href="{{.HeadCommit.URL}}">{{.HeadCommit.ShortHash}}</a> &middot; {{.HeadCommit.When}}
+      </div>
+    </div>
+  {{end}}
+
+  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:22px;">
+    <table class="tree-table">
+      <tbody>
+        {{if .ParentURL}}
+          <tr>
+            <td class="mono"><a href="{{.ParentURL}}">..</a></td>
+            <td></td>
+            <td></td>
+          </tr>
+        {{end}}
+        {{range .Entries}}
+          <tr>
+            <td class="mono">
+              {{if .IsDir}}
+                <span class="tree-icon">&#128193;</span> <a href="{{.URL}}" style="font-weight:600;">{{.Name}}/</a>
+              {{else if .IsSub}}
+                <span class="tree-icon">&#128279;</span> {{.Name}} <span class="badge badge-tag">submodule</span>
+              {{else if .IsLink}}
+                <span class="tree-icon">&#10148;</span> <a href="{{.URL}}">{{.Name}}</a> <span class="badge badge-tag">symlink</span>
+              {{else}}
+                <span class="tree-icon">&#128196;</span> <a href="{{.URL}}">{{.Name}}</a>
+              {{end}}
+            </td>
+            <td class="mono" style="color:var(--muted);font-size:0.8rem;text-align:right;white-space:nowrap;">{{.Size}}</td>
+            <td class="mono" style="color:var(--muted);font-size:0.78rem;text-align:right;width:1%;white-space:nowrap;">{{.Mode}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  {{if .ReadmeHTML}}
+    <div class="card">
+      <div class="snippet-label" style="margin-bottom:14px;">{{.ReadmeName}}</div>
+      <article class="markdown-body">{{.ReadmeHTML}}</article>
+    </div>
+  {{end}}
+{{end}}

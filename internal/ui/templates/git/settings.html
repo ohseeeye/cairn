@@ -1,0 +1,20 @@
+
+{{if .Repo.CanPush}}
+  <div class="card" style="margin-bottom:20px;">
+    <h2 style="margin:0 0 8px;font-size:1.1rem;">Default Branch</h2>
+    <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">Controls the symbolic <code class="mono">HEAD</code> served on clone and shown by default in the code browser.</p>
+    <form method="POST" action="{{.Repo.BasePath}}/-/default-branch" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <input type="hidden" name="next" value="{{.Repo.BasePath}}/-/settings">
+      {{if .Branches}}
+        <select class="ref-select" name="branch" aria-label="Default branch">
+          {{range .Branches}}
+            <option value="{{.}}" {{if eq . $.Repo.DefaultBranch}}selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      {{else}}
+        <input name="branch" type="text" value="{{.Repo.DefaultBranch}}" placeholder="main" required style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);">
+      {{end}}
+      <button type="submit" class="btn btn-primary">Update default branch</button>
+    </form>
+  </div>
+{{end}}

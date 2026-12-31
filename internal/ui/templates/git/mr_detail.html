@@ -1,0 +1,233 @@
+
+<div class="card" style="margin-bottom:18px;">
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+    <div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        {{if eq .MR.State "open"}}
+          <span class="badge badge-pub">Open</span>
+        {{else if eq .MR.State "merged"}}
+          <span class="badge badge-mirror">Merged</span>
+        {{else}}
+          <span class="badge badge-tag">Closed</span>
+        {{end}}
+        <span class="mono" style="font-size:0.84rem;color:var(--muted);">!{{.MR.Number}}</span>
+        <span class="mono" style="font-size:0.84rem;color:var(--muted);">
+          <strong>{{.MR.SourceBranch}}</strong> &rarr; <strong>{{.MR.TargetBranch}}</strong>
+        </span>
+      </div>
+      <h2 style="margin:0 0 6px;font-size:1.3rem;">{{.MR.Title}}</h2>
+      <div style="font-size:0.85rem;color:var(--muted);">
+        Opened by <strong>{{.MR.Author}}</strong> &middot; {{.CreatedAtLabel}}
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <a class="btn" href="{{.Repo.BasePath}}/-/mrs">&larr; All MRs</a>
+    </div>
+  </div>
+  {{if .DescriptionHTML}}
+    <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);">
+      <article class="markdown-body">{{.DescriptionHTML}}</article>
+    </div>
+  {{end}}
+</div>
+
+{{if eq .MR.State "merged"}}
+  <div class="card" style="margin-bottom:18px;border-color:#7c3aed;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div>
+        <span class="badge badge-mirror" style="margin-right:8px;">Merged</span>
+        Merged into <code class="mono">{{.MR.TargetBranch}}</code> by <strong>{{.MR.MergedBy}}</strong>
+        {{if .MR.MergeMethod}}via <code class="mono">{{.MR.MergeMethod}}</code>{{end}}
+        {{if .MergedAtLabel}}&middot; {{.MergedAtLabel}}{{end}}
+      </div>
+      {{if .MergeCommitURL}}
+        <a class="btn mono" href="{{.MergeCommitURL}}">Commit {{.ShortMergeSHA}} &rarr;</a>
+      {{end}}
+    </div>
+  </div>
+{{else if eq .MR.State "closed"}}
+  <div class="card" style="margin-bottom:18px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div style="color:var(--muted);">This merge request is closed{{if .ClosedAtLabel}} ({{.ClosedAtLabel}}){{end}}.</div>
+      {{if .Repo.CanPush}}
+        <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/reopen" style="margin:0;">
+          <button type="submit" class="btn">Reopen</button>
+        </form>
+      {{end}}
+    </div>
+  </div>
+{{else}}
+  <div class="card" style="margin-bottom:18px;">
+    {{if or .CIRun .ReleasePreviewTag}}
+      <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          {{if .CIRun}}
+            <a class="badge {{.CIClass}}" href="{{.CIRunURL}}">CI #{{.CIRun.Number}}: {{.CIRun.Status}}</a>
+            <span style="font-size:0.84rem;color:var(--muted);">for latest commit <code class="mono">{{slice .CIRun.CommitSHA 0 8}}</code></span>
+          {{end}}
+          {{if .ReleasePreviewTag}}
+            <span class="badge badge-pub mono">Will release {{.ReleasePreviewTag}} on merge</span>
+          {{end}}
+        </div>
+        {{if .CIJobs}}
+          <div class="ci-checks-list">
+            {{range .CIJobs}}
+              <a class="ci-check-pill ci-check-{{.Status}}" href="{{.URL}}" title="{{.Name}}: {{.Status}} ({{.Duration}})">
+                <span class="ci-check-icon">{{.Icon}}</span>
+                <strong class="mono">{{.Name}}</strong>
+                <span style="color:var(--muted);">{{.Status}}</span>
+                {{if ne .Duration "—"}}<span class="mono" style="color:var(--muted);font-size:0.74rem;">{{.Duration}}</span>{{end}}
+              </a>
+            {{end}}
+          </div>
+        {{end}}
+      </div>
+    {{end}}
+    {{if or .SourceMissing .TargetMissing}}
+      <div style="color:var(--danger);font-size:0.9rem;margin-bottom:12px;">
+        {{if .SourceMissing}}Source branch <code class="mono">{{.MR.SourceBranch}}</code> no longer exists.{{end}}
+        {{if .TargetMissing}}Target branch <code class="mono">{{.MR.TargetBranch}}</code> no longer exists.{{end}}
+      </div>
+    {{else if .MergeCheckErr}}
+      <div class="alert">{{.MergeCheckErr}}</div>
+    {{else if .MergeCheck}}
+      {{if .MergeCheck.AlreadyMerged}}
+        <div style="color:var(--muted);font-size:0.9rem;margin-bottom:12px;">
+          <code class="mono">{{.MR.SourceBranch}}</code> has no unmerged commits relative to <code class="mono">{{.MR.TargetBranch}}</code>.
+        </div>
+      {{else if .MergeCheck.Mergeable}}
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
+          <span class="badge badge-pub">Ready to merge</span>
+          <span style="font-size:0.88rem;color:var(--muted);">
+            {{if .MergeCheck.CanFastForward}}Clean fast-forward available (merge commit and squash also supported).{{else}}No conflicting files — ready for merge commit or squash.{{end}}
+          </span>
+        </div>
+        {{if .Repo.CanPush}}
+          {{if and .RequireSignedPushes (not .MergeCheck.CanFastForward)}}
+            <div style="color:var(--muted);font-size:0.88rem;">Fast-forward merge is required when <code class="mono">require_signed_pushes</code> is enabled; rebase <code class="mono">{{.MR.SourceBranch}}</code> onto <code class="mono">{{.MR.TargetBranch}}</code> locally with signed commits and push.</div>
+          {{else}}
+            <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/merge" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <input type="hidden" name="head_sha" value="{{.LiveHeadSHA}}">
+              <select name="method" class="ref-select" aria-label="Merge strategy">
+                {{if not .RequireSignedPushes}}
+                  <option value="merge">Merge commit</option>
+                  <option value="squash">Squash and merge</option>
+                {{end}}
+                {{if .MergeCheck.CanFastForward}}<option value="ff">Fast-forward</option>{{end}}
+              </select>
+              {{if .Repo.CanDelete}}
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.86rem;color:var(--muted);cursor:pointer;">
+                  <input type="checkbox" name="delete_source" value="1">
+                  Delete <code class="mono">{{.MR.SourceBranch}}</code>
+                </label>
+              {{end}}
+              <button type="submit" class="btn btn-primary">Merge</button>
+            </form>
+          {{end}}
+        {{end}}
+      {{else}}
+        <div style="margin-bottom:12px;">
+          <span class="badge badge-warn" style="margin-right:8px;">Merge conflict</span>
+          <span style="font-size:0.9rem;">Conflicting file(s): <code class="mono">{{join .MergeCheck.Conflicts ", "}}</code></span>
+          <p style="margin:8px 0 0;font-size:0.84rem;color:var(--muted);">Resolve locally with <code class="mono">git fetch origin &amp;&amp; git rebase origin/{{.MR.TargetBranch}}</code> and push to update this MR.</p>
+        </div>
+      {{end}}
+    {{end}}
+    {{if .Repo.CanPush}}
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
+        <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/close" style="margin:0;">
+          <button type="submit" class="btn">Close MR</button>
+        </form>
+      </div>
+    {{end}}
+  </div>
+{{end}}
+
+{{if .Commits}}
+  <details class="card collapsible-card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+    <summary class="blob-header">
+      <strong><span class="collapsible-caret">&#9656;</span>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
+      <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.MR.TargetBranch}} &rarr; {{.MR.SourceBranch}}</span>
+    </summary>
+    <div style="overflow-x:auto;">
+      <table>
+        <tbody>
+          {{range .Commits}}
+            <tr>
+              <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
+              <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
+              <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
+              <td class="mono" style="text-align:right;white-space:nowrap;">
+                {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
+                <a href="{{.URL}}">{{.ShortHash}}</a>
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+{{end}}
+
+<div class="card" style="margin-bottom:20px;">
+  <h3 style="margin:0 0 14px;font-size:1.05rem;">Discussion ({{len .Comments}})</h3>
+  {{range .Comments}}
+    <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:12px;">
+      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span><strong>{{.Author}}</strong> &middot; {{.CreatedAt}}</span>
+        {{if .FilePath}}<span class="badge badge-tag mono">{{.FilePath}}:{{.Line}}</span>{{end}}
+      </div>
+      <article class="markdown-body">{{.BodyHTML}}</article>
+    </div>
+  {{end}}
+  {{if .CanComment}}
+    <form method="POST" action="{{.Repo.BasePath}}/-/mrs/{{.MR.Number}}/comment">
+      <div class="field">
+        <label for="mr-comment-body">Leave a comment</label>
+        <textarea id="mr-comment-body" name="body" rows="3" placeholder="Add a review note or comment (Markdown supported)..." required style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:0.9rem;"></textarea>
+      </div>
+      <button type="submit" class="btn btn-primary">Comment</button>
+    </form>
+  {{end}}
+</div>
+
+{{if .Files}}
+  <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-comment-url="{{.CommentURL}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}" data-scope-key="mr:{{.Repo.OCIRepo}}:{{.MR.Number}}">
+  <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
+    Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
+    (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
+     <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
+    {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
+  </div>
+
+  {{range .Files}}
+    <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="blob-header">
+        <div class="mono" style="font-size:0.84rem;">
+          <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
+          <strong>{{.Name}}</strong>
+        </div>
+        <div class="mono" style="font-size:0.8rem;">
+          {{if .IsBinary}}
+            <span style="color:var(--muted);">binary</span>
+          {{else}}
+            <span style="color:#16a34a;">+{{.Added}}</span>
+            <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
+          {{end}}
+        </div>
+      </div>
+      {{if not .IsBinary}}
+        <div class="code-wrap">
+          <table class="diff-table">
+            <tbody>
+              {{range .Lines}}
+                <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{end}}
+    </div>
+  {{end}}
+  </div>
+{{end}}

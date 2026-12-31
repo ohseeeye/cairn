@@ -1,0 +1,82 @@
+
+<div class="card" style="margin-bottom:18px;">
+  <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;">
+    <div>
+      <h2 style="margin:0 0 6px;font-size:1.2rem;">{{.Commit.Subject}}</h2>
+      {{if .Commit.Body}}<pre class="readme" style="margin:8px 0 12px;color:var(--muted);">{{.Commit.Body}}</pre>{{end}}
+      <div style="font-size:0.86rem;color:var(--muted);">
+        <strong>{{.Commit.AuthorName}}</strong> &lt;{{.Commit.AuthorMail}}&gt; &middot; {{.Commit.When}}
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      {{if .Commit.CIStatus}}
+        <a class="badge {{.Commit.CIClass}}" href="{{.Commit.CIRunURL}}">CI #{{.Commit.CIRunNumber}}: {{.Commit.CIStatus}}</a>
+      {{end}}
+      {{if eq .Commit.SigStatus "verified"}}
+        <span class="badge badge-pub" title="Signed by {{.Commit.SigSigner}} ({{.Commit.SigFormat}} {{.Commit.SigKeyID}})">Verified</span>
+      {{else if eq .Commit.SigStatus "unverified"}}
+        <span class="badge badge-tag" title="{{.Commit.SigReason}}">Unverified</span>
+      {{else if eq .Commit.SigStatus "invalid"}}
+        <span class="badge badge-warn" title="{{.Commit.SigReason}}">Invalid signature</span>
+      {{end}}
+      <span class="badge badge-tag">{{.Commit.ShortHash}}</span>
+      <a class="btn" href="{{.Commit.TreeURL}}">Browse files</a>
+    </div>
+  </div>
+  {{if .Commit.SigStatus}}
+    <div style="margin-top:10px;font-size:0.82rem;color:var(--muted);">
+      {{if eq .Commit.SigStatus "verified"}}
+        Signed by <strong>{{.Commit.SigSigner}}</strong> via <code class="mono">{{.Commit.SigFormat}}</code>{{if .Commit.SigKeyID}} (<code class="mono">{{.Commit.SigKeyID}}</code>){{end}}
+      {{else}}
+        Signature ({{.Commit.SigFormat}}): {{.Commit.SigReason}}{{if .Commit.SigKeyID}} · <code class="mono">{{.Commit.SigKeyID}}</code>{{end}}
+      {{end}}
+    </div>
+  {{end}}
+  {{if .Commit.Parents}}
+    <div style="margin-top:10px;font-size:0.82rem;color:var(--muted);" class="mono">
+      Parents:
+      {{range .Commit.Parents}}
+        <a href="{{$.Repo.BasePath}}/-/commit/{{.}}">{{slice . 0 8}}</a>
+      {{end}}
+    </div>
+  {{end}}
+</div>
+
+<div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-scope-key="commit:{{.Repo.OCIRepo}}:{{.Commit.Hash}}">
+<div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
+  Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
+  (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
+   <span style="color:var(--danger);font-weight:600;">-{{.TotalDel}}</span>)
+  {{if .DiffTrimmed}}<span class="badge badge-tag" style="margin-left:8px;">diff truncated</span>{{end}}
+</div>
+
+{{range .Files}}
+  <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+    <div class="blob-header">
+      <div class="mono" style="font-size:0.84rem;">
+        <span class="badge badge-tag" style="margin-right:6px;">{{.Status}}</span>
+        <strong>{{.Name}}</strong>
+      </div>
+      <div class="mono" style="font-size:0.8rem;">
+        {{if .IsBinary}}
+          <span style="color:var(--muted);">binary</span>
+        {{else}}
+          <span style="color:#16a34a;">+{{.Added}}</span>
+          <span style="color:var(--danger);margin-left:6px;">-{{.Deleted}}</span>
+        {{end}}
+      </div>
+    </div>
+    {{if not .IsBinary}}
+      <div class="code-wrap">
+        <table class="diff-table">
+          <tbody>
+            {{range .Lines}}
+              <tr class="{{.Class}}"><td class="lc">{{.Text}}</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+  </div>
+{{end}}
+</div>

@@ -1,0 +1,98 @@
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<form class="search-bar" method="GET" action="/">
+  {{if .SelectedType}}<input type="hidden" name="type" value="{{.SelectedType}}">{{end}}
+  {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
+  {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
+  {{if ne .SelectedSort "name"}}<input type="hidden" name="sort" value="{{.SelectedSort}}">{{end}}
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages..." autofocus>
+  <button type="submit" class="btn btn-primary">Search</button>
+  {{if .Query}}<a class="btn" href="{{.ClearQueryURL}}">Clear</a>{{end}}
+  {{if .CanCreateRepo}}<a class="btn" href="{{.NewRepoURL}}">+ New Repo</a>{{end}}
+</form>
+
+{{if gt (len .Tabs) 1}}
+  <nav class="git-tabbar" aria-label="Filter by artifact type">
+    {{range .Tabs}}
+      <a class="git-tab {{if .Active}}active{{end}}" href="{{.URL}}">
+        <span>{{.Label}}</span>
+        <span class="tab-count">{{.Count}}</span>
+      </a>
+    {{end}}
+  </nav>
+{{end}}
+
+{{if or .HasCached .LabelFilter (and .SortTabs (or .Items (ne .SelectedSort "name"))) .Items}}
+  <div class="catalog-toolbar">
+    <div class="catalog-toolbar-group">
+      <span style="font-size:0.84rem;color:var(--muted);">{{.FilteredCount}} {{if eq .FilteredCount 1}}repository{{else}}repositories{{end}}</span>
+      {{if .LabelFilter}}
+        <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter" style="padding:3px 9px;font-size:0.78rem;">label: {{.LabelFilter}} &times;</a>
+      {{end}}
+    </div>
+    <div class="catalog-toolbar-group">
+      {{if .HasCached}}
+        <select class="ref-select" aria-label="Filter by origin" onchange="if(this.value)location.href=this.value">
+          {{range .OriginTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Origin: {{.Label}} ({{.Count}})</option>
+          {{end}}
+        </select>
+      {{end}}
+      {{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
+        <select class="ref-select" aria-label="Sort repositories" onchange="if(this.value)location.href=this.value">
+          {{range .SortTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Sort: {{.Label}}</option>
+          {{end}}
+        </select>
+      {{end}}
+    </div>
+  </div>
+{{end}}
+
+{{if .Items}}
+  <div class="repo-list">
+    {{range .Items}}
+      <div class="repo-row">
+        <div class="repo-main">
+          <div class="repo-title">
+            <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
+            <a class="repo-name" href="{{.DetailURL}}">{{.DisplayName}}</a>
+            {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
+            {{if .IsPublic}}<a class="badge badge-pub" href="/?label=visibility%3Apublic">Public</a>{{end}}
+            {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
+            {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
+          </div>
+          {{if .Description}}<p class="repo-desc">{{.Description}}</p>{{end}}
+        </div>
+        <div class="repo-meta">
+          {{if gt .TagCount 0}}<span>{{.TagCount}} {{if eq .Ecosystem "oci"}}tags{{else}}versions{{end}}</span>{{end}}
+          {{if .UpdatedLabel}}<span>{{.UpdatedLabel}}</span>{{end}}
+          <a href="{{.OCIURL}}" title="Inspect raw OCI repository">OCI &rarr;</a>
+        </div>
+      </div>
+    {{end}}
+  </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.FilteredCount}}</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
+{{else}}
+  <div class="card empty">
+    <h2>{{if .Query}}No matching repositories or packages{{else}}Registry is empty{{end}}</h2>
+    <p>{{if .Query}}Try clearing your search query or switching ecosystem tabs.{{else}}Push a container image to <code class="mono">/v2/</code> or publish a package to <code class="mono">/pkg/go</code>, <code class="mono">/pkg/npm</code>, <code class="mono">/pkg/pypi</code>, <code class="mono">/pkg/cargo</code>, or <code class="mono">/pkg/nuget</code>.{{end}}</p>
+    <p style="margin-top:16px;"><a class="btn" href="/status">View Registry Endpoints &amp; Status</a></p>
+  </div>
+{{end}}
