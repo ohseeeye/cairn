@@ -82,6 +82,21 @@ func ciStatusBadgeClass(status string) string {
 	}
 }
 
+func ciStatusIcon(status string) string {
+	switch status {
+	case storage.CIStatusPassed:
+		return "✓"
+	case storage.CIStatusFailed:
+		return "✕"
+	case storage.CIStatusRunning:
+		return "●"
+	case storage.CIStatusQueued:
+		return "◷"
+	default:
+		return "○"
+	}
+}
+
 func formatCIDuration(started, finished *time.Time) string {
 	if started == nil {
 		return "—"
@@ -442,7 +457,7 @@ const gitCIDetailContentHTML = `
 </div>
 
 {{range .Jobs}}
-  <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+  <div id="job-{{.Name}}" class="card" style="padding:0;overflow:hidden;margin-bottom:16px;scroll-margin-top:80px;">
     <div class="blob-header">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="badge {{.StatusClass}}">{{.Status}}</span>

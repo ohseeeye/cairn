@@ -338,6 +338,21 @@ const layoutHTML = `<!DOCTYPE html>
       display: inline-block; width: 1em; color: var(--muted); transition: transform 0.12s ease;
     }
     .collapsible-card[open] .collapsible-caret { transform: rotate(90deg); }
+    .ci-checks-list {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;
+    }
+    .ci-check-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface-2);
+      color: var(--text); font-size: 0.8rem; text-decoration: none;
+    }
+    .ci-check-pill:hover { border-color: var(--accent); text-decoration: none; }
+    .ci-check-icon { font-weight: 700; font-size: 0.82rem; }
+    .ci-check-passed .ci-check-icon { color: #16a34a; }
+    .ci-check-failed .ci-check-icon { color: var(--danger); }
+    .ci-check-running .ci-check-icon, .ci-check-queued .ci-check-icon { color: var(--accent); }
+    .ci-check-skipped .ci-check-icon, .ci-check-canceled .ci-check-icon { color: var(--muted); }
     .breadcrumbs {
       display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
       margin-bottom: 12px; font-size: 0.88rem; color: var(--muted);

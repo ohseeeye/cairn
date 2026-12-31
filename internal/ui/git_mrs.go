@@ -68,6 +68,15 @@ type gitMRCommentView struct {
 	Side      string
 }
 
+type gitMRCIJobView struct {
+	Name        string
+	Status      string
+	StatusClass string
+	Icon        string
+	Duration    string
+	URL         string
+}
+
 type gitMRDetailPageData struct {
 	basePageData
 	Repo                gitRepoHeader
@@ -95,6 +104,7 @@ type gitMRDetailPageData struct {
 	CIRun               *storage.CIRun
 	CIClass             string
 	CIRunURL            string
+	CIJobs              []gitMRCIJobView
 	ReleasePreviewTag   string
 	DiffDataURL         string
 	DiffFileURL         string
@@ -495,11 +505,24 @@ func (h *handler) renderGitMRDetail(
 
 	var ciRun *storage.CIRun
 	var ciClass, ciRunURL, releasePreview string
+	var ciJobs []gitMRCIJobView
 	if h.opts.CIStore != nil && headSHA != "" {
 		if run, err := h.opts.CIStore.LatestCIRunForCommit(r.Context(), ociRepo, headSHA); err == nil && run != nil {
 			ciRun = run
 			ciClass = ciStatusBadgeClass(run.Status)
 			ciRunURL = fmt.Sprintf("%s/-/ci/%d", header.BasePath, run.Number)
+			if _, jobs, err := h.opts.CIStore.GetCIRun(r.Context(), ociRepo, run.Number); err == nil {
+				for _, j := range jobs {
+					ciJobs = append(ciJobs, gitMRCIJobView{
+						Name:        j.Name,
+						Status:      j.Status,
+						StatusClass: ciStatusBadgeClass(j.Status),
+						Icon:        ciStatusIcon(j.Status),
+						Duration:    formatCIDuration(j.StartedAt, j.FinishedAt),
+						URL:         ciRunURL + "#job-" + url.PathEscape(j.Name),
+					})
+				}
+			}
 		}
 	}
 	if mr.State == storage.MRStateOpen && h.opts.CIManager != nil && !sourceMissing && !targetMissing {
@@ -531,6 +554,7 @@ func (h *handler) renderGitMRDetail(
 		CIRun:               ciRun,
 		CIClass:             ciClass,
 		CIRunURL:            ciRunURL,
+		CIJobs:              ciJobs,
 		ReleasePreviewTag:   releasePreview,
 		DiffDataURL:         fmt.Sprintf("%s/-/diff-data?mr=%d", header.BasePath, mr.Number),
 		DiffFileURL:         header.BasePath + "/-/diff-file",
@@ -981,13 +1005,27 @@ const gitMRDetailContentHTML = `
 {{else}}
   <div class="card" style="margin-bottom:18px;">
     {{if or .CIRun .ReleasePreviewTag}}
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
-        {{if .CIRun}}
-          <a class="badge {{.CIClass}}" href="{{.CIRunURL}}">CI #{{.CIRun.Number}}: {{.CIRun.Status}}</a>
-          <span style="font-size:0.84rem;color:var(--muted);">for latest commit <code class="mono">{{slice .CIRun.CommitSHA 0 8}}</code></span>
-        {{end}}
-        {{if .ReleasePreviewTag}}
-          <span class="badge badge-pub mono">Will release {{.ReleasePreviewTag}} on merge</span>
+      <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          {{if .CIRun}}
+            <a class="badge {{.CIClass}}" href="{{.CIRunURL}}">CI #{{.CIRun.Number}}: {{.CIRun.Status}}</a>
+            <span style="font-size:0.84rem;color:var(--muted);">for latest commit <code class="mono">{{slice .CIRun.CommitSHA 0 8}}</code></span>
+          {{end}}
+          {{if .ReleasePreviewTag}}
+            <span class="badge badge-pub mono">Will release {{.ReleasePreviewTag}} on merge</span>
+          {{end}}
+        </div>
+        {{if .CIJobs}}
+          <div class="ci-checks-list">
+            {{range .CIJobs}}
+              <a class="ci-check-pill ci-check-{{.Status}}" href="{{.URL}}" title="{{.Name}}: {{.Status}} ({{.Duration}})">
+                <span class="ci-check-icon">{{.Icon}}</span>
+                <strong class="mono">{{.Name}}</strong>
+                <span style="color:var(--muted);">{{.Status}}</span>
+                {{if ne .Duration "—"}}<span class="mono" style="color:var(--muted);font-size:0.74rem;">{{.Duration}}</span>{{end}}
+              </a>
+            {{end}}
+          </div>
         {{end}}
       </div>
     {{end}}
