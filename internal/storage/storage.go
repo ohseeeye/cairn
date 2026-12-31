@@ -4,10 +4,12 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"time"
 
 	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 const (
@@ -27,6 +29,76 @@ const (
 // that can remove an empty repository record once temporary staged blobs are deleted.
 type EmptyRepoPruner interface {
 	PruneEmptyRepository(ctx context.Context, repo string) error
+}
+
+// RepositoryDeleter is optionally implemented by storage backends (such as
+// SQLite) that support atomic removal of an entire OCI repository, including
+// all of its tags, manifests, and repository-scoped blob links. Shared
+// content-addressed blobs remain on disk until reclaimed by garbage collection.
+type RepositoryDeleter interface {
+	DeleteRepository(ctx context.Context, repo string) error
+}
+
+// DeleteRepository removes an entire OCI repository from reg. If reg (or a
+// wrapped layer) implements [RepositoryDeleter], it performs an atomic
+// repository deletion. Otherwise it falls back to deleting all tags (including
+// internal metadata tags such as _index and _refs), best-effort deleting their
+// manifests, and pruning the empty repository when supported.
+func DeleteRepository(ctx context.Context, reg oci.Registry, repo string) error {
+	if reg == nil {
+		return oci.ErrNameUnknown
+	}
+	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
+		return oci.ErrNameInvalid
+	}
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
+		return oci.ErrDenied
+	}
+	if d, ok := oci.As[RepositoryDeleter](reg); ok {
+		return d.DeleteRepository(ctx, repo)
+	}
+
+	var tags []string
+	for tag, err := range reg.Tags(ctx, repo, nil) {
+		if err != nil {
+			return err
+		}
+		tags = append(tags, tag)
+	}
+	if len(tags) == 0 {
+		found := false
+		for name, err := range reg.Repositories(ctx, "") {
+			if err != nil {
+				return err
+			}
+			if name == repo {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return oci.ErrNameUnknown
+		}
+	}
+
+	var digests []oci.Digest
+	seenDigests := make(map[oci.Digest]bool, len(tags))
+	for _, tag := range tags {
+		if desc, err := reg.ResolveTag(ctx, repo, tag); err == nil && desc.Digest != "" && !seenDigests[desc.Digest] {
+			seenDigests[desc.Digest] = true
+			digests = append(digests, desc.Digest)
+		}
+		if err := reg.DeleteTag(ctx, repo, tag); err != nil && !errors.Is(err, oci.ErrManifestUnknown) && !errors.Is(err, oci.ErrNameUnknown) {
+			return err
+		}
+	}
+	for _, dig := range digests {
+		_ = reg.DeleteManifest(ctx, repo, dig)
+	}
+	if pruner, ok := oci.As[EmptyRepoPruner](reg); ok {
+		_ = pruner.PruneEmptyRepository(ctx, repo)
+	}
+	return nil
 }
 
 // CatalogSearch provides filtered repository catalog queries returning

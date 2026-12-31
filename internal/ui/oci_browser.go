@@ -83,6 +83,8 @@ type ociTagsPageData struct {
 	IsPublic      bool
 	UserLabels    []labelPill
 	CanEditLabels bool
+	ShowSettings  bool
+	SettingsURL   string
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -466,6 +468,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		IsPublic:      isPublic,
 		UserLabels:    userLabels,
 		CanEditLabels: h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess,
+		ShowSettings:  h.canAccessRepoSettings(p, repo) || isMirrored,
+		SettingsURL:   "/_oci/" + repo + "/-/settings",
 		CurrentURL:    "/_oci/" + repo + "/tags/list",
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -751,6 +755,10 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 }
 
 func (h *handler) handleOCISubroute(w http.ResponseWriter, r *http.Request, p auth.Principal, repo, sub string) {
+	if sub == "settings" {
+		h.handleOCISettings(w, r, p, repo)
+		return
+	}
 	kind, tail, ok := strings.Cut(sub, "/")
 	if !ok || tail == "" {
 		http.NotFound(w, r)
@@ -1142,6 +1150,46 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 			return
 		}
 		redirectWith(tagsURL, "msg", fmt.Sprintf("Deleted manifest %s", shortDigest(dig)))
+
+	case "delete-repo":
+		if !p.Can(repo, auth.ActionDelete) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		settingsURL := safeNextURL(r.FormValue("settings_url"))
+		if settingsURL == "/" {
+			settingsURL = "/_oci/" + repo + "/-/settings"
+		}
+		if isMirrored {
+			redirectWith(settingsURL, "err", "cannot delete a mirrored repository (remove it from mirrors.oci first)")
+			return
+		}
+		confirm := strings.TrimSpace(r.FormValue("confirm"))
+		okConfirm, canonDisplay := confirmMatchesRepo(confirm, repo)
+		if !okConfirm {
+			redirectWith(settingsURL, "err", fmt.Sprintf("Confirmation must match %q", canonDisplay))
+			return
+		}
+		if err := storage.DeleteRepository(r.Context(), h.scopedReg, repo); err != nil {
+			redirectWith(settingsURL, "err", "failed to delete repository: "+err.Error())
+			return
+		}
+		cleanupCtx := context.WithoutCancel(r.Context())
+		if h.opts.Labels != nil {
+			_ = h.opts.Labels.DeleteRepoLabels(cleanupCtx, repo)
+		}
+		if h.opts.MergeRequests != nil {
+			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+		}
+		if h.opts.CIStore != nil {
+			_ = h.opts.CIStore.DeleteRepoCIRuns(cleanupCtx, repo)
+		}
+		next := safeNextURL(r.FormValue("next"))
+		if isCached {
+			redirectWith(next, "msg", fmt.Sprintf("Purged cached repository %s", canonDisplay))
+			return
+		}
+		redirectWith(next, "msg", fmt.Sprintf("Deleted %s", canonDisplay))
 
 	case "labels":
 		if h.opts.Labels == nil || !p.FullAccess {

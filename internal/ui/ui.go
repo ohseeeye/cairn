@@ -10,7 +10,7 @@
 //   - GET  /_oci                                    Native OCI Explorer repository index
 //   - GET  /_oci, /_oci/<repo>/tags/list, /_oci/<repo>:<tag>, /_oci/<repo>@<digest>
 //     Native OCI tag, manifest, layer & referrer inspector
-//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest,labels}
+//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest,delete-repo,labels}
 //     CSRF-protected, permission-scoped OCI management
 //   - GET  /_login, POST /_login, POST /_logout     Browser session authentication
 package ui

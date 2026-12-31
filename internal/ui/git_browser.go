@@ -246,6 +246,7 @@ type gitSettingsPageData struct {
 	basePageData
 	Repo     gitRepoHeader
 	Branches []string
+	Settings repoSettingsData
 }
 
 func redirectWithFlash(w http.ResponseWriter, r *http.Request, target, key, val string) {
@@ -1521,6 +1522,7 @@ func (h *handler) renderGitSettings(
 		basePageData: h.baseData(r, p, "Settings · "+displayName, "catalog"),
 		Repo:         header,
 		Branches:     branches,
+		Settings:     h.buildRepoSettings(p, ociRepo, displayName, "Git repository", header.BasePath+"/-/settings", "/?type=git", true),
 	}
 	renderTemplate(w, r, gitSettingsTmpl, data)
 }

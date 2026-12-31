@@ -407,6 +407,19 @@ func runServe(args []string, stderr io.Writer) error {
 	srvOpts := &server.Options{
 		PackagesHandler: pkgRouter,
 		ReadyCheck:      st.readyCheck,
+		DeleteBackend:   st.hosted,
+		OnDeleteRepository: func(delCtx context.Context, repo string) {
+			cleanupCtx := context.WithoutCancel(delCtx)
+			if st.labels != nil {
+				_ = st.labels.DeleteRepoLabels(cleanupCtx, repo)
+			}
+			if st.mergeRequests != nil {
+				_ = st.mergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+			}
+			if st.ciRuns != nil {
+				_ = st.ciRuns.DeleteRepoCIRuns(cleanupCtx, repo)
+			}
+		},
 	}
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {

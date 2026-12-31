@@ -3,6 +3,8 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
@@ -117,4 +119,39 @@ func (r *Registry) PruneEmptyRepository(ctx context.Context, repo string) error 
 		}
 		return execute(conn, "DELETE FROM repository WHERE id=?", id)
 	})
+}
+
+// DeleteRepository atomically removes repo and all of its tags, manifests,
+// repository-blob links, tag history, and upload records. Content-addressed
+// blob files in blobs/ are left intact so other repositories sharing the same
+// digest are unaffected; unreferenced blobs are reclaimed by GC.
+func (r *Registry) DeleteRepository(ctx context.Context, repo string) error {
+	var uploadSessions []string
+	err := r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		id, err := repository(conn, repo, false)
+		if err != nil {
+			return err
+		}
+		if err := rows(conn, "SELECT session FROM upload WHERE repository_id=?", func(s *sqlite.Stmt) error {
+			uploadSessions = append(uploadSessions, s.ColumnText(0))
+			return nil
+		}, id); err != nil {
+			return err
+		}
+		// Delete manifests first because manifests references repository_blob
+		// without ON DELETE CASCADE; deleting manifests cascades tag,
+		// manifest_blob, manifest_manifest, and manifest_annotations.
+		if err := execute(conn, "DELETE FROM manifests WHERE repository_id=?", id); err != nil {
+			return err
+		}
+		// Deleting repository cascades repository_blob, tag_history, and upload.
+		return execute(conn, "DELETE FROM repository WHERE id=?", id)
+	})
+	if err != nil {
+		return err
+	}
+	for _, sess := range uploadSessions {
+		_ = os.Remove(filepath.Join(r.dir, "uploads", sess))
+	}
+	return nil
 }

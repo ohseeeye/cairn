@@ -7,7 +7,7 @@ var (
 	gitCommitDetailTmpl = mustParsePage("git_commit_detail", gitRepoHeaderHTML+gitCommitDetailContentHTML)
 	gitRefsTmpl         = mustParsePage("git_refs", gitRepoHeaderHTML+gitRefsContentHTML)
 	gitCompareTmpl      = mustParsePage("git_compare", gitRepoHeaderHTML+gitCompareContentHTML)
-	gitSettingsTmpl     = mustParsePage("git_settings", gitRepoHeaderHTML+gitSettingsContentHTML)
+	gitSettingsTmpl     = mustParsePage("git_settings", gitRepoHeaderHTML+gitSettingsContentHTML+repoSettingsCardsHTML)
 	gitNewRepoTmpl      = mustParsePage("git_new_repo", gitNewRepoContentHTML)
 )
 
@@ -33,42 +33,11 @@ const gitRepoHeaderHTML = `
       <span class="badge badge-tag">{{.Repo.PackCount}} pack{{if ne .Repo.PackCount 1}}s{{end}}</span>
       {{if .Repo.HasBundle}}<span class="badge badge-tag">bundle-uri</span>{{end}}
       {{if .Repo.IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
-      {{range .Repo.UserLabels}}
-        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
-          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
-          {{if $.Repo.CanEditLabels}}
-            <form method="POST" action="/_manage/{{$.Repo.OCIRepo}}/labels" style="display:inline;margin:0;">
-              <input type="hidden" name="op" value="delete">
-              <input type="hidden" name="key" value="{{.Key}}">
-              <input type="hidden" name="next" value="{{$.Repo.CurrentURL}}">
-              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
-            </form>
-          {{end}}
-        </span>
-      {{end}}
+      {{range .Repo.UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
     </div>
     <h1><a href="{{.Repo.BasePath}}" style="color:var(--text);">{{.Repo.DisplayName}}</a></h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    {{if .Repo.CanEditLabels}}
-      <form method="POST" action="/_manage/{{.Repo.OCIRepo}}/labels" style="margin:0;">
-        <input type="hidden" name="op" value="toggle-public">
-        <input type="hidden" name="next" value="{{.Repo.CurrentURL}}">
-        <button type="submit" class="btn">{{if .Repo.IsPublic}}Make Private{{else}}Make Public{{end}}</button>
-      </form>
-      <details style="position:relative;">
-        <summary class="btn" style="list-style:none;">+ Label</summary>
-        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
-          <form method="POST" action="/_manage/{{.Repo.OCIRepo}}/labels">
-            <input type="hidden" name="op" value="set">
-            <input type="hidden" name="next" value="{{.Repo.CurrentURL}}">
-            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
-            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
-            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
-          </form>
-        </div>
-      </details>
-    {{end}}
     {{if .Repo.ReleasesURL}}<a class="btn" href="{{.Repo.ReleasesURL}}">Releases &rarr;</a>{{end}}
     <a class="btn" href="{{.Repo.OCIURL}}">Inspect OCI &rarr;</a>
   </div>
@@ -571,17 +540,6 @@ const gitSettingsContentHTML = `
         <input name="branch" type="text" value="{{.Repo.DefaultBranch}}" placeholder="main" required style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);">
       {{end}}
       <button type="submit" class="btn btn-primary">Update default branch</button>
-    </form>
-  </div>
-{{end}}
-
-{{if .Repo.CanDelete}}
-  <div class="card" style="border-color:var(--danger);">
-    <h2 style="margin:0 0 8px;font-size:1.1rem;color:var(--danger);">Danger Zone</h2>
-    <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">Deleting <code class="mono">{{.Repo.DisplayName}}</code> removes its <code class="mono">_refs</code> tag and labels. Underlying pack blobs will be reclaimed by garbage collection.</p>
-    <form method="POST" action="{{.Repo.BasePath}}/-/delete" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-      <input name="confirm" type="text" placeholder="Type {{.Repo.DisplayName}} to confirm" required style="min-width:260px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);">
-      <button type="submit" class="btn" style="border-color:var(--danger);color:var(--danger);">Delete repository</button>
     </form>
   </div>
 {{end}}

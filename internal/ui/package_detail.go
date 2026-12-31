@@ -72,10 +72,13 @@ type packageDetailData struct {
 	DistTags      map[string]string
 	Versions      []versionRow
 	IsCached      bool
+	IsMirrored    bool
 	Upstream      string
 	IsPublic      bool
 	UserLabels    []labelPill
 	CanEditLabels bool
+	ShowSettings  bool
+	SettingsURL   string
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -102,6 +105,10 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	if hasSub {
+		if subPart == "settings" {
+			h.handlePackageSettings(w, r, p, eco, repo)
+			return
+		}
 		h.handlePackageSubroute(w, r, p, eco, repo, subPart)
 		return
 	}
@@ -171,6 +178,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
+	isMirrored := h.isMirrored(repo)
 	hasMermaid := detail.basePageData.HasMermaid
 	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
 	detail.basePageData.HasMermaid = hasMermaid
@@ -179,10 +187,13 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	}
 	detail.OCIURL = "/_oci/" + repo + "/tags/list"
 	detail.IsCached = isCached
+	detail.IsMirrored = isMirrored
 	detail.Upstream = upstream
 	detail.IsPublic = isPublic
 	detail.UserLabels = userLabels
 	detail.CanEditLabels = h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess
+	detail.ShowSettings = h.canAccessRepoSettings(p, repo) || isMirrored
+	detail.SettingsURL = "/packages/" + eco + "/" + repo + "/-/settings"
 	detail.CurrentURL = "/packages/" + eco + "/" + repo
 	detail.FlashMsg = r.URL.Query().Get("msg")
 	detail.FlashErr = r.URL.Query().Get("err")
