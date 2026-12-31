@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"slices"
@@ -548,5 +549,186 @@ func TestContextCancellation(t *testing.T) {
 	}
 	if _, err := oci.All(r.Manifests(ctx, "team/app", nil)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled Manifests err = %v; want context.Canceled", err)
+	}
+}
+
+func TestCatalogBatched200ReposAndAnnotationQuery(t *testing.T) {
+	r, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	ctx := t.Context()
+	const (
+		totalRepos = 200
+		npmType    = "application/vnd.ohseeeye.npm.package.v1+json"
+		cargoType  = "application/vnd.ohseeeye.cargo.crate.v1+json"
+	)
+
+	for i := range totalRepos {
+		if i%10 == 0 {
+			repo := fmt.Sprintf("org/pkg-%03d/npm", i)
+			pushArtifact(t, r, repo, npmType, map[string]string{
+				"org.ohseeeye.npm.package":         fmt.Sprintf("@acme/sdk-%03d", i),
+				"org.opencontainers.image.version": "1.0.0",
+			}, []byte(fmt.Sprintf("npm-%d", i)), "1.0.0", "_index")
+		} else {
+			repo := fmt.Sprintf("crates/item-%03d/cargo", i)
+			pushArtifact(t, r, repo, cargoType, map[string]string{
+				"org.ohseeeye.cargo.crate": fmt.Sprintf("item-%03d", i),
+			}, []byte(fmt.Sprintf("cargo-%d", i)), "0.1.0")
+		}
+	}
+
+	all, err := oci.All(r.Catalog(ctx, nil))
+	if err != nil {
+		t.Fatalf("Catalog(all): %v", err)
+	}
+	if len(all) != totalRepos {
+		t.Fatalf("Catalog(all) count = %d; want %d", len(all), totalRepos)
+	}
+
+	// Query by scoped npm annotation (@acme) must match all 20 npm repos via batched annotations.
+	matched, err := oci.All(r.Catalog(ctx, &storage.CatalogParameters{Query: "@acme"}))
+	if err != nil {
+		t.Fatalf("Catalog(Query=@acme): %v", err)
+	}
+	if len(matched) != 20 {
+		t.Fatalf("Catalog(Query=@acme) count = %d; want 20", len(matched))
+	}
+	for _, s := range matched {
+		if s.TagCount != 2 {
+			t.Errorf("repo %s TagCount = %d; want 2", s.Name, s.TagCount)
+		}
+		if !slices.Equal(s.ArtifactTypes, []string{npmType}) {
+			t.Errorf("repo %s ArtifactTypes = %v; want [%s]", s.Name, s.ArtifactTypes, npmType)
+		}
+		if s.Annotations["org.ohseeeye.npm.package"] == "" {
+			t.Errorf("repo %s missing npm package annotation: %+v", s.Name, s.Annotations)
+		}
+	}
+}
+
+func TestChunkedUploadBuffered1MiBResume(t *testing.T) {
+	r, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	ctx := t.Context()
+	// 2.5 MiB payload written in 16 KiB chunks crosses two 1 MiB flush thresholds.
+	total := 2*1024*1024 + 512*1024
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*37 + 11) & 0xff)
+	}
+
+	split := 1*1024*1024 + 300*1024
+	w1, err := r.PushBlobChunked(ctx, "acme/buffered", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chunk = 16 * 1024
+	for off := 0; off < split; off += chunk {
+		end := min(off+chunk, split)
+		if _, err := w1.Write(payload[off:end]); err != nil {
+			t.Fatalf("Write part 1 at %d: %v", off, err)
+		}
+	}
+	if got := w1.Size(); got != int64(split) {
+		t.Fatalf("Size() after part 1 = %d; want %d", got, split)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatalf("Close part 1: %v", err)
+	}
+
+	w2, err := r.PushBlobChunkedResume(ctx, "acme/buffered", w1.ID(), -1, 0)
+	if err != nil {
+		t.Fatalf("PushBlobChunkedResume: %v", err)
+	}
+	if w2.Size() != int64(split) {
+		t.Fatalf("resumed Size() = %d; want %d", w2.Size(), split)
+	}
+	for off := split; off < total; off += chunk {
+		end := min(off+chunk, total)
+		if _, err := w2.Write(payload[off:end]); err != nil {
+			t.Fatalf("Write part 2 at %d: %v", off, err)
+		}
+	}
+	wantDigest := ocidigest.FromBytes(payload)
+	desc, err := w2.Commit(wantDigest)
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if desc.Size != int64(total) || desc.Digest != wantDigest {
+		t.Fatalf("committed desc = %+v; want size=%d digest=%s", desc, total, wantDigest)
+	}
+	rc, err := r.GetBlob(ctx, "acme/buffered", wantDigest)
+	if err != nil {
+		t.Fatalf("GetBlob: %v", err)
+	}
+	defer rc.Close()
+	gotBytes, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("readback mismatch (len=%d err=%v)", len(gotBytes), err)
+	}
+}
+
+func TestGCPreservesUserLabelsAndRefreshesCache(t *testing.T) {
+	r, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	ctx := t.Context()
+	labels, err := storage.NewCachedLabelStore(r, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Push two repos and remove their tags so both become empty repositories.
+	pushArtifact(t, r, "acme/public-empty", "", nil, []byte("a"), "v1")
+	pushArtifact(t, r, "cache/system-empty", "", nil, []byte("b"), "v1")
+
+	if err := labels.SetLabel(ctx, "acme/public-empty", storage.LabelVisibility, "public"); err != nil {
+		t.Fatal(err)
+	}
+	if err := labels.SetLabels(ctx, "cache/system-empty", map[string]string{
+		storage.LabelOrigin:     storage.OriginCached,
+		storage.LabelUpstream:   "dockerhub",
+		storage.LabelUpstreamID: "id-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.DeleteTag(ctx, "acme/public-empty", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DeleteTag(ctx, "cache/system-empty", "v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := storage.NewGCRunner(r, time.Hour, storage.GCOptions{GracePeriod: 0}, nil)
+	runner.SetAfterSweep(func(ctx context.Context, _ storage.GCStats) {
+		_ = labels.Refresh(ctx)
+	})
+	stats, err := runner.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("GCRunner.RunOnce: %v", err)
+	}
+	if stats.ReposDeleted != 2 {
+		t.Fatalf("ReposDeleted = %d; want 2", stats.ReposDeleted)
+	}
+
+	// User-configured visibility=public label must survive GC of the empty repo.
+	if got := labels.LookupLabels("acme/public-empty"); got[storage.LabelVisibility] != "public" {
+		t.Fatalf("expected visibility=public preserved after GC, got %v", got)
+	}
+	// System-only labels on cache/system-empty must be pruned AND reflected in CachedLabelStore.
+	if got := labels.LookupLabels("cache/system-empty"); len(got) != 0 {
+		t.Fatalf("expected system-only labels pruned and refreshed from cache, got %v", got)
 	}
 }

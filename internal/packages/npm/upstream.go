@@ -80,12 +80,8 @@ func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string
 		}
 		dist["tarball"] = tarballPublicURL(baseURL, h.deps.MountPrefix, pkgName, filename)
 	}
-	if len(captured) > 0 {
-		h.tarballMu.Lock()
-		for k, v := range captured {
-			h.tarballURLs[k] = v
-		}
-		h.tarballMu.Unlock()
+	for k, v := range captured {
+		h.tarballURLs.Set(k, v, time.Hour)
 	}
 	return json.Marshal(doc)
 }
@@ -155,9 +151,7 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 		return nil
 	}
 
-	h.tarballMu.RLock()
-	ref := h.tarballURLs[tarballCacheMapKey(u.Name, pkgName, filename)]
-	h.tarballMu.RUnlock()
+	ref, _ := h.tarballURLs.Get(tarballCacheMapKey(u.Name, pkgName, filename))
 	if ref.URL == "" {
 		// Best-effort hydrate URL and expected shasum from upstream packument when cache is cold.
 		key := u.Name + "\x00pack\x00" + pkgName
@@ -165,9 +159,7 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 			return packages.FetchUpstreamBytes(fetchCtx, u, fmt.Sprintf("%s/%s", u.URL, escapeUpstreamPkg(pkgName)), maxPackumentBytes, "application/json")
 		}); err == nil {
 			_, _ = h.rewritePackumentTarballs(u.Name, pkgName, u.URL, raw)
-			h.tarballMu.RLock()
-			ref = h.tarballURLs[tarballCacheMapKey(u.Name, pkgName, filename)]
-			h.tarballMu.RUnlock()
+			ref, _ = h.tarballURLs.Get(tarballCacheMapKey(u.Name, pkgName, filename))
 		}
 	}
 	targetURL := ref.URL

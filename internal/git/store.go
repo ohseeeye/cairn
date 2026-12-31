@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -58,7 +59,9 @@ const (
 	AnnotationHead = "org.ohseeeye.git.head"
 
 	refsTag                    = "_refs"
-	maxPackBytes               = 512 << 20 // 512 MiB
+	maxPackBytes               = 512 << 20 // 512 MiB client push cap
+	maxThinPackInflatedBytes   = 1 << 30   // 1 GiB inflated object cap during thin-pack resolution
+	largeObjectThreshold       = 4 << 20   // 4 MiB threshold for lazy FSObject streaming
 	maxCASRetries              = 10
 	defaultCompactionThreshold = 10 // L0 packs before tiered compaction
 	maxCachedIndexes           = 512
@@ -227,6 +230,12 @@ type Store struct {
 
 	idxMu    sync.RWMutex
 	idxCache map[oci.Digest][]byte
+
+	compactMu      sync.Mutex
+	compactRunning map[string]bool
+	compactPending map[string]bool
+	compactWG      sync.WaitGroup
+	closed         bool
 }
 
 // NewStore creates an OCI-backed Git store.
@@ -235,7 +244,25 @@ func NewStore(reg oci.Registry) *Store {
 		reg:                 reg,
 		compactionThreshold: defaultCompactionThreshold,
 		idxCache:            make(map[oci.Digest][]byte),
+		compactRunning:      make(map[string]bool),
+		compactPending:      make(map[string]bool),
 	}
+}
+
+// WaitCompaction blocks until all currently scheduled background compactions
+// finish.
+func (s *Store) WaitCompaction() {
+	s.compactWG.Wait()
+}
+
+// Close stops scheduling new background compactions and waits for any in-flight
+// compactions to complete cleanly before storage backends are closed.
+func (s *Store) Close() {
+	s.compactMu.Lock()
+	s.closed = true
+	clear(s.compactPending)
+	s.compactMu.Unlock()
+	s.compactWG.Wait()
 }
 
 // SetCompactionThreshold sets the pack count at which automatic compaction runs
@@ -522,10 +549,12 @@ type ObjectStore struct {
 	store   *Store
 	ociRepo string
 	packs   []PackEntry
+	blobFS  *ociBlobFS
 
 	mu        sync.Mutex
-	indexes   []*idxfile.MemoryIndex
+	indexes   []*lockedIndex
 	packfiles []*packfile.Packfile
+	packLocks []sync.Mutex
 	objCache  cache.Object
 }
 
@@ -533,13 +562,16 @@ var _ storer.EncodedObjectStorer = (*ObjectStore)(nil)
 
 // OpenObjectStore opens a read-only EncodedObjectStorer over the given packs.
 func (s *Store) OpenObjectStore(ctx context.Context, ociRepo string, packs []PackEntry) *ObjectStore {
+	snap := append([]PackEntry(nil), packs...)
 	return &ObjectStore{
 		ctx:       ctx,
 		store:     s,
 		ociRepo:   ociRepo,
-		packs:     append([]PackEntry(nil), packs...),
-		indexes:   make([]*idxfile.MemoryIndex, len(packs)),
-		packfiles: make([]*packfile.Packfile, len(packs)),
+		packs:     snap,
+		blobFS:    newOCIBlobFS(ctx, s.reg, ociRepo, snap),
+		indexes:   make([]*lockedIndex, len(snap)),
+		packfiles: make([]*packfile.Packfile, len(snap)),
+		packLocks: make([]sync.Mutex, len(snap)),
 		objCache:  cache.NewObjectLRU(8 * cache.MiByte),
 	}
 }
@@ -549,14 +581,16 @@ func (o *ObjectStore) Close() error {
 	defer o.mu.Unlock()
 	for i, pf := range o.packfiles {
 		if pf != nil {
+			o.packLocks[i].Lock()
 			_ = pf.Close()
+			o.packLocks[i].Unlock()
 			o.packfiles[i] = nil
 		}
 	}
 	return nil
 }
 
-func (o *ObjectStore) indexAt(i int) (*idxfile.MemoryIndex, error) {
+func (o *ObjectStore) indexAt(i int) (*lockedIndex, error) {
 	o.mu.Lock()
 	idx := o.indexes[i]
 	o.mu.Unlock()
@@ -567,10 +601,15 @@ func (o *ObjectStore) indexAt(i int) (*idxfile.MemoryIndex, error) {
 	if err != nil {
 		return nil, err
 	}
+	wrapped := &lockedIndex{idx: loaded}
 	o.mu.Lock()
-	o.indexes[i] = loaded
+	if o.indexes[i] == nil {
+		o.indexes[i] = wrapped
+	} else {
+		wrapped = o.indexes[i]
+	}
 	o.mu.Unlock()
-	return loaded, nil
+	return wrapped, nil
 }
 
 func (o *ObjectStore) packAt(i int) (*packfile.Packfile, error) {
@@ -586,7 +625,7 @@ func (o *ObjectStore) packAt(i int) (*packfile.Packfile, error) {
 	}
 	pe := o.packs[i]
 	bf := newOCIBlobFile(o.ctx, o.store.reg, o.ociRepo, pe.PackDigest, pe.PackSize)
-	opened := packfile.NewPackfileWithCache(idx, nil, bf, o.objCache, 0)
+	opened := packfile.NewPackfileWithCache(idx, o.blobFS, bf, o.objCache, largeObjectThreshold)
 	o.mu.Lock()
 	if o.packfiles[i] == nil {
 		o.packfiles[i] = opened
@@ -641,7 +680,10 @@ func (o *ObjectStore) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		return pf.GetSizeByOffset(off)
+		o.packLocks[i].Lock()
+		sz, err := pf.GetSizeByOffset(off)
+		o.packLocks[i].Unlock()
+		return sz, err
 	}
 	return 0, plumbing.ErrObjectNotFound
 }
@@ -660,7 +702,9 @@ func (o *ObjectStore) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plu
 		if err != nil {
 			return nil, err
 		}
+		o.packLocks[i].Lock()
 		obj, err := pf.GetByOffset(off)
+		o.packLocks[i].Unlock()
 		if err != nil {
 			return nil, err
 		}
@@ -674,7 +718,7 @@ func (o *ObjectStore) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plu
 
 func (o *ObjectStore) IterEncodedObjects(t plumbing.ObjectType) (storer.EncodedObjectIter, error) {
 	seen := make(map[plumbing.Hash]struct{})
-	var objs []plumbing.EncodedObject
+	var hashes []plumbing.Hash
 	for i := len(o.packs) - 1; i >= 0; i-- {
 		idx, err := o.indexAt(i)
 		if err != nil {
@@ -697,39 +741,30 @@ func (o *ObjectStore) IterEncodedObjects(t plumbing.ObjectType) (storer.EncodedO
 				continue
 			}
 			seen[e.Hash] = struct{}{}
-			pf, err := o.packAt(i)
-			if err != nil {
-				_ = entries.Close()
-				return nil, err
-			}
-			obj, err := pf.GetByOffset(int64(e.Offset))
-			if err != nil {
-				_ = entries.Close()
-				return nil, err
-			}
-			if t == plumbing.AnyObject || obj.Type() == t {
-				objs = append(objs, obj)
-			}
+			hashes = append(hashes, e.Hash)
 		}
 		_ = entries.Close()
 	}
-	return storer.NewEncodedObjectSliceIter(objs), nil
+	return storer.NewEncodedObjectLookupIter(o, t, hashes), nil
 }
 
 // overlayObjectStore writes new objects into memory while falling back to an
 // existing OCI ObjectStore for resolving thin-pack REF_DELTA base objects.
 type overlayObjectStore struct {
-	base  storer.EncodedObjectStorer
-	added *memory.Storage
-	order []plumbing.Hash
-	seen  map[plumbing.Hash]struct{}
+	base          storer.EncodedObjectStorer
+	added         *memory.Storage
+	order         []plumbing.Hash
+	seen          map[plumbing.Hash]struct{}
+	inflatedBytes int64
+	maxInflated   int64
 }
 
 func newOverlayObjectStore(base storer.EncodedObjectStorer) *overlayObjectStore {
 	return &overlayObjectStore{
-		base:  base,
-		added: memory.NewStorage(),
-		seen:  make(map[plumbing.Hash]struct{}),
+		base:        base,
+		added:       memory.NewStorage(),
+		seen:        make(map[plumbing.Hash]struct{}),
+		maxInflated: maxThinPackInflatedBytes,
 	}
 }
 
@@ -738,6 +773,12 @@ func (o *overlayObjectStore) NewEncodedObject() plumbing.EncodedObject {
 }
 
 func (o *overlayObjectStore) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error) {
+	if sz := obj.Size(); sz > 0 {
+		o.inflatedBytes += sz
+		if o.maxInflated > 0 && o.inflatedBytes > o.maxInflated {
+			return plumbing.ZeroHash, fmt.Errorf("git: thin pack inflated size exceeds %d bytes", o.maxInflated)
+		}
+	}
 	h, err := o.added.SetEncodedObject(obj)
 	if err != nil {
 		return plumbing.ZeroHash, err
@@ -855,7 +896,7 @@ func (s *Store) IngestPack(ctx context.Context, ociRepo string, r io.Reader, exi
 		return nil, nil
 	}
 
-	entry, err := s.encodeAndStorePack(ctx, ociRepo, overlay.added, overlay.order)
+	entry, err := s.encodeAndStorePack(ctx, ociRepo, overlay.added, overlay.order, maxPackBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -910,6 +951,7 @@ func (s *Store) encodeAndStorePack(
 	ociRepo string,
 	objStore storer.EncodedObjectStorer,
 	hashes []plumbing.Hash,
+	maxBytes int64,
 ) (*PackEntry, error) {
 	pr, pw := io.Pipe()
 	type encodeResult struct {
@@ -930,7 +972,7 @@ func (s *Store) encodeAndStorePack(
 	}()
 
 	streamed, streamErr := packages.StreamBlob(ctx, s.reg, ociRepo, pr, packages.StreamOptions{
-		MaxBytes:  maxPackBytes,
+		MaxBytes:  maxBytes,
 		MediaType: MediaTypePack,
 	})
 	_ = pr.Close()
@@ -1063,7 +1105,7 @@ func (s *Store) compactToL1(ctx context.Context, ociRepo string, st *RepoState, 
 
 	var newL1 *PackEntry
 	if len(hashes) > 0 {
-		newL1, err = s.encodeAndStorePack(ctx, ociRepo, deltaStore, hashes)
+		newL1, err = s.encodeAndStorePack(ctx, ociRepo, deltaStore, hashes, 0)
 		if err != nil {
 			return false, err
 		}
@@ -1135,7 +1177,7 @@ func (s *Store) compactToL2(ctx context.Context, ociRepo string, st *RepoState) 
 		return false, nil
 	}
 
-	compacted, err := s.encodeAndStorePack(ctx, ociRepo, objStore, hashes)
+	compacted, err := s.encodeAndStorePack(ctx, ociRepo, objStore, hashes, 0)
 	if err != nil {
 		return false, err
 	}
@@ -1220,7 +1262,7 @@ func (s *Store) buildBundle(ctx context.Context, ociRepo string, st *RepoState, 
 	defer packReader.Close()
 
 	streamed, err := packages.StreamBlob(ctx, s.reg, ociRepo, io.MultiReader(bytes.NewReader(hdr.Bytes()), packReader), packages.StreamOptions{
-		MaxBytes:  maxPackBytes + int64(hdr.Len()),
+		MaxBytes:  0,
 		MediaType: MediaTypeBundle,
 	})
 	if err != nil {
@@ -1240,9 +1282,10 @@ func (s *Store) buildBundle(ctx context.Context, ociRepo string, st *RepoState, 
 	}, nil
 }
 
-// MaybeCompact triggers tiered compaction when the repository's L0 pack count
-// meets or exceeds the configured threshold.
-func (s *Store) MaybeCompact(ctx context.Context, ociRepo string, st *RepoState) {
+// MaybeCompact asynchronously schedules tiered compaction (deduplicated per
+// repository via singleflight) when the repository's L0 pack count meets or
+// exceeds the configured threshold.
+func (s *Store) MaybeCompact(_ context.Context, ociRepo string, st *RepoState) {
 	if s.compactionThreshold <= 0 || st == nil {
 		return
 	}
@@ -1252,8 +1295,46 @@ func (s *Store) MaybeCompact(ctx context.Context, ociRepo string, st *RepoState)
 			l0Count++
 		}
 	}
-	if l0Count >= s.compactionThreshold {
-		_, _ = s.Compact(ctx, ociRepo)
+	if l0Count < s.compactionThreshold {
+		return
+	}
+
+	s.compactMu.Lock()
+	if s.closed {
+		s.compactMu.Unlock()
+		return
+	}
+	if s.compactRunning[ociRepo] {
+		s.compactPending[ociRepo] = true
+		s.compactMu.Unlock()
+		return
+	}
+	s.compactRunning[ociRepo] = true
+	s.compactWG.Add(1)
+	s.compactMu.Unlock()
+
+	go s.runAsyncCompaction(ociRepo)
+}
+
+func (s *Store) runAsyncCompaction(ociRepo string) {
+	defer s.compactWG.Done()
+	for {
+		compactCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		if _, err := s.Compact(compactCtx, ociRepo); err != nil {
+			slog.Warn("git: background compaction failed", "repo", ociRepo, "error", err)
+		}
+		cancel()
+
+		s.compactMu.Lock()
+		if !s.closed && s.compactPending[ociRepo] {
+			delete(s.compactPending, ociRepo)
+			s.compactMu.Unlock()
+			continue
+		}
+		delete(s.compactRunning, ociRepo)
+		delete(s.compactPending, ociRepo)
+		s.compactMu.Unlock()
+		return
 	}
 }
 

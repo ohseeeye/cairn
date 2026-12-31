@@ -35,6 +35,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -532,8 +533,8 @@ func (h *handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		if sv.Description != "" {
 			idx.Description = sv.Description
 		}
-		idx.Latest = version
 		idx.Versions = append(idx.Versions, sv)
+		recomputeNuGetLatest(idx)
 		return nil
 	})
 	if err != nil {
@@ -662,6 +663,7 @@ func (h *handler) handleUnlist(w http.ResponseWriter, r *http.Request, id, versi
 		for i := range idx.Versions {
 			if idx.Versions[i].LowerVersion == lowerVer {
 				idx.Versions[i].Listed = false
+				recomputeNuGetLatest(idx)
 				return nil
 			}
 		}
@@ -764,6 +766,40 @@ func (h *handler) handleFlatVersions(w http.ResponseWriter, r *http.Request, low
 
 func (h *handler) handleFlatArtifact(w http.ResponseWriter, r *http.Request, lowerID, repo, lowerVer string, isNuspec bool) {
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+
+	// 1. O(1) version-tag fast path for hosted artifacts (avoids loading _index JSON).
+	if !isCached {
+		if tag := packages.EncodeTag(lowerVer); ociref.IsValidTag(tag) {
+			if m, _, err := packages.ReadManifest(r.Context(), h.deps.Registry, repo, tag); err == nil {
+				wantMT := MediaTypeNupkg
+				wantTitle := fmt.Sprintf("%s.%s.nupkg", lowerID, lowerVer)
+				ct := "application/octet-stream"
+				if isNuspec {
+					wantMT = MediaTypeNuspec
+					wantTitle = lowerID + ".nuspec"
+					ct = "application/xml; charset=utf-8"
+				}
+				for _, layer := range m.Layers {
+					if layer.Digest == "" || layer.MediaType != wantMT {
+						continue
+					}
+					if title := layer.Annotations["org.opencontainers.image.title"]; title != "" && title != wantTitle {
+						continue
+					}
+					etag := ""
+					if !isNuspec {
+						etag = layer.Digest.Encoded()
+					}
+					h.serveBlob(w, r, h.deps.Registry, repo, layer, ct, etag)
+					return
+				}
+			} else if !errors.Is(err, oci.ErrNameUnknown) && !errors.Is(err, oci.ErrManifestUnknown) && !errors.Is(err, oci.ErrManifestInvalid) {
+				h.deps.Logger.ErrorContext(r.Context(), "nuget: read version manifest for artifact", "repo", repo, "version", lowerVer, "error", err)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+		}
+	}
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -1022,61 +1058,87 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	prerelease := strings.EqualFold(r.URL.Query().Get("prerelease"), "true")
 
-	repoNames, err := packages.ListRepos(r.Context(), h.deps, principal, ModuleName, ArtifactType, q, false)
-	if err != nil {
-		h.deps.Logger.ErrorContext(r.Context(), "nuget: list repositories", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-
 	base := packages.ExternalBaseURL(r, h.deps.ExternalURL) + h.deps.MountPrefix
 	qLower := strings.ToLower(q)
-	data := make([]map[string]any, 0, len(repoNames))
+	data := make([]map[string]any, 0)
 
-	for _, repo := range repoNames {
-		idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
-		if err != nil || idx == nil || len(idx.Versions) == 0 {
-			continue
-		}
-		if qLower != "" && !strings.Contains(strings.ToLower(idx.ID), qLower) && !strings.Contains(strings.ToLower(idx.Description), qLower) {
-			continue
-		}
-		var matching []storedVersion
-		for _, v := range idx.Versions {
-			if !v.Listed {
+	if h.deps.Catalog != nil {
+		// Indexed SQLite path: build search results directly from RepositorySummary
+		// annotations in O(1) SQL without opening per-package _index blobs.
+		for sum, err := range h.deps.Catalog.Catalog(r.Context(), &storage.CatalogParameters{
+			ArtifactTypes: []string{ArtifactType},
+			Query:         q,
+		}) {
+			if err != nil {
+				h.deps.Logger.ErrorContext(r.Context(), "nuget: catalog search", "error", err)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			if !principal.Can(sum.Name, auth.ActionPull) {
 				continue
 			}
-			if !prerelease && strings.Contains(v.Version, "-") {
+			if h.deps.Labels != nil && h.deps.Labels.IsCached(sum.Name) {
 				continue
 			}
-			matching = append(matching, v)
+			if _, hasStable := sum.Annotations[annotationLatestStable]; hasStable || sum.Annotations[annotationLatestPrerelease] != "" {
+				ver := sum.Annotations[annotationLatestStable]
+				if prerelease {
+					ver = sum.Annotations[annotationLatestPrerelease]
+				}
+				if ver == "" {
+					continue
+				}
+				id := sum.Annotations[AnnotationID]
+				if id == "" {
+					id, _ = PackageFromRepo(sum.Name)
+				}
+				if id == "" {
+					continue
+				}
+				lowerID := strings.ToLower(id)
+				lowerVer := strings.ToLower(ver)
+				desc := sum.Annotations["org.opencontainers.image.description"]
+				summary := sum.Annotations[annotationSummary]
+				authors := splitAuthors(sum.Annotations[annotationAuthors])
+				data = append(data, map[string]any{
+					"@id":            fmt.Sprintf("%s/v3/registration/%s/index.json", base, lowerID),
+					"@type":          "Package",
+					"registration":   fmt.Sprintf("%s/v3/registration/%s/index.json", base, lowerID),
+					"id":             id,
+					"version":        ver,
+					"description":    desc,
+					"summary":        summary,
+					"authors":        authors,
+					"tags":           []string{},
+					"totalDownloads": 0,
+					"verified":       false,
+					"versions": []map[string]any{
+						{
+							"@id":       fmt.Sprintf("%s/v3/registration/%s/%s.json", base, lowerID, lowerVer),
+							"version":   ver,
+							"downloads": 0,
+						},
+					},
+				})
+				continue
+			}
+			// Fallback for pre-existing repos written before indexed search annotations.
+			if item, ok := h.buildSearchItemFromIndex(r.Context(), sum.Name, base, qLower, prerelease); ok {
+				data = append(data, item)
+			}
 		}
-		if len(matching) == 0 {
-			continue
+	} else {
+		repoNames, err := packages.ListRepos(r.Context(), h.deps, principal, ModuleName, ArtifactType, q, false)
+		if err != nil {
+			h.deps.Logger.ErrorContext(r.Context(), "nuget: list repositories", "error", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
 		}
-		latest := matching[len(matching)-1]
-		verItems := make([]map[string]any, 0, len(matching))
-		for _, v := range matching {
-			verItems = append(verItems, map[string]any{
-				"@id":       fmt.Sprintf("%s/v3/registration/%s/%s.json", base, idx.LowerID, v.LowerVersion),
-				"version":   v.Version,
-				"downloads": 0,
-			})
+		for _, repo := range repoNames {
+			if item, ok := h.buildSearchItemFromIndex(r.Context(), repo, base, qLower, prerelease); ok {
+				data = append(data, item)
+			}
 		}
-		data = append(data, map[string]any{
-			"@id":            fmt.Sprintf("%s/v3/registration/%s/index.json", base, idx.LowerID),
-			"@type":          "Package",
-			"registration":   fmt.Sprintf("%s/v3/registration/%s/index.json", base, idx.LowerID),
-			"id":             latest.ID,
-			"version":        latest.Version,
-			"description":    latest.Description,
-			"summary":        latest.Summary,
-			"authors":        splitAuthors(latest.Authors),
-			"tags":           nonNilStrings(latest.Tags),
-			"totalDownloads": 0,
-			"verified":       false,
-			"versions":       verItems,
-		})
 	}
 
 	totalHits := len(data)
@@ -1094,6 +1156,86 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"totalHits": totalHits,
 		"data":      data,
 	}, "no-cache")
+}
+
+func (h *handler) buildSearchItemFromIndex(ctx context.Context, repo, base, qLower string, prerelease bool) (map[string]any, bool) {
+	idx, _, err := h.loadIndex(ctx, h.deps.Registry, repo)
+	if err != nil || idx == nil || len(idx.Versions) == 0 {
+		return nil, false
+	}
+	if qLower != "" && !strings.Contains(strings.ToLower(idx.ID), qLower) && !strings.Contains(strings.ToLower(idx.Description), qLower) {
+		return nil, false
+	}
+	var matching []storedVersion
+	for _, v := range idx.Versions {
+		if !v.Listed {
+			continue
+		}
+		if !prerelease && strings.Contains(v.Version, "-") {
+			continue
+		}
+		matching = append(matching, v)
+	}
+	if len(matching) == 0 {
+		return nil, false
+	}
+	latest := matching[0]
+	for _, v := range matching[1:] {
+		if packages.CompareVersions(v.Version, latest.Version) > 0 {
+			latest = v
+		}
+	}
+	verItems := make([]map[string]any, 0, len(matching))
+	for _, v := range matching {
+		verItems = append(verItems, map[string]any{
+			"@id":       fmt.Sprintf("%s/v3/registration/%s/%s.json", base, idx.LowerID, v.LowerVersion),
+			"version":   v.Version,
+			"downloads": 0,
+		})
+	}
+	return map[string]any{
+		"@id":            fmt.Sprintf("%s/v3/registration/%s/index.json", base, idx.LowerID),
+		"@type":          "Package",
+		"registration":   fmt.Sprintf("%s/v3/registration/%s/index.json", base, idx.LowerID),
+		"id":             latest.ID,
+		"version":        latest.Version,
+		"description":    latest.Description,
+		"summary":        latest.Summary,
+		"authors":        splitAuthors(latest.Authors),
+		"tags":           nonNilStrings(latest.Tags),
+		"totalDownloads": 0,
+		"verified":       false,
+		"versions":       verItems,
+	}, true
+}
+
+const (
+	annotationLatestStable     = "org.ohseeeye.nuget.latest_stable"
+	annotationLatestPrerelease = "org.ohseeeye.nuget.latest_prerelease"
+	annotationAuthors          = "org.ohseeeye.nuget.authors"
+	annotationSummary          = "org.ohseeeye.nuget.summary"
+)
+
+func recomputeNuGetLatest(idx *packageIndex) {
+	stable, anyListed := "", ""
+	for _, v := range idx.Versions {
+		if !v.Listed {
+			continue
+		}
+		if anyListed == "" || packages.CompareVersions(v.Version, anyListed) > 0 {
+			anyListed = v.Version
+		}
+		if !strings.Contains(v.Version, "-") {
+			if stable == "" || packages.CompareVersions(v.Version, stable) > 0 {
+				stable = v.Version
+			}
+		}
+	}
+	if stable != "" {
+		idx.Latest = stable
+	} else {
+		idx.Latest = anyListed
+	}
 }
 
 func splitAuthors(raw string) []string {
@@ -1126,9 +1268,37 @@ func (h *handler) updateIndex(ctx context.Context, repo, id, lowerID string, mut
 		MaxRetries:      maxCASRetries,
 		Init:            func() *packageIndex { return &packageIndex{ID: id, LowerID: lowerID} },
 		Annotate: func(idx *packageIndex) map[string]string {
+			var stable, anyListed, authors, summary string
+			for _, v := range idx.Versions {
+				if !v.Listed {
+					continue
+				}
+				if anyListed == "" || packages.CompareVersions(v.Version, anyListed) > 0 {
+					anyListed = v.Version
+					if stable == "" {
+						authors = v.Authors
+						summary = v.Summary
+					}
+				}
+				if !strings.Contains(v.Version, "-") {
+					if stable == "" || packages.CompareVersions(v.Version, stable) > 0 {
+						stable = v.Version
+						authors = v.Authors
+						summary = v.Summary
+					}
+				}
+			}
 			ann := map[string]string{
 				"org.opencontainers.image.title": idx.ID,
 				AnnotationID:                     idx.ID,
+				annotationLatestStable:           stable,
+				annotationLatestPrerelease:       anyListed,
+			}
+			if authors != "" {
+				ann[annotationAuthors] = authors
+			}
+			if summary != "" {
+				ann[annotationSummary] = summary
 			}
 			if idx.Description != "" {
 				ann["org.opencontainers.image.description"] = idx.Description

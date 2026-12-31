@@ -26,8 +26,8 @@ const (
 	// MountBlob and removed from StagingRepo immediately afterward.
 	StagingRepo = "cairn-staging/uploads"
 
-	streamChunkSize = 1 << 20 // 1 MiB chunk buffer for backends without io.ReaderFrom
-	tailCacheSize   = 64 << 10
+	streamChunkSize = 1 << 20   // 1 MiB chunk buffer for backends without io.ReaderFrom
+	tailCacheSize   = 256 << 10 // 256 KiB tail cache for ZIP central directories
 )
 
 var (

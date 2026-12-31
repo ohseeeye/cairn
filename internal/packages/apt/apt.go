@@ -556,7 +556,9 @@ func (h *handler) handleDebUpload(w http.ResponseWriter, r *http.Request, dist, 
 		if d := firstLine(ctrl.Description); d != "" {
 			idx.Description = d
 		}
-		idx.Latest = ctrl.Version
+		if idx.Latest == "" || packages.CompareVersions(ctrl.Version, idx.Latest) > 0 {
+			idx.Latest = ctrl.Version
+		}
 		entry := PackageBinaryEntry{
 			Dist:         dist,
 			Component:    comp,
@@ -591,33 +593,20 @@ func (h *handler) handleDebUpload(w http.ResponseWriter, r *http.Request, dist, 
 		return
 	}
 
-	if err := h.updateDistIndex(r.Context(), dist, func(idx *DistIndex) error {
-		entry := DistBinaryEntry{
-			Component:    comp,
-			Package:      ctrl.Package,
-			Version:      ctrl.Version,
-			Architecture: ctrl.Architecture,
-			Filename:     filename,
-			PoolPath:     poolPath,
-			Size:         staged.Size,
-			SHA256:       staged.SHA256,
-			SHA1:         staged.SHA1,
-			MD5:          staged.MD5,
-			Fields:       ctrl.Fields,
-		}
-		replaced := false
-		for i, existing := range idx.Binaries {
-			if existing.Component == comp && existing.Package == ctrl.Package && existing.Version == ctrl.Version && existing.Architecture == ctrl.Architecture {
-				idx.Binaries[i] = entry
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			idx.Binaries = append(idx.Binaries, entry)
-		}
-		return nil
-	}); err != nil {
+	entry := DistBinaryEntry{
+		Component:    comp,
+		Package:      ctrl.Package,
+		Version:      ctrl.Version,
+		Architecture: ctrl.Architecture,
+		Filename:     filename,
+		PoolPath:     poolPath,
+		Size:         staged.Size,
+		SHA256:       staged.SHA256,
+		SHA1:         staged.SHA1,
+		MD5:          staged.MD5,
+		Fields:       ctrl.Fields,
+	}
+	if err := h.upsertDistBinary(r.Context(), dist, comp, ctrl.Architecture, entry); err != nil {
 		h.deps.Logger.Error("apt update dist index failed", "dist", dist, "error", err)
 		http.Error(w, "failed to update distribution index: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -652,22 +641,7 @@ func (h *handler) handleDebDelete(w http.ResponseWriter, r *http.Request, dist, 
 	}
 
 	errNotFound := errors.New("not found")
-	err = h.updateDistIndex(r.Context(), dist, func(idx *DistIndex) error {
-		next := make([]DistBinaryEntry, 0, len(idx.Binaries))
-		removed := false
-		for _, b := range idx.Binaries {
-			if b.Component == comp && b.Package == pkgName && b.Version == version && b.Architecture == arch {
-				removed = true
-				continue
-			}
-			next = append(next, b)
-		}
-		if !removed {
-			return errNotFound
-		}
-		idx.Binaries = next
-		return nil
-	})
+	err = h.deleteDistBinary(r.Context(), dist, comp, pkgName, version, arch, errNotFound)
 	if errors.Is(err, errNotFound) {
 		http.NotFound(w, r)
 		return
@@ -915,11 +889,11 @@ func (h *handler) handleSourcePutUpload(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		stageKey := comp + "/" + filename
-		if err := h.updateDistIndexNoRebuild(r.Context(), dist, func(idx *DistIndex) error {
-			if idx.StagedSourceFiles == nil {
-				idx.StagedSourceFiles = make(map[string]StagedSourceFile)
+		if err := h.updateStagedSources(r.Context(), dist, func(idx *StagedSourcesIndex) {
+			if idx.Files == nil {
+				idx.Files = make(map[string]StagedSourceFile)
 			}
-			idx.StagedSourceFiles[stageKey] = StagedSourceFile{
+			idx.Files[stageKey] = StagedSourceFile{
 				Component:  comp,
 				Filename:   filename,
 				Digest:     streamed.Descriptor.Digest,
@@ -929,7 +903,6 @@ func (h *handler) handleSourcePutUpload(w http.ResponseWriter, r *http.Request, 
 				MD5:        streamed.MD5,
 				UploadedAt: time.Now().UTC().Format(time.RFC3339),
 			}
-			return nil
 		}); err != nil {
 			http.Error(w, "failed to stage source file: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -962,7 +935,7 @@ func (h *handler) handleSourcePutUpload(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	distIdx, _, err := h.loadDistIndex(r.Context(), distRepo)
+	stagedIdx, err := h.loadStagedSources(r.Context(), distRepo)
 	if err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
@@ -1001,8 +974,8 @@ func (h *handler) handleSourcePutUpload(w http.ResponseWriter, r *http.Request, 
 
 	for _, ref := range dsc.Files {
 		stageKey := comp + "/" + ref.Filename
-		if distIdx != nil {
-			if stFile, ok := distIdx.StagedSourceFiles[stageKey]; ok {
+		if stagedIdx != nil {
+			if stFile, ok := stagedIdx.Files[stageKey]; ok {
 				if err := verifySourceFileChecksums(ref, stFile.Size, stFile.SHA256, stFile.SHA1, stFile.MD5); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
@@ -1113,7 +1086,7 @@ func (h *handler) publishSourceRelease(
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if err := h.updatePackageIndex(ctx, pkgRepo, dsc.Source, func(idx *PackageIndex) error {
 		idx.Name = dsc.Source
-		if idx.Latest == "" {
+		if idx.Latest == "" || packages.CompareVersions(dsc.Version, idx.Latest) > 0 {
 			idx.Latest = dsc.Version
 		}
 		entry := PackageSourceEntry{
@@ -1144,31 +1117,15 @@ func (h *handler) publishSourceRelease(
 	}
 
 	dir := fmt.Sprintf("pool/%s/%s/%s", comp, poolPrefix(dsc.Source), dsc.Source)
-	return h.updateDistIndex(ctx, dist, func(idx *DistIndex) error {
-		for _, k := range consumedStageKeys {
-			delete(idx.StagedSourceFiles, k)
-		}
-		entry := DistSourceEntry{
-			Component: comp,
-			Source:    dsc.Source,
-			Version:   dsc.Version,
-			Directory: dir,
-			Files:     allFiles,
-			Fields:    dsc.Fields,
-		}
-		replaced := false
-		for i, existing := range idx.Sources {
-			if existing.Component == comp && existing.Source == dsc.Source && existing.Version == dsc.Version {
-				idx.Sources[i] = entry
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			idx.Sources = append(idx.Sources, entry)
-		}
-		return nil
-	})
+	entry := DistSourceEntry{
+		Component: comp,
+		Source:    dsc.Source,
+		Version:   dsc.Version,
+		Directory: dir,
+		Files:     allFiles,
+		Fields:    dsc.Fields,
+	}
+	return h.upsertDistSource(ctx, dist, comp, entry, consumedStageKeys)
 }
 
 func (h *handler) handleSourceDelete(w http.ResponseWriter, r *http.Request, dist, comp, sourceName, version string) {
@@ -1190,22 +1147,7 @@ func (h *handler) handleSourceDelete(w http.ResponseWriter, r *http.Request, dis
 	}
 
 	errNotFound := errors.New("not found")
-	err = h.updateDistIndex(r.Context(), dist, func(idx *DistIndex) error {
-		next := make([]DistSourceEntry, 0, len(idx.Sources))
-		removed := false
-		for _, s := range idx.Sources {
-			if s.Component == comp && s.Source == sourceName && s.Version == version {
-				removed = true
-				continue
-			}
-			next = append(next, s)
-		}
-		if !removed {
-			return errNotFound
-		}
-		idx.Sources = next
-		return nil
-	})
+	err = h.deleteDistSource(r.Context(), dist, comp, sourceName, version, errNotFound)
 	if errors.Is(err, errNotFound) {
 		http.NotFound(w, r)
 		return
@@ -1275,33 +1217,472 @@ func (h *handler) updatePackageIndex(ctx context.Context, repo, pkgName string, 
 	}, mutate)
 }
 
-func (h *handler) loadDistIndex(ctx context.Context, distRepo string) (*DistIndex, oci.Digest, error) {
-	idx, d, err := packages.ReadJSONIndex[DistIndex](ctx, h.deps.Registry, distRepo, indexTag)
+func (h *handler) loadDistIndex(ctx context.Context, distRepo string) (*ReleaseMeta, oci.Digest, error) {
+	idx, d, err := packages.ReadJSONIndex[ReleaseMeta](ctx, h.deps.Registry, distRepo, indexTag)
 	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
 		return nil, "", nil
 	}
 	return idx, d, err
 }
 
-func (h *handler) updateDistIndex(ctx context.Context, dist string, mutate func(*DistIndex) error) error {
-	return h.updateDistIndexInternal(ctx, dist, true, mutate)
+func (h *handler) loadBinaryShard(ctx context.Context, distRepo, comp, arch string) ([]DistBinaryEntry, error) {
+	shard, _, err := packages.ReadJSONIndex[BinaryShard](ctx, h.deps.Registry, distRepo, binShardTag(comp, arch))
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, nil
+	}
+	if err != nil || shard == nil {
+		return nil, err
+	}
+	return shard.Entries, nil
 }
 
-func (h *handler) updateDistIndexNoRebuild(ctx context.Context, dist string, mutate func(*DistIndex) error) error {
-	return h.updateDistIndexInternal(ctx, dist, false, mutate)
+func (h *handler) loadSourceShard(ctx context.Context, distRepo, comp string) ([]DistSourceEntry, error) {
+	shard, _, err := packages.ReadJSONIndex[SourceShard](ctx, h.deps.Registry, distRepo, srcShardTag(comp))
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, nil
+	}
+	if err != nil || shard == nil {
+		return nil, err
+	}
+	return shard.Entries, nil
 }
 
-func (h *handler) updateDistIndexInternal(ctx context.Context, dist string, rebuild bool, mutate func(*DistIndex) error) error {
+func (h *handler) loadStagedSources(ctx context.Context, distRepo string) (*StagedSourcesIndex, error) {
+	idx, _, err := packages.ReadJSONIndex[StagedSourcesIndex](ctx, h.deps.Registry, distRepo, stagedTag)
+	if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+		return nil, nil
+	}
+	return idx, err
+}
+
+func (h *handler) updateStagedSources(ctx context.Context, dist string, mutate func(*StagedSourcesIndex)) error {
 	distRepo := RepoForDist(dist)
-	return packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[DistIndex]{
+	now := time.Now().UTC()
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[StagedSourcesIndex]{
+		Tag:             stagedTag,
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *StagedSourcesIndex { return &StagedSourcesIndex{Files: make(map[string]StagedSourceFile)} },
+		Layers: func(idx *StagedSourcesIndex) []oci.Descriptor {
+			seen := make(map[oci.Digest]bool, len(idx.Files))
+			layers := make([]oci.Descriptor, 0, len(idx.Files))
+			for _, sf := range idx.Files {
+				if !seen[sf.Digest] {
+					seen[sf.Digest] = true
+					layers = append(layers, oci.Descriptor{
+						MediaType: MediaTypeSourceFile,
+						Digest:    sf.Digest,
+						Size:      sf.Size,
+					})
+				}
+			}
+			return layers
+		},
+		Annotate: func(*StagedSourcesIndex) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+			}
+		},
+	}, func(idx *StagedSourcesIndex) error {
+		// Sweep abandoned staged source tarballs older than 24h on every write.
+		for k, sf := range idx.Files {
+			if sf.UploadedAt == "" {
+				continue
+			}
+			if ts, err := time.Parse(time.RFC3339, sf.UploadedAt); err == nil && now.Sub(ts) > stagedSourceTTL {
+				delete(idx.Files, k)
+			}
+		}
+		if mutate != nil {
+			mutate(idx)
+		}
+		return nil
+	})
+}
+
+func (h *handler) pushRenderedFiles(ctx context.Context, distRepo string, rendered []renderedFile) (map[string]GeneratedIndexFile, error) {
+	out := make(map[string]GeneratedIndexFile, len(rendered))
+	for _, rf := range rendered {
+		desc, err := packages.PushBytesBlob(ctx, h.deps.Registry, distRepo, MediaTypeIndexFile, rf.Data)
+		if err != nil {
+			return nil, err
+		}
+		out[rf.RelPath] = GeneratedIndexFile{
+			Path:   rf.RelPath,
+			Digest: desc.Digest,
+			Size:   int64(len(rf.Data)),
+			SHA256: rf.SHA256,
+			SHA1:   rf.SHA1,
+			MD5:    rf.MD5,
+		}
+	}
+	return out, nil
+}
+
+func (h *handler) upsertDistBinary(ctx context.Context, dist, comp, arch string, entry DistBinaryEntry) error {
+	distRepo := RepoForDist(dist)
+	var updatedEntries []DistBinaryEntry
+	if err := packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[BinaryShard]{
+		Tag:             binShardTag(comp, arch),
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *BinaryShard { return &BinaryShard{Component: comp, Architecture: arch} },
+		Annotate: func(*BinaryShard) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+				AnnotationComponent:              comp,
+				AnnotationArch:                   arch,
+			}
+		},
+	}, func(shard *BinaryShard) error {
+		shard.Component = comp
+		shard.Architecture = arch
+		replaced := false
+		for i, existing := range shard.Entries {
+			if existing.Package == entry.Package && existing.Version == entry.Version && existing.Architecture == entry.Architecture {
+				shard.Entries[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			shard.Entries = append(shard.Entries, entry)
+		}
+		updatedEntries = append([]DistBinaryEntry(nil), shard.Entries...)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return h.updateReleaseMeta(ctx, dist, func(meta *ReleaseMeta) error {
+		if meta.NonEmptyUnits == nil {
+			meta.NonEmptyUnits = make(map[string]bool)
+		}
+		meta.NonEmptyUnits[binUnitKey(comp, arch)] = true
+		return h.syncReleaseMetaFiles(ctx, distRepo, meta, comp, arch, true, false, updatedEntries, nil)
+	})
+}
+
+func (h *handler) deleteDistBinary(ctx context.Context, dist, comp, pkgName, version, arch string, errNotFound error) error {
+	distRepo := RepoForDist(dist)
+	var remaining []DistBinaryEntry
+	if err := packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[BinaryShard]{
+		Tag:             binShardTag(comp, arch),
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *BinaryShard { return &BinaryShard{Component: comp, Architecture: arch} },
+		Annotate: func(*BinaryShard) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+				AnnotationComponent:              comp,
+				AnnotationArch:                   arch,
+			}
+		},
+	}, func(shard *BinaryShard) error {
+		next := make([]DistBinaryEntry, 0, len(shard.Entries))
+		removed := false
+		for _, b := range shard.Entries {
+			if b.Component == comp && b.Package == pkgName && b.Version == version && b.Architecture == arch {
+				removed = true
+				continue
+			}
+			next = append(next, b)
+		}
+		if !removed {
+			return errNotFound
+		}
+		shard.Entries = next
+		remaining = append([]DistBinaryEntry(nil), next...)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if len(remaining) == 0 {
+		_ = h.deps.Registry.DeleteTag(ctx, distRepo, binShardTag(comp, arch))
+	}
+
+	return h.updateReleaseMeta(ctx, dist, func(meta *ReleaseMeta) error {
+		if meta.NonEmptyUnits == nil {
+			meta.NonEmptyUnits = make(map[string]bool)
+		}
+		if len(remaining) == 0 {
+			delete(meta.NonEmptyUnits, binUnitKey(comp, arch))
+		}
+		return h.syncReleaseMetaFiles(ctx, distRepo, meta, comp, arch, true, false, remaining, nil)
+	})
+}
+
+func (h *handler) upsertDistSource(ctx context.Context, dist, comp string, entry DistSourceEntry, consumedStageKeys []string) error {
+	distRepo := RepoForDist(dist)
+	if len(consumedStageKeys) > 0 {
+		if err := h.updateStagedSources(ctx, dist, func(idx *StagedSourcesIndex) {
+			for _, k := range consumedStageKeys {
+				delete(idx.Files, k)
+			}
+		}); err != nil {
+			return err
+		}
+	}
+
+	var updatedSources []DistSourceEntry
+	if err := packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[SourceShard]{
+		Tag:             srcShardTag(comp),
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *SourceShard { return &SourceShard{Component: comp} },
+		Annotate: func(*SourceShard) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+				AnnotationComponent:              comp,
+				AnnotationArch:                   "source",
+			}
+		},
+	}, func(shard *SourceShard) error {
+		shard.Component = comp
+		replaced := false
+		for i, existing := range shard.Entries {
+			if existing.Source == entry.Source && existing.Version == entry.Version {
+				shard.Entries[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			shard.Entries = append(shard.Entries, entry)
+		}
+		updatedSources = append([]DistSourceEntry(nil), shard.Entries...)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return h.updateReleaseMeta(ctx, dist, func(meta *ReleaseMeta) error {
+		if meta.NonEmptyUnits == nil {
+			meta.NonEmptyUnits = make(map[string]bool)
+		}
+		meta.NonEmptyUnits[srcUnitKey(comp)] = true
+		return h.syncReleaseMetaFiles(ctx, distRepo, meta, comp, "", false, true, nil, updatedSources)
+	})
+}
+
+func (h *handler) deleteDistSource(ctx context.Context, dist, comp, sourceName, version string, errNotFound error) error {
+	distRepo := RepoForDist(dist)
+	var remaining []DistSourceEntry
+	if err := packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[SourceShard]{
+		Tag:             srcShardTag(comp),
+		ArtifactType:    ArtifactTypeDist,
+		ConfigMediaType: MediaTypeIndex,
+		MaxRetries:      maxCASRetries,
+		Init:            func() *SourceShard { return &SourceShard{Component: comp} },
+		Annotate: func(*SourceShard) map[string]string {
+			return map[string]string{
+				"org.opencontainers.image.title": dist,
+				AnnotationDist:                   dist,
+				AnnotationComponent:              comp,
+				AnnotationArch:                   "source",
+			}
+		},
+	}, func(shard *SourceShard) error {
+		next := make([]DistSourceEntry, 0, len(shard.Entries))
+		removed := false
+		for _, s := range shard.Entries {
+			if s.Component == comp && s.Source == sourceName && s.Version == version {
+				removed = true
+				continue
+			}
+			next = append(next, s)
+		}
+		if !removed {
+			return errNotFound
+		}
+		shard.Entries = next
+		remaining = append([]DistSourceEntry(nil), next...)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if len(remaining) == 0 {
+		_ = h.deps.Registry.DeleteTag(ctx, distRepo, srcShardTag(comp))
+	}
+
+	return h.updateReleaseMeta(ctx, dist, func(meta *ReleaseMeta) error {
+		if meta.NonEmptyUnits == nil {
+			meta.NonEmptyUnits = make(map[string]bool)
+		}
+		if len(remaining) == 0 {
+			delete(meta.NonEmptyUnits, srcUnitKey(comp))
+		}
+		return h.syncReleaseMetaFiles(ctx, distRepo, meta, comp, "", false, true, nil, remaining)
+	})
+}
+
+// syncReleaseMetaFiles incrementally updates only the affected Packages[.gz]
+// and/or Sources[.gz] blobs inside meta.Files, ensures matrix completeness when
+// a component or architecture is newly added or removed, and regenerates
+// Release / InRelease / Release.gpg from meta.Files descriptors.
+func (h *handler) syncReleaseMetaFiles(
+	ctx context.Context,
+	distRepo string,
+	meta *ReleaseMeta,
+	changedComp, changedArch string,
+	binChanged, srcChanged bool,
+	updatedBin []DistBinaryEntry,
+	updatedSrc []DistSourceEntry,
+) error {
+	if meta.Files == nil {
+		meta.Files = make(map[string]GeneratedIndexFile)
+	}
+	comps, archs := deriveComponentsAndArchs(meta.NonEmptyUnits)
+	meta.Components = comps
+	meta.Architectures = archs
+
+	// Determine the exact set of valid index paths for active (components × archs) + sources.
+	validPaths := make(map[string]bool, len(comps)*(len(archs)*2+2))
+	for _, c := range comps {
+		validPaths[c+"/source/Sources"] = true
+		validPaths[c+"/source/Sources.gz"] = true
+		for _, a := range archs {
+			validPaths[c+"/binary-"+a+"/Packages"] = true
+			validPaths[c+"/binary-"+a+"/Packages.gz"] = true
+		}
+	}
+	for p := range meta.Files {
+		if p == "Release" || p == "InRelease" || p == "Release.gpg" {
+			continue
+		}
+		if !validPaths[p] {
+			delete(meta.Files, p)
+		}
+	}
+
+	// Render any changed unit and any newly introduced missing matrix cells.
+	var toPush []renderedFile
+	allCache := make(map[string][]DistBinaryEntry)
+	loadAll := func(c string) ([]DistBinaryEntry, error) {
+		if entries, ok := allCache[c]; ok {
+			return entries, nil
+		}
+		if binChanged && c == changedComp && changedArch == "all" {
+			allCache[c] = updatedBin
+			return updatedBin, nil
+		}
+		entries, err := h.loadBinaryShard(ctx, distRepo, c, "all")
+		if err != nil {
+			return nil, err
+		}
+		allCache[c] = entries
+		return entries, nil
+	}
+
+	for _, c := range comps {
+		// Binary Packages[.gz] for each active arch.
+		for _, a := range archs {
+			plainPath := c + "/binary-" + a + "/Packages"
+			needRender := false
+			if _, exists := meta.Files[plainPath]; !exists {
+				needRender = true
+			} else if binChanged && c == changedComp && (changedArch == "all" || changedArch == a) {
+				needRender = true
+			}
+			if !needRender {
+				continue
+			}
+			allEntries, err := loadAll(c)
+			if err != nil {
+				return err
+			}
+			var archEntries []DistBinaryEntry
+			if a != "all" {
+				if binChanged && c == changedComp && changedArch == a {
+					archEntries = updatedBin
+				} else {
+					archEntries, err = h.loadBinaryShard(ctx, distRepo, c, a)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			rf, err := renderArchPackagesFiles(c, a, archEntries, allEntries)
+			if err != nil {
+				return err
+			}
+			toPush = append(toPush, rf...)
+		}
+
+		// Source Sources[.gz] for each active component.
+		srcPath := c + "/source/Sources"
+		needSrc := false
+		if _, exists := meta.Files[srcPath]; !exists {
+			needSrc = true
+		} else if srcChanged && c == changedComp {
+			needSrc = true
+		}
+		if needSrc {
+			var srcEntries []DistSourceEntry
+			if srcChanged && c == changedComp {
+				srcEntries = updatedSrc
+			} else {
+				var err error
+				srcEntries, err = h.loadSourceShard(ctx, distRepo, c)
+				if err != nil {
+					return err
+				}
+			}
+			rf, err := renderCompSourcesFiles(c, srcEntries)
+			if err != nil {
+				return err
+			}
+			toPush = append(toPush, rf...)
+		}
+	}
+
+	pushed, err := h.pushRenderedFiles(ctx, distRepo, toPush)
+	if err != nil {
+		return err
+	}
+	for k, v := range pushed {
+		meta.Files[k] = v
+	}
+
+	// Regenerate Release / InRelease / Release.gpg from meta.Files descriptors.
+	relFiles, err := renderReleaseMetadataFiles(meta.Dist, h.origin, h.label, archs, comps, meta.Files, h.signer, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	delete(meta.Files, "Release")
+	delete(meta.Files, "InRelease")
+	delete(meta.Files, "Release.gpg")
+	pushedRel, err := h.pushRenderedFiles(ctx, distRepo, relFiles)
+	if err != nil {
+		return err
+	}
+	for k, v := range pushedRel {
+		meta.Files[k] = v
+	}
+	return nil
+}
+
+func (h *handler) updateReleaseMeta(ctx context.Context, dist string, mutate func(*ReleaseMeta) error) error {
+	distRepo := RepoForDist(dist)
+	return packages.UpdateJSONIndex(ctx, h.deps.Registry, distRepo, packages.JSONIndexSpec[ReleaseMeta]{
 		Tag:             indexTag,
 		ArtifactType:    ArtifactTypeDist,
 		ConfigMediaType: MediaTypeIndex,
 		MaxRetries:      maxCASRetries,
-		Init:            func() *DistIndex { return &DistIndex{Dist: dist} },
-		Layers: func(idx *DistIndex) []oci.Descriptor {
-			seenLayer := make(map[oci.Digest]bool)
-			layers := make([]oci.Descriptor, 0, len(idx.Files)+len(idx.StagedSourceFiles))
+		Init:            func() *ReleaseMeta { return &ReleaseMeta{Dist: dist} },
+		Layers: func(idx *ReleaseMeta) []oci.Descriptor {
+			seenLayer := make(map[oci.Digest]bool, len(idx.Files))
+			layers := make([]oci.Descriptor, 0, len(idx.Files))
 			for _, f := range idx.Files {
 				if !seenLayer[f.Digest] {
 					seenLayer[f.Digest] = true
@@ -1313,53 +1694,15 @@ func (h *handler) updateDistIndexInternal(ctx context.Context, dist string, rebu
 					})
 				}
 			}
-			for _, sf := range idx.StagedSourceFiles {
-				if !seenLayer[sf.Digest] {
-					seenLayer[sf.Digest] = true
-					layers = append(layers, oci.Descriptor{
-						MediaType: MediaTypeSourceFile,
-						Digest:    sf.Digest,
-						Size:      sf.Size,
-					})
-				}
-			}
 			return layers
 		},
-		Annotate: func(*DistIndex) map[string]string {
+		Annotate: func(*ReleaseMeta) map[string]string {
 			return map[string]string{
 				"org.opencontainers.image.title": dist,
 				AnnotationDist:                   dist,
 			}
 		},
-	}, func(idx *DistIndex) error {
-		if err := mutate(idx); err != nil {
-			return err
-		}
-		if !rebuild {
-			return nil
-		}
-		rendered, err := renderDistIndexes(idx, h.origin, h.label, h.signer)
-		if err != nil {
-			return err
-		}
-		filesMap := make(map[string]GeneratedIndexFile, len(rendered))
-		for _, rf := range rendered {
-			desc, err := packages.PushBytesBlob(ctx, h.deps.Registry, distRepo, MediaTypeIndexFile, rf.Data)
-			if err != nil {
-				return err
-			}
-			filesMap[rf.RelPath] = GeneratedIndexFile{
-				Path:   rf.RelPath,
-				Digest: desc.Digest,
-				Size:   int64(len(rf.Data)),
-				SHA256: rf.SHA256,
-				SHA1:   rf.SHA1,
-				MD5:    rf.MD5,
-			}
-		}
-		idx.Files = filesMap
-		return nil
-	})
+	}, mutate)
 }
 
 func firstLine(s string) string {

@@ -84,12 +84,8 @@ func (h *handler) recordIndexChecksums(upstreamName, lowerCrate string, raw []by
 			captured[cksumCacheKey(upstreamName, lowerCrate, entry.Vers)] = strings.ToLower(entry.Cksum)
 		}
 	}
-	if len(captured) > 0 {
-		h.cksumMu.Lock()
-		for k, v := range captured {
-			h.checksums[k] = v
-		}
-		h.cksumMu.Unlock()
+	for k, v := range captured {
+		h.checksums.Set(k, v, time.Hour)
 	}
 }
 
@@ -169,16 +165,12 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 	}
 
 	key := cksumCacheKey(u.Name, lowerCrate, version)
-	h.cksumMu.RLock()
-	wantCksum := h.checksums[key]
-	h.cksumMu.RUnlock()
+	wantCksum, _ := h.checksums.Get(key)
 
 	if wantCksum == "" {
 		if sparsePath, err := SparseIndexPath(crateName); err == nil {
 			_, _ = h.fetchUpstreamSparseIndex(ctx, u, lowerCrate, sparsePath)
-			h.cksumMu.RLock()
-			wantCksum = h.checksums[key]
-			h.cksumMu.RUnlock()
+			wantCksum, _ = h.checksums.Get(key)
 		}
 	}
 

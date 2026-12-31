@@ -168,8 +168,8 @@ func TestGCSweepsSupersededManifestsAndKeepsLiveDAG(t *testing.T) {
 	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
 		t.Errorf("expected crash-debris temp file to be removed")
 	}
-	if lbls, err := reg.GetLabels(ctx, "img/temp"); err != nil || len(lbls) != 0 {
-		t.Errorf("expected pruned repo labels to be removed, got %v err=%v", lbls, err)
+	if lbls, err := reg.GetLabels(ctx, "img/temp"); err != nil || lbls["visibility"] != "public" {
+		t.Errorf("expected admin visibility label to be preserved on pruned repo, got %v err=%v", lbls, err)
 	}
 
 	// Verify live DAG blobs (m2, live referrer, multi-arch child, shared blob) are intact!

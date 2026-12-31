@@ -2,13 +2,17 @@ package storage_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
@@ -308,5 +312,53 @@ func TestHostedAndCacheRegistryCompositionAndGuards(t *testing.T) {
 	}
 	if ok, _, _ := rdCache.Redirect(req, cfgDesc, stagingRepo); ok {
 		t.Fatal("cache Redirect unexpectedly allowed staging repo")
+	}
+}
+
+type failingLabelStore struct {
+	calls atomic.Int32
+}
+
+func (f *failingLabelStore) GetLabels(context.Context, string) (map[string]string, error) {
+	return nil, errors.New("s3 unavailable")
+}
+func (f *failingLabelStore) AllLabels(context.Context) (map[string]map[string]string, error) {
+	f.calls.Add(1)
+	time.Sleep(15 * time.Millisecond)
+	return nil, errors.New("s3 unavailable")
+}
+func (f *failingLabelStore) SetLabels(context.Context, string, map[string]string) error {
+	return errors.New("s3 unavailable")
+}
+func (f *failingLabelStore) DeleteLabel(context.Context, string, string) error {
+	return errors.New("s3 unavailable")
+}
+func (f *failingLabelStore) DeleteRepoLabels(context.Context, string) error {
+	return errors.New("s3 unavailable")
+}
+
+func TestCachedLabelStoreErrorBackoffSingleflight(t *testing.T) {
+	backing := &failingLabelStore{}
+	cache := storage.NewLazyCachedLabelStore(backing, time.Second)
+
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = cache.LookupLabels("acme/app")
+		}()
+	}
+	wg.Wait()
+
+	if got := backing.calls.Load(); got != 1 {
+		t.Fatalf("AllLabels called %d times under 32 concurrent lookups; want 1", got)
+	}
+	// Follow-up calls within the 5s error backoff window must not hit backing store again.
+	for range 10 {
+		_ = cache.LookupLabels("acme/app")
+	}
+	if got := backing.calls.Load(); got != 1 {
+		t.Fatalf("AllLabels called %d times within backoff window; want 1", got)
 	}
 }

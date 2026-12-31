@@ -105,7 +105,8 @@ func (g *GCConfig) Validate() error {
 }
 
 type SQLiteStorageConfig struct {
-	Dir string `yaml:"dir"`
+	Dir      string `yaml:"dir"`
+	PoolSize int    `yaml:"pool_size"`
 }
 
 type MemoryStorageConfig struct{}
@@ -292,6 +293,9 @@ func (s StorageConfig) Validate() error {
 	}
 	if s.SQLite != nil && s.SQLite.Dir != "" && strings.TrimSpace(s.SQLite.Dir) == "" {
 		return errors.New("sqlite.dir must not be whitespace")
+	}
+	if s.SQLite != nil && s.SQLite.PoolSize < 0 {
+		return errors.New("sqlite.pool_size must not be negative")
 	}
 	if s.S3 != nil {
 		if err := s.S3.Validate(); err != nil {

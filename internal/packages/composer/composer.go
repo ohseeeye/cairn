@@ -25,11 +25,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -90,9 +90,10 @@ func (m *Module) ArtifactType() string { return ArtifactType }
 
 func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
-		deps:      deps,
-		upstreams: m.upstreams,
-		distURLs:  make(map[string]upstreamDist),
+		deps:       deps,
+		upstreams:  m.upstreams,
+		indexCache: packages.TTLCache[string, []byte]{SizeFn: func(b []byte) int64 { return int64(len(b)) }},
+		distURLs:   packages.TTLCache[string, upstreamDist]{MaxEntries: 16384},
 	}
 }
 
@@ -170,8 +171,7 @@ type handler struct {
 	upstreams  []*packages.Upstream
 	indexCache packages.TTLCache[string, []byte]
 	distSF     packages.Singleflight[string, oci.Descriptor]
-	distMu     sync.RWMutex
-	distURLs   map[string]upstreamDist
+	distURLs   packages.TTLCache[string, upstreamDist]
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +247,9 @@ func (h *handler) handleServiceIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.deps.Catalog != nil && len(h.upstreams) == 0 {
 		var avail []string
-		for sum, err := range h.deps.Catalog.Catalog(r.Context(), nil) {
+		for sum, err := range h.deps.Catalog.Catalog(r.Context(), &storage.CatalogParameters{
+			ArtifactTypes: []string{ArtifactType},
+		}) {
 			if err != nil {
 				break
 			}
@@ -454,7 +456,6 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, 
 		if typeStr != "" {
 			idx.Type = typeStr
 		}
-		idx.Latest = version
 		replaced := false
 		for i := range idx.Versions {
 			if idx.Versions[i].Version == version {
@@ -466,6 +467,7 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, hintPkg, 
 		if !replaced {
 			idx.Versions = append(idx.Versions, entry)
 		}
+		recomputeComposerLatest(idx)
 	}); err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "composer: update index", "repo", repo, "error", err)
 		writeComposerError(w, http.StatusInternalServerError, "failed to update package index")
@@ -671,11 +673,7 @@ func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rawPkg, r
 			kept = append(kept, v)
 		}
 		idx.Versions = kept
-		if len(kept) > 0 {
-			idx.Latest = kept[len(kept)-1].Version
-		} else {
-			idx.Latest = ""
-		}
+		recomputeComposerLatest(idx)
 	}); err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
 			writeComposerError(w, http.StatusNotFound, "package not found")
@@ -694,6 +692,15 @@ func (h *handler) handleDelete(w http.ResponseWriter, r *http.Request, rawPkg, r
 
 func (h *handler) readIndex(ctx context.Context, repo string) (*PackageIndex, oci.Digest, error) {
 	return packages.ReadJSONIndex[PackageIndex](ctx, h.deps.Registry, repo, indexTag)
+}
+
+func recomputeComposerLatest(idx *PackageIndex) {
+	idx.Latest = ""
+	for _, v := range idx.Versions {
+		if idx.Latest == "" || packages.CompareVersions(v.Version, idx.Latest) > 0 {
+			idx.Latest = v.Version
+		}
+	}
 }
 
 func (h *handler) updateIndex(ctx context.Context, repo, pkgName string, mutate func(*PackageIndex)) error {

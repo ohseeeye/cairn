@@ -27,7 +27,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -146,9 +145,10 @@ func (*Module) ArtifactType() string { return ArtifactType }
 
 func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
-		deps:      deps,
-		upstreams: m.upstreams,
-		checksums: make(map[string]string),
+		deps:       deps,
+		upstreams:  m.upstreams,
+		indexCache: packages.TTLCache[string, []byte]{SizeFn: func(b []byte) int64 { return int64(len(b)) }},
+		checksums:  packages.TTLCache[string, string]{MaxEntries: 16384},
 	}
 }
 
@@ -300,8 +300,7 @@ type handler struct {
 	configCache packages.TTLCache[string, *upstreamConfig]
 	indexCache  packages.TTLCache[string, []byte]
 	fillFlight  packages.Singleflight[string, struct{}]
-	cksumMu     sync.RWMutex
-	checksums   map[string]string // upstreamName+"\x00"+lowerCrate+"\x00"+vers -> sha256 hex
+	checksums   packages.TTLCache[string, string] // upstreamName+"\x00"+lowerCrate+"\x00"+vers -> sha256 hex
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -574,7 +573,9 @@ func (h *handler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		if meta.Description != "" {
 			idx.Description = meta.Description
 		}
-		idx.MaxVersion = meta.Vers
+		if idx.MaxVersion == "" || packages.CompareVersions(meta.Vers, idx.MaxVersion) > 0 {
+			idx.MaxVersion = meta.Vers
+		}
 		idx.Versions = append(idx.Versions, storedVersion{
 			Entry:  entry,
 			Digest: crateDesc.Digest,
@@ -740,7 +741,21 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 
 	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
 
-	// 1. Check local hosted index first.
+	// 1. O(1) version-tag fast path for hosted crates (avoids loading _index JSON).
+	if !isCached {
+		if tag := packages.EncodeTag(version); ociref.IsValidTag(tag) {
+			if desc, cksum, ok, err := loadCachedCrateDesc(r.Context(), h.deps.Registry, repo, tag); err != nil {
+				h.deps.Logger.ErrorContext(r.Context(), "cargo: read version manifest for download", "repo", repo, "version", version, "error", err)
+				writeCargoError(w, http.StatusInternalServerError, "internal server error")
+				return
+			} else if ok {
+				h.serveCrateBlob(w, r, h.deps.Registry, repo, desc, cksum)
+				return
+			}
+		}
+	}
+
+	// 2. Fallback to local hosted _index (and preserve hosted-crate 404 isolation).
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
 		h.deps.Logger.ErrorContext(r.Context(), "cargo: load local index for download", "repo", repo, "error", err)

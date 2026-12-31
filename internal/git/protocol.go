@@ -829,6 +829,16 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 	defer existingStore.Close()
 
 	var newPack *PackEntry
+	packCommitted := false
+	defer func() {
+		if !packCommitted && newPack != nil && !packDigestReferenced(existingPacks, newPack.PackDigest) {
+			cleanCtx := context.WithoutCancel(ctx)
+			_ = s.Store.Registry().DeleteBlob(cleanCtx, ociRepo, newPack.PackDigest)
+			if newPack.IdxDigest != "" {
+				_ = s.Store.Registry().DeleteBlob(cleanCtx, ociRepo, newPack.IdxDigest)
+			}
+		}
+	}()
 	if needPack {
 		newPack, err = s.Store.IngestPack(ctx, ociRepo, r, existingStore)
 		if err != nil {
@@ -1070,6 +1080,9 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 	})
 	if updateErr != nil && !errors.Is(updateErr, errAtomicAbort) {
 		return writeReport("", failAll(cmds, updateErr.Error()))
+	}
+	if updateErr == nil {
+		packCommitted = true
 	}
 
 	if updatedState != nil {

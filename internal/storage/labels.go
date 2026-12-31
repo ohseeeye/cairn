@@ -104,6 +104,8 @@ type LabelStore interface {
 	DeleteRepoLabels(ctx context.Context, repo string) error
 }
 
+const labelRefreshErrorBackoff = 5 * time.Second
+
 // CachedLabelStore wraps a [LabelStore] with a thread-safe in-memory snapshot
 // so hot-path permission checks (LookupLabels) run in O(1) without hitting
 // SQLite or S3 on every HTTP request.
@@ -112,10 +114,13 @@ type CachedLabelStore struct {
 	ttl   time.Duration
 	now   func() time.Time
 
-	mu       sync.RWMutex
-	snapshot map[string]map[string]string
-	loadedAt time.Time
-	loaded   bool
+	refreshMu sync.Mutex
+
+	mu        sync.RWMutex
+	snapshot  map[string]map[string]string
+	loadedAt  time.Time
+	lastErrAt time.Time
+	loaded    bool
 }
 
 // NewCachedLabelStore constructs a CachedLabelStore backed by store and
@@ -163,6 +168,7 @@ func (c *CachedLabelStore) Refresh(ctx context.Context) error {
 	c.mu.Lock()
 	c.snapshot = copied
 	c.loadedAt = c.now()
+	c.lastErrAt = time.Time{}
 	c.loaded = true
 	c.mu.Unlock()
 	return nil
@@ -172,13 +178,45 @@ func (c *CachedLabelStore) maybeRefresh() {
 	if c.ttl <= 0 {
 		return
 	}
+	now := c.now()
 	c.mu.RLock()
-	stale := !c.loaded || c.now().Sub(c.loadedAt) >= c.ttl
+	loaded := c.loaded
+	stale := !loaded || now.Sub(c.loadedAt) >= c.ttl
+	inBackoff := !c.lastErrAt.IsZero() && now.Sub(c.lastErrAt) < labelRefreshErrorBackoff
 	c.mu.RUnlock()
-	if stale {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = c.Refresh(ctx)
-		cancel()
+	if !stale || inBackoff {
+		return
+	}
+
+	if loaded {
+		// Already have a snapshot: do not block concurrent requests if a
+		// refresh is already in flight.
+		if !c.refreshMu.TryLock() {
+			return
+		}
+	} else {
+		c.refreshMu.Lock()
+	}
+	defer c.refreshMu.Unlock()
+
+	// Re-check staleness and backoff after acquiring refreshMu so concurrent
+	// callers share a single backing-store probe.
+	now = c.now()
+	c.mu.RLock()
+	stale = !c.loaded || now.Sub(c.loadedAt) >= c.ttl
+	inBackoff = !c.lastErrAt.IsZero() && now.Sub(c.lastErrAt) < labelRefreshErrorBackoff
+	c.mu.RUnlock()
+	if !stale || inBackoff {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err := c.Refresh(ctx)
+	cancel()
+	if err != nil {
+		c.mu.Lock()
+		c.lastErrAt = c.now()
+		c.mu.Unlock()
 	}
 }
 

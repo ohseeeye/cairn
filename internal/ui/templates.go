@@ -50,6 +50,13 @@ type catalogPageData struct {
 	Tabs           []filterTab
 	Items          []catalogItem
 	TotalCount     int
+	FilteredCount  int
+	Page           int
+	TotalPages     int
+	ShowingStart   int
+	ShowingEnd     int
+	PrevPageURL    string
+	NextPageURL    string
 	CanCreateGit   bool
 	CanCreateRepo  bool
 	NewRepoURL     string
@@ -644,7 +651,7 @@ const catalogContentHTML = `
 {{if or .HasCached .LabelFilter (and .SortTabs (or .Items (ne .SelectedSort "name"))) .Items}}
   <div class="catalog-toolbar">
     <div class="catalog-toolbar-group">
-      <span style="font-size:0.84rem;color:var(--muted);">{{len .Items}} {{if eq (len .Items) 1}}repository{{else}}repositories{{end}}</span>
+      <span style="font-size:0.84rem;color:var(--muted);">{{.FilteredCount}} {{if eq .FilteredCount 1}}repository{{else}}repositories{{end}}</span>
       {{if .LabelFilter}}
         <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter" style="padding:3px 9px;font-size:0.78rem;">label: {{.LabelFilter}} &times;</a>
       {{end}}
@@ -692,6 +699,16 @@ const catalogContentHTML = `
       </div>
     {{end}}
   </div>
+  {{if gt .TotalPages 1}}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap;font-size:0.86rem;color:var(--muted);">
+      <span>Showing {{.ShowingStart}}&ndash;{{.ShowingEnd}} of {{.FilteredCount}}</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        {{if .PrevPageURL}}<a class="btn" href="{{.PrevPageURL}}">&larr; Previous</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">&larr; Previous</span>{{end}}
+        <span>Page {{.Page}} of {{.TotalPages}}</span>
+        {{if .NextPageURL}}<a class="btn" href="{{.NextPageURL}}">Next &rarr;</a>{{else}}<span class="btn" style="opacity:0.45;pointer-events:none;">Next &rarr;</span>{{end}}
+      </div>
+    </div>
+  {{end}}
 {{else}}
   <div class="card empty">
     <h2>{{if .Query}}No matching repositories or packages{{else}}Registry is empty{{end}}</h2>

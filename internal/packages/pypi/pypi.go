@@ -25,7 +25,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
@@ -115,7 +114,7 @@ func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
 		deps:      deps,
 		upstreams: m.upstreams,
-		fileRefs:  make(map[string]upstreamFileRef),
+		fileRefs:  packages.TTLCache[string, upstreamFileRef]{MaxEntries: 16384},
 	}
 }
 
@@ -249,8 +248,7 @@ type handler struct {
 	upstreams  []*packages.Upstream
 	indexCache packages.TTLCache[string, *simpleProject]
 	fillFlight packages.Singleflight[string, struct{}]
-	fileMu     sync.RWMutex
-	fileRefs   map[string]upstreamFileRef // upstreamName+"\x00"+norm+"\x00"+filename -> upstream ref
+	fileRefs   packages.TTLCache[string, upstreamFileRef] // upstreamName+"\x00"+norm+"\x00"+filename -> upstream ref
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

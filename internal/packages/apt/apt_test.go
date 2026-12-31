@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -575,5 +576,155 @@ func TestAPTSignReleaseWithSigningSubkeyAndDeleteTagReclaim(t *testing.T) {
 	}
 	if _, err := reg.ResolveTag(t.Context(), "reclaim-pkg/apt", tag); err == nil {
 		t.Fatalf("expected orphaned version tag %q to be deleted after DELETE", tag)
+	}
+}
+
+func TestAPTShardedDistIndexMultiComponentArchAndStagedTTL(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	router, err := packages.NewRouter(packages.Deps{Registry: reg}, apt.NewWithOptions(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	distRepo := apt.RepoForDist("bookworm")
+
+	putDeb := func(comp, pkg, ver, arch string) {
+		t.Helper()
+		deb := buildTestDeb(t, "gz", fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nDescription: %s desc\n", pkg, ver, arch, pkg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "https://cairn.example.com/pkg/apt/pool/bookworm/"+comp, bytes.NewReader(deb)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("PUT %s/%s (%s) = %d %s", comp, pkg, arch, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 1. Upload across multi-component (main, contrib) and multi-arch (amd64, arm64, all).
+	putDeb("main", "app-amd64", "1.0-1", "amd64")
+	putDeb("main", "app-arm64", "1.0-1", "arm64")
+	putDeb("main", "app-common", "1.0-1", "all")
+	putDeb("contrib", "extra-amd64", "2.0-1", "amd64")
+	putDeb("contrib", "extra-common", "2.0-1", "all")
+
+	// Verify exact sharded OCI tags exist on dists/bookworm/apt.
+	for _, wantTag := range []string{
+		"_index",
+		"_comp_main_bin_amd64",
+		"_comp_main_bin_arm64",
+		"_comp_main_arch_all",
+		"_comp_contrib_bin_amd64",
+		"_comp_contrib_arch_all",
+	} {
+		if _, err := reg.ResolveTag(ctx, distRepo, wantTag); err != nil {
+			t.Fatalf("expected sharded tag %q on %s: %v", wantTag, distRepo, err)
+		}
+	}
+
+	getDistText := func(rel string, wantCode int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://cairn.example.com/pkg/apt/dists/bookworm/"+rel, nil))
+		if rec.Code != wantCode {
+			t.Fatalf("GET dists/bookworm/%s = %d; want %d (body=%s)", rel, rec.Code, wantCode, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	// main/binary-amd64/Packages includes app-amd64 AND app-common (arch: all), not arm64 or contrib.
+	mainAmd64 := getDistText("main/binary-amd64/Packages", http.StatusOK)
+	if !strings.Contains(mainAmd64, "Package: app-amd64") || !strings.Contains(mainAmd64, "Package: app-common") ||
+		strings.Contains(mainAmd64, "Package: app-arm64") || strings.Contains(mainAmd64, "Package: extra-amd64") {
+		t.Fatalf("unexpected main/binary-amd64/Packages:\n%s", mainAmd64)
+	}
+	// main/binary-arm64/Packages includes app-arm64 AND app-common (arch: all).
+	mainArm64 := getDistText("main/binary-arm64/Packages", http.StatusOK)
+	if !strings.Contains(mainArm64, "Package: app-arm64") || !strings.Contains(mainArm64, "Package: app-common") {
+		t.Fatalf("unexpected main/binary-arm64/Packages:\n%s", mainArm64)
+	}
+	// contrib/binary-arm64/Packages exists (matrix cell) and includes contrib's arch: all package.
+	contribArm64 := getDistText("contrib/binary-arm64/Packages", http.StatusOK)
+	if !strings.Contains(contribArm64, "Package: extra-common") || strings.Contains(contribArm64, "Package: extra-amd64") {
+		t.Fatalf("unexpected contrib/binary-arm64/Packages:\n%s", contribArm64)
+	}
+
+	// 2. Delete the only arm64 package -> shard tag removed and arm64 pruned from Release.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "https://cairn.example.com/pkg/apt/pool/bookworm/main/app-arm64/1.0-1/arm64", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE app-arm64 = %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := reg.ResolveTag(ctx, distRepo, "_comp_main_bin_arm64"); err == nil {
+		t.Fatal("expected empty shard tag _comp_main_bin_arm64 to be deleted")
+	}
+	_ = getDistText("main/binary-arm64/Packages", http.StatusNotFound)
+	relBody := getDistText("Release", http.StatusOK)
+	if strings.Contains(relBody, "arm64") {
+		t.Fatalf("expected arm64 pruned from Release after last arm64 delete:\n%s", relBody)
+	}
+
+	// 3. Delete both contrib packages -> contrib component & shard tags removed cleanly.
+	for _, p := range []string{
+		"/pkg/apt/pool/bookworm/contrib/extra-amd64/2.0-1/amd64",
+		"/pkg/apt/pool/bookworm/contrib/extra-common/2.0-1/all",
+	} {
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "https://cairn.example.com"+p, nil))
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE %s = %d", p, rec.Code)
+		}
+	}
+	for _, goneTag := range []string{"_comp_contrib_bin_amd64", "_comp_contrib_arch_all"} {
+		if _, err := reg.ResolveTag(ctx, distRepo, goneTag); err == nil {
+			t.Fatalf("expected empty shard tag %q to be deleted", goneTag)
+		}
+	}
+	relBody = getDistText("Release", http.StatusOK)
+	if strings.Contains(relBody, "contrib") {
+		t.Fatalf("expected contrib pruned from Release:\n%s", relBody)
+	}
+
+	// 4. Staged source tarball 24h TTL cleanup on _staged writes.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "https://cairn.example.com/pkg/apt/source/bookworm/main/abandoned_1.0.orig.tar.gz", bytes.NewReader([]byte("old-tarball"))))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT abandoned tarball = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Backdate abandoned tarball UploadedAt by 25 hours in _staged.
+	if err := packages.UpdateJSONIndex(ctx, reg, distRepo, packages.JSONIndexSpec[apt.StagedSourcesIndex]{
+		Tag:             "_staged",
+		ArtifactType:    apt.ArtifactTypeDist,
+		ConfigMediaType: apt.MediaTypeIndex,
+		Init:            func() *apt.StagedSourcesIndex { return &apt.StagedSourcesIndex{} },
+	}, func(idx *apt.StagedSourcesIndex) error {
+		sf := idx.Files["main/abandoned_1.0.orig.tar.gz"]
+		sf.UploadedAt = time.Now().UTC().Add(-25 * time.Hour).Format(time.RFC3339)
+		idx.Files["main/abandoned_1.0.orig.tar.gz"] = sf
+		return nil
+	}); err != nil {
+		t.Fatalf("backdate _staged: %v", err)
+	}
+
+	// Staging a fresh tarball triggers the 24h sweep, purging abandoned_1.0.orig.tar.gz.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "https://cairn.example.com/pkg/apt/source/bookworm/main/fresh_2.0.orig.tar.gz", bytes.NewReader([]byte("fresh-tarball"))))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT fresh tarball = %d %s", rec.Code, rec.Body.String())
+	}
+
+	stagedIdx, _, err := packages.ReadJSONIndex[apt.StagedSourcesIndex](ctx, reg, distRepo, "_staged")
+	if err != nil {
+		t.Fatalf("ReadJSONIndex(_staged): %v", err)
+	}
+	if _, exists := stagedIdx.Files["main/abandoned_1.0.orig.tar.gz"]; exists {
+		t.Fatal("expected abandoned staged tarball older than 24h to be swept")
+	}
+	if _, exists := stagedIdx.Files["main/fresh_2.0.orig.tar.gz"]; !exists {
+		t.Fatal("expected fresh staged tarball to remain in _staged")
 	}
 }

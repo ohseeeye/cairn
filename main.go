@@ -40,6 +40,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	pail "github.com/ohseeeye/pail-go"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -118,6 +119,7 @@ type serveFlags struct {
 type runtimeSettings struct {
 	Storage             string // "sqlite", "memory", or "s3"
 	DataDir             string
+	SQLitePoolSize      int
 	S3                  *config.ResolvedS3Config
 	ShutdownTimeout     time.Duration
 	ExternalURL         string
@@ -172,8 +174,11 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 			rt.Storage = "memory"
 		case cfg.Storage.S3 != nil:
 			rt.Storage = "s3"
-		case cfg.Storage.SQLite != nil && cfg.Storage.SQLite.Dir != "":
-			rt.DataDir = cfg.Storage.SQLite.Dir
+		case cfg.Storage.SQLite != nil:
+			if cfg.Storage.SQLite.Dir != "" {
+				rt.DataDir = cfg.Storage.SQLite.Dir
+			}
+			rt.SQLitePoolSize = cfg.Storage.SQLite.PoolSize
 		}
 	}
 	if visited["storage"] {
@@ -319,6 +324,11 @@ func runServe(args []string, stderr io.Writer) error {
 		gcRunner = storage.NewGCRunner(st.gc, rt.GCInterval, storage.GCOptions{
 			GracePeriod: rt.GCGracePeriod,
 		}, slog.Default())
+		if st.labels != nil {
+			gcRunner.SetAfterSweep(func(ctx context.Context, _ storage.GCStats) {
+				_ = st.labels.Refresh(ctx)
+			})
+		}
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -425,6 +435,7 @@ func runServe(args []string, stderr io.Writer) error {
 	if cfg.Packages != nil {
 		gitCfg = cfg.Packages.Git
 	}
+	var gitStore *gitpkg.Store
 	if gitCfg.IsEnabled() {
 		requireSigned := gitCfg != nil && gitCfg.RequireSignedPushes
 		gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{
@@ -435,6 +446,7 @@ func runServe(args []string, stderr io.Writer) error {
 			RequireSignedPushes: requireSigned,
 			Logger:              slog.Default(),
 		})
+		gitStore = gitHTTP.Store()
 		if ciMgr != nil {
 			gitHTTP.Service().OnPush = func(pushCtx context.Context, ev gitpkg.PushEvent) {
 				if _, err := ciMgr.TriggerPush(pushCtx, ev.OCIRepo, ev.DisplayName, ev.Ref, ev.NewOID, ev.User); err != nil {
@@ -507,6 +519,9 @@ func runServe(args []string, stderr io.Writer) error {
 		if ciMgr != nil {
 			ciMgr.Close()
 		}
+		if gitStore != nil {
+			gitStore.Close()
+		}
 		return err
 	}
 	stop()
@@ -514,6 +529,9 @@ func runServe(args []string, stderr io.Writer) error {
 		ciMgr.Close()
 	}
 	bgWG.Wait()
+	if gitStore != nil {
+		gitStore.Close()
+	}
 	return st.closeBackends()
 }
 
@@ -705,6 +723,19 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		if err != nil {
 			return openedStorage{}, err
 		}
+		s3ReadyCheck := func(ctx context.Context) error {
+			for _, err := range bucket.List(ctx, &pail.ListOptions{
+				Prefix:   rt.S3.Prefix,
+				Limit:    1,
+				PageSize: 1,
+			}) {
+				if err != nil {
+					return err
+				}
+				break
+			}
+			return nil
+		}
 		return openedStorage{
 			registry:      registry,
 			hosted:        hosted,
@@ -714,11 +745,16 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			mergeRequests: storage.NewOCIMergeRequestStore(rawHosted),
 			ciRuns:        storage.NewOCICIStore(rawHosted),
 			newCache:      newCache,
+			readyCheck:    s3ReadyCheck,
 			closeBackends: func() error { return nil },
 		}, nil
 	}
 
-	backend, err := sqlite.New(rt.DataDir, nil)
+	var sqliteOpts *sqlite.Options
+	if rt.SQLitePoolSize > 0 {
+		sqliteOpts = &sqlite.Options{PoolSize: rt.SQLitePoolSize}
+	}
+	backend, err := sqlite.New(rt.DataDir, sqliteOpts)
 	if err != nil {
 		return openedStorage{}, err
 	}

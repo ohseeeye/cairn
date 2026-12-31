@@ -173,9 +173,6 @@ func TestS3ResolveModes(t *testing.T) {
 		if resolved.Prefix != "oci" {
 			t.Fatalf("prefix = %q; want oci", resolved.Prefix)
 		}
-		if resolved.CachePrefix("dockerhub-abc") != "oci/caches/dockerhub-abc" {
-			t.Fatalf("cache prefix = %q", resolved.CachePrefix("dockerhub-abc"))
-		}
 		if resolved.Authorizer == nil {
 			t.Fatal("expected non-nil authorizer")
 		}
@@ -203,9 +200,6 @@ func TestS3ResolveModes(t *testing.T) {
 		}
 		if resolved.Region != "eu-central-1" || resolved.Endpoint != "https://s3.eu-central-1.amazonaws.com" {
 			t.Fatalf("unexpected resolved AWS config: %+v", resolved)
-		}
-		if resolved.CachePrefix("upstream") != "caches/upstream" {
-			t.Fatalf("cache prefix = %q; want caches/upstream", resolved.CachePrefix("upstream"))
 		}
 	})
 

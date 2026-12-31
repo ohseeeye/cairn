@@ -322,3 +322,81 @@ func TestUpstreamSSRFGuard(t *testing.T) {
 		t.Fatalf("IMDS must remain blocked even when allowPrivate=true; got %v", err)
 	}
 }
+
+func TestTTLCacheLRUEvictionEntriesAndBytesConcurrent(t *testing.T) {
+	// 1. Deterministic MaxEntries LRU eviction.
+	c := TTLCache[string, []byte]{
+		MaxEntries: 4,
+		MaxBytes:   1024,
+		SizeFn:     func(b []byte) int64 { return int64(len(b)) },
+	}
+	for _, k := range []string{"a", "b", "c", "d"} {
+		c.Set(k, make([]byte, 100), time.Hour)
+	}
+	// Promote "a" to MRU so "b" becomes LRU.
+	if _, ok := c.Get("a"); !ok {
+		t.Fatal("expected 'a' hit")
+	}
+	c.Set("e", make([]byte, 100), time.Hour)
+	if _, ok := c.Get("b"); ok {
+		t.Fatal("expected LRU key 'b' to be evicted after MaxEntries=4 exceeded")
+	}
+	for _, k := range []string{"a", "c", "d", "e"} {
+		if _, ok := c.Get(k); !ok {
+			t.Fatalf("expected %q to remain in cache", k)
+		}
+	}
+
+	// 2. MaxBytes eviction: inserting 3x400B entries into 1024B budget keeps only 2 newest (800B <= 1024B).
+	c2 := TTLCache[string, []byte]{
+		MaxEntries: 100,
+		MaxBytes:   1024,
+		SizeFn:     func(b []byte) int64 { return int64(len(b)) },
+	}
+	c2.Set("k1", make([]byte, 400), time.Hour)
+	c2.Set("k2", make([]byte, 400), time.Hour)
+	c2.Set("k3", make([]byte, 400), time.Hour)
+	if _, ok := c2.Get("k1"); ok {
+		t.Fatal("expected 'k1' to be evicted by MaxBytes=1024")
+	}
+	if _, ok := c2.Get("k2"); !ok {
+		t.Fatal("expected 'k2' to remain")
+	}
+	if _, ok := c2.Get("k3"); !ok {
+		t.Fatal("expected 'k3' to remain")
+	}
+
+	// 3. Concurrent Get/Set/GetOrFetch under -race respects bounds.
+	c3 := TTLCache[int, []byte]{
+		MaxEntries: 4,
+		MaxBytes:   1024,
+		SizeFn:     func(b []byte) int64 { return int64(len(b)) },
+	}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				key := (id*7 + i) % 12
+				_, _ = c3.GetOrFetch(t.Context(), key, time.Hour, false, func(context.Context) ([]byte, error) {
+					return make([]byte, 200), nil
+				})
+				c3.Set(key+100, make([]byte, 150), time.Hour)
+				_, _ = c3.Get(key)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	c3.mu.Lock()
+	gotEntries := len(c3.entries)
+	gotBytes := c3.curBytes
+	c3.mu.Unlock()
+	if gotEntries > 4 {
+		t.Fatalf("concurrent LRU entries = %d; want <= 4", gotEntries)
+	}
+	if gotBytes > 1024 {
+		t.Fatalf("concurrent LRU bytes = %d; want <= 1024", gotBytes)
+	}
+}

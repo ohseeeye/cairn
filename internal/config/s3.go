@@ -340,15 +340,6 @@ func (r *ResolvedS3Config) OpenBucket() (*pail.Bucket, error) {
 	return client.Bucket(r.Bucket), nil
 }
 
-// CachePrefix returns the bucket-relative prefix for an upstream pull-through
-// cache namespace, disjoint from the main registry's v1/ namespace.
-func (r *ResolvedS3Config) CachePrefix(namespace string) string {
-	if r == nil || r.Prefix == "" {
-		return "caches/" + namespace
-	}
-	return r.Prefix + "/caches/" + namespace
-}
-
 // OpenRegistry constructs an ocis3.Registry on bucket using the resolved
 // transfer options.
 func (r *ResolvedS3Config) OpenRegistry(bucket *pail.Bucket, prefix string, allowSparse bool) (*ocis3.Registry, error) {

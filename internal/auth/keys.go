@@ -85,12 +85,16 @@ type StorageKeyStore struct {
 	resolveUser func(username string) (Principal, bool)
 	ttl         time.Duration
 
-	mu       sync.RWMutex
-	sshOwner map[string]string // SSH SHA256 fingerprint -> username
-	pgpKeys  []OwnedPGPKey
-	loadedAt time.Time
-	loaded   bool
+	mu        sync.RWMutex
+	sshOwner  map[string]string // SSH SHA256 fingerprint -> username
+	pgpKeys   []OwnedPGPKey
+	loadedAt  time.Time
+	lastErrAt time.Time
+	loaded    bool
+	refreshMu sync.Mutex
 }
+
+const keyRefreshErrorBackoff = 5 * time.Second
 
 var _ KeyStore = (*StorageKeyStore)(nil)
 
@@ -133,19 +137,49 @@ func (s *StorageKeyStore) refresh(ctx context.Context) error {
 	s.sshOwner = sshOwner
 	s.pgpKeys = pgpKeys
 	s.loadedAt = time.Now()
+	s.lastErrAt = time.Time{}
 	s.loaded = true
 	s.mu.Unlock()
 	return nil
 }
 
 func (s *StorageKeyStore) ensureLoaded(ctx context.Context) {
+	now := time.Now()
 	s.mu.RLock()
-	need := !s.loaded || (s.ttl > 0 && time.Since(s.loadedAt) >= s.ttl)
+	loaded := s.loaded
+	need := !loaded || (s.ttl > 0 && now.Sub(s.loadedAt) >= s.ttl)
+	inBackoff := !s.lastErrAt.IsZero() && now.Sub(s.lastErrAt) < keyRefreshErrorBackoff
 	s.mu.RUnlock()
-	if !need {
+	if !need || inBackoff {
 		return
 	}
-	_ = s.refresh(ctx)
+
+	if loaded {
+		if !s.refreshMu.TryLock() {
+			return
+		}
+	} else {
+		s.refreshMu.Lock()
+	}
+	defer s.refreshMu.Unlock()
+
+	now = time.Now()
+	s.mu.RLock()
+	need = !s.loaded || (s.ttl > 0 && now.Sub(s.loadedAt) >= s.ttl)
+	inBackoff = !s.lastErrAt.IsZero() && now.Sub(s.lastErrAt) < keyRefreshErrorBackoff
+	s.mu.RUnlock()
+	if !need || inBackoff {
+		return
+	}
+
+	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	err := s.refresh(refreshCtx)
+	cancel()
+	if err != nil {
+		s.mu.Lock()
+		s.lastErrAt = time.Now()
+		s.mu.Unlock()
+	}
 }
 
 // AuthenticateSSHKey resolves pub via persistent storage and maps its owning
