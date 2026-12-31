@@ -16,7 +16,7 @@ import (
 
 func blobPath(dir string, digest oci.Digest) (string, error) {
 	if err := digest.Validate(); err != nil {
-		return "", fmt.Errorf("%w: %v", oci.ErrDigestInvalid, err)
+		return "", fmt.Errorf("%w: %w", oci.ErrDigestInvalid, err)
 	}
 	return filepath.Join(dir, "blobs", digest.Algorithm().String(), digest.Encoded()), nil
 }

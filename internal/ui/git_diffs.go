@@ -147,32 +147,32 @@ func (h *handler) handleGitDiffData(
 	)
 
 	switch {
-	case q.Get("mr") != "":
-		if h.opts.MergeRequests == nil {
+	case q.Get("pr") != "":
+		if h.opts.PullRequests == nil {
 			http.NotFound(w, r)
 			return
 		}
-		num, err := strconv.Atoi(strings.TrimSpace(q.Get("mr")))
+		num, err := strconv.Atoi(strings.TrimSpace(q.Get("pr")))
 		if err != nil || num <= 0 {
-			http.Error(w, "invalid mr parameter", http.StatusBadRequest)
+			http.Error(w, "invalid pr parameter", http.StatusBadRequest)
 			return
 		}
-		mr, err := h.opts.MergeRequests.GetMergeRequest(r.Context(), ociRepo, num)
+		pr, err := h.opts.PullRequests.GetPullRequest(r.Context(), ociRepo, num)
 		if err != nil {
-			if errors.Is(err, storage.ErrMergeRequestNotFound) {
+			if errors.Is(err, storage.ErrPullRequestNotFound) {
 				http.NotFound(w, r)
 				return
 			}
-			http.Error(w, "failed to load merge request", http.StatusInternalServerError)
+			http.Error(w, "failed to load pull request", http.StatusInternalServerError)
 			return
 		}
-		baseSHA = mr.BaseSHA
-		headSHA = mr.HeadSHA
-		if mr.State == storage.MRStateOpen {
-			if liveTarget := st.Refs["refs/heads/"+mr.TargetBranch]; liveTarget != "" {
+		baseSHA = pr.BaseSHA
+		headSHA = pr.HeadSHA
+		if pr.State == storage.PRStateOpen {
+			if liveTarget := st.Refs["refs/heads/"+pr.TargetBranch]; liveTarget != "" {
 				baseSHA = liveTarget
 			}
-			if liveSource := st.Refs["refs/heads/"+mr.SourceBranch]; liveSource != "" {
+			if liveSource := st.Refs["refs/heads/"+pr.SourceBranch]; liveSource != "" {
 				headSHA = liveSource
 			}
 		}
@@ -189,7 +189,7 @@ func (h *handler) handleGitDiffData(
 				toTree, _ = headCommit.Tree()
 			}
 		}
-		if rawComments, err := h.opts.MergeRequests.ListMRComments(r.Context(), ociRepo, num); err == nil {
+		if rawComments, err := h.opts.PullRequests.ListPRComments(r.Context(), ociRepo, num); err == nil {
 			for _, c := range rawComments {
 				if c.FilePath == "" || c.Line <= 0 {
 					continue
@@ -269,7 +269,7 @@ func (h *handler) handleGitDiffData(
 		}
 
 	default:
-		http.Error(w, "missing mr, commit, or base+head parameters", http.StatusBadRequest)
+		http.Error(w, "missing pr, commit, or base+head parameters", http.StatusBadRequest)
 		return
 	}
 

@@ -5,6 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}} · Cairn</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script>
+    (function () {
+      var pref = "system";
+      try { pref = localStorage.getItem("cairn.theme") || "system"; } catch (e) {}
+      if (pref === "light" || pref === "dark") {
+        document.documentElement.setAttribute("data-theme", pref);
+      }
+    })();
+  </script>
   <style>
 {{styles}}  </style>
   {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
@@ -20,11 +29,11 @@
         <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
         <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
         <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
-        {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
       </nav>
       <div class="auth-box">
+        <button type="button" id="cairn-theme-toggle" class="theme-toggle" aria-label="Switch theme" title="Theme: system"></button>
         {{if .SignedIn}}
-          <span class="user-pill" title="{{.Principal}}">{{.Principal}}</span>
+          <a href="/profile" class="user-pill{{if eq .ActiveNav "profile"}} active{{end}}" title="Profile · {{.Principal}}">{{.Principal}}</a>
           {{if .CanSignOut}}
             <form method="POST" action="/_logout" style="margin:0;">
               <button type="submit" class="btn">Sign out</button>
@@ -32,6 +41,8 @@
           {{end}}
         {{else if .AuthEnabled}}
           <a class="btn" href="/_login">Sign in</a>
+        {{else}}
+          <a href="/profile" class="user-pill{{if eq .ActiveNav "profile"}} active{{end}}" title="Profile &amp; keys">Profile</a>
         {{end}}
       </div>
     </div>
@@ -40,23 +51,81 @@
     {{template "content" .}}
   </main>
   <script>
-    document.addEventListener("click", function (e) {
-      var btn = e.target.closest("[data-copy], [data-copy-target]");
-      if (!btn) return;
-      var text = btn.getAttribute("data-copy");
-      if (!text) {
-        var targetId = btn.getAttribute("data-copy-target");
-        var el = targetId && document.getElementById(targetId);
-        if (el) text = el.value || el.textContent;
+    (function () {
+      var KEY = "cairn.theme";
+      var ORDER = ["system", "light", "dark"];
+      var ICONS = {
+        system: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+        light:  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>',
+        dark:   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+      };
+      var LABELS = { system: "Theme: System (click for Light)", light: "Theme: Light (click for Dark)", dark: "Theme: Dark (click for System)" };
+
+      function getPref() {
+        try {
+          var v = localStorage.getItem(KEY);
+          if (v === "light" || v === "dark" || v === "system") return v;
+        } catch (e) {}
+        return "system";
       }
-      if (navigator.clipboard && text) {
-        navigator.clipboard.writeText(text).then(function () {
-          var orig = btn.textContent;
-          btn.textContent = "Copied";
-          setTimeout(function () { btn.textContent = orig; }, 1200);
-        });
+
+      function applyTheme(pref, emit) {
+        if (pref === "light" || pref === "dark") {
+          document.documentElement.setAttribute("data-theme", pref);
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+          pref = "system";
+        }
+        try { localStorage.setItem(KEY, pref); } catch (e) {}
+
+        var btn = document.getElementById("cairn-theme-toggle");
+        if (btn) {
+          btn.innerHTML = ICONS[pref];
+          btn.title = LABELS[pref];
+          btn.setAttribute("aria-label", LABELS[pref]);
+          btn.setAttribute("data-theme-state", pref);
+        }
+        var choices = document.querySelectorAll("[data-theme-choice]");
+        for (var i = 0; i < choices.length; i++) {
+          choices[i].classList.toggle("active", choices[i].getAttribute("data-theme-choice") === pref);
+        }
+        if (emit) {
+          window.dispatchEvent(new CustomEvent("cairn:themechange", { detail: { theme: pref } }));
+        }
       }
-    });
+
+      applyTheme(getPref(), false);
+
+      document.addEventListener("click", function (e) {
+        var toggle = e.target.closest("#cairn-theme-toggle");
+        if (toggle) {
+          var cur = getPref();
+          var next = ORDER[(ORDER.indexOf(cur) + 1) % ORDER.length];
+          applyTheme(next, true);
+          return;
+        }
+        var choice = e.target.closest("[data-theme-choice]");
+        if (choice) {
+          applyTheme(choice.getAttribute("data-theme-choice") || "system", true);
+          return;
+        }
+        var btn = e.target.closest("[data-copy], [data-copy-target]");
+        if (!btn) return;
+        var text = btn.getAttribute("data-copy");
+        if (!text) {
+          var targetId = btn.getAttribute("data-copy-target");
+          var el = targetId && document.getElementById(targetId);
+          if (el) text = el.value || el.textContent;
+        }
+        if (navigator.clipboard && text) {
+          navigator.clipboard.writeText(text).then(function () {
+            var orig = btn.textContent;
+            btn.textContent = "Copied";
+            setTimeout(function () { btn.textContent = orig; }, 1200);
+          });
+        }
+      });
+    })();
   </script>
   {{if .HasDiffs}}
   <script type="module" src="/assets/cairn-diffs.js"></script>
@@ -64,7 +133,8 @@
   {{if .HasMermaid}}
   <script type="module">
     import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-    const isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const explicit = document.documentElement.getAttribute('data-theme');
+    const isDark = explicit === 'dark' || (explicit !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     mermaid.initialize({ startOnLoad: true, theme: isDark ? 'dark' : 'default', securityLevel: 'strict' });
   </script>
   {{end}}

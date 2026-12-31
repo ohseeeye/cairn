@@ -10,7 +10,7 @@ import (
 	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-const ciRunSelectCols = `id, repo, number, event, ref, ref_name, target_branch, mr_number, commit_sha, trigger_user, status, release_tag, error_msg, created_at, started_at, finished_at`
+const ciRunSelectCols = `id, repo, number, event, ref, ref_name, target_branch, pr_number, commit_sha, trigger_user, status, release_tag, error_msg, created_at, started_at, finished_at`
 
 func scanCIRun(stmt *sqlite.Stmt) storage.CIRun {
 	run := storage.CIRun{
@@ -21,7 +21,7 @@ func scanCIRun(stmt *sqlite.Stmt) storage.CIRun {
 		Ref:          stmt.ColumnText(4),
 		RefName:      stmt.ColumnText(5),
 		TargetBranch: stmt.ColumnText(6),
-		MRNumber:     stmt.ColumnInt(7),
+		PRNumber:     stmt.ColumnInt(7),
 		CommitSHA:    stmt.ColumnText(8),
 		TriggerUser:  stmt.ColumnText(9),
 		Status:       stmt.ColumnText(10),
@@ -193,7 +193,7 @@ func (r *Registry) CreateCIRun(ctx context.Context, run storage.CIRun, jobs []st
 			&sqlitex.ExecOptions{
 				Args: []any{
 					run.ID, run.Repo, run.Number, run.Event, run.Ref, run.RefName,
-					run.TargetBranch, run.MRNumber, run.CommitSHA, run.TriggerUser,
+					run.TargetBranch, run.PRNumber, run.CommitSHA, run.TriggerUser,
 					run.Status, run.ReleaseTag, run.Error, run.CreatedAt.UnixNano(),
 					startedAt, finishedAt,
 				},
@@ -229,6 +229,20 @@ func (r *Registry) CreateCIRun(ctx context.Context, run storage.CIRun, jobs []st
 				return err
 			}
 		}
+		// Keep SQLite CI history bounded per repo by pruning oldest finished runs.
+		const maxSQLiteCIRunsPerRepo = 200
+		if err := sqlitex.ExecuteTransient(conn,
+			`DELETE FROM ci_runs
+			 WHERE repo = ?
+			   AND status NOT IN (?, ?)
+			   AND number NOT IN (
+			     SELECT number FROM ci_runs WHERE repo = ? ORDER BY number DESC LIMIT ?
+			   )`,
+			&sqlitex.ExecOptions{
+				Args: []any{run.Repo, storage.CIStatusQueued, storage.CIStatusRunning, run.Repo, maxSQLiteCIRunsPerRepo},
+			}); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -261,6 +275,20 @@ func (r *Registry) UpdateCIRun(ctx context.Context, run storage.CIRun) error {
 			return err
 		}
 		updated = conn.Changes()
+		// Keep SQLite CI history bounded per repo by pruning oldest finished runs.
+		const maxSQLiteCIRunsPerRepo = 200
+		if err := sqlitex.ExecuteTransient(conn,
+			`DELETE FROM ci_runs
+			 WHERE repo = ?
+			   AND status NOT IN (?, ?)
+			   AND number NOT IN (
+			     SELECT number FROM ci_runs WHERE repo = ? ORDER BY number DESC LIMIT ?
+			   )`,
+			&sqlitex.ExecOptions{
+				Args: []any{run.Repo, storage.CIStatusQueued, storage.CIStatusRunning, run.Repo, maxSQLiteCIRunsPerRepo},
+			}); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -305,6 +333,59 @@ func (r *Registry) UpdateCIJob(ctx context.Context, job storage.CIJob) error {
 				},
 			})
 	})
+}
+
+// FailIncompleteCIRuns marks any queued or running CI runs (and their
+// queued/running jobs) as failed, typically called on server startup to
+// reconcile runs orphaned by a crash or restart.
+func (r *Registry) FailIncompleteCIRuns(ctx context.Context, reason string) (int, error) {
+	if reason == "" {
+		reason = "interrupted by server restart"
+	}
+	now := time.Now().UTC().UnixNano()
+	var count int
+	err := r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		if err := sqlitex.ExecuteTransient(conn,
+			`UPDATE ci_jobs
+			 SET status = ?,
+			     exit_code = CASE WHEN exit_code = 0 THEN 1 ELSE exit_code END,
+			     logs = CASE WHEN logs = '' THEN ? ELSE logs || char(10) || ? END,
+			     finished_at = ?
+			 WHERE status IN (?, ?)
+			   AND EXISTS (
+			     SELECT 1 FROM ci_runs r
+			     WHERE r.repo = ci_jobs.repo AND r.number = ci_jobs.run_number AND r.status IN (?, ?)
+			   )`,
+			&sqlitex.ExecOptions{
+				Args: []any{
+					storage.CIStatusFailed,
+					"ERROR: " + reason + "\n",
+					"ERROR: " + reason + "\n",
+					now,
+					storage.CIStatusQueued, storage.CIStatusRunning,
+					storage.CIStatusQueued, storage.CIStatusRunning,
+				},
+			}); err != nil {
+			return err
+		}
+		if err := sqlitex.ExecuteTransient(conn,
+			`UPDATE ci_runs
+			 SET status = ?,
+			     error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
+			     finished_at = ?
+			 WHERE status IN (?, ?)`,
+			&sqlitex.ExecOptions{
+				Args: []any{
+					storage.CIStatusFailed, reason, now,
+					storage.CIStatusQueued, storage.CIStatusRunning,
+				},
+			}); err != nil {
+			return err
+		}
+		count = conn.Changes()
+		return nil
+	})
+	return count, err
 }
 
 // DeleteRepoCIRuns removes all CI runs (and cascaded jobs) for repo.

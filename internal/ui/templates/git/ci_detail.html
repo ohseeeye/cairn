@@ -6,7 +6,7 @@
         <span class="badge {{.StatusClass}}">{{.Run.Status}}</span>
         <span class="badge badge-tag">{{.Run.Event}}</span>
         {{if .Run.ReleaseTag}}<span class="badge badge-pub mono">Release {{.Run.ReleaseTag}}</span>{{end}}
-        {{if gt .Run.MRNumber 0}}<a class="badge badge-tag" href="{{.Repo.BasePath}}/-/mrs/{{.Run.MRNumber}}">MR !{{.Run.MRNumber}}</a>{{end}}
+        {{if gt .Run.PRNumber 0}}<a class="badge badge-tag" href="{{.Repo.BasePath}}/-/prs/{{.Run.PRNumber}}">PR #{{.Run.PRNumber}}</a>{{end}}
       </div>
       <h2 style="margin:0 0 6px;font-size:1.25rem;">Pipeline #{{.Run.Number}} &middot; <code class="mono">{{.Run.RefName}}</code></h2>
       <div style="font-size:0.86rem;color:var(--muted);">

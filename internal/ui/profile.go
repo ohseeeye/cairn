@@ -20,27 +20,34 @@ type keyRow struct {
 	CreatedAt   string
 }
 
-type keysPageData struct {
+type profilePermRow struct {
+	Match   string
+	Labels  string
+	Actions string
+}
+
+type profilePageData struct {
 	basePageData
+	AccountName    string
+	AuthSource     string
+	FullAccess     bool
+	Permissions    []profilePermRow
 	Owner          string
 	OpenMode       bool
+	HasKeyStore    bool
 	SSHKeys        []keyRow
 	GPGKeys        []keyRow
 	SSHListen      string
 	SSHExternalURL string
-	CanManage      bool
+	CanManageKeys  bool
 	FlashMsg       string
 	FlashErr       string
 }
 
-func (h *handler) handleKeys(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	if h.opts.UserKeys == nil {
-		http.NotFound(w, r)
-		return
-	}
+func (h *handler) handleProfile(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	if h.opts.Auth != nil && p.Anonymous {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			http.Redirect(w, r, "/_login?next="+url.QueryEscape("/keys"), http.StatusSeeOther)
+			http.Redirect(w, r, "/_login?next="+url.QueryEscape("/profile"), http.StatusSeeOther)
 			return
 		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -48,14 +55,18 @@ func (h *handler) handleKeys(w http.ResponseWriter, r *http.Request, p auth.Prin
 	}
 
 	switch r.URL.Path {
-	case "/keys":
+	case "/profile":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		h.renderKeysPage(w, r, p)
-	case "/keys/add":
+		h.renderProfilePage(w, r, p)
+	case "/profile/keys/add":
+		if h.opts.UserKeys == nil {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -64,7 +75,11 @@ func (h *handler) handleKeys(w http.ResponseWriter, r *http.Request, p auth.Prin
 		h.csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h.handleAddKey(w, r, p)
 		})).ServeHTTP(w, r)
-	case "/keys/delete":
+	case "/profile/keys/delete":
+		if h.opts.UserKeys == nil {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -85,12 +100,13 @@ func (h *handler) keyOwnerForPrincipal(p auth.Principal) (owner string, openMode
 	return p.Username, false
 }
 
-func (h *handler) renderKeysPage(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+func (h *handler) renderProfilePage(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	owner, openMode := h.keyOwnerForPrincipal(p)
-	canManage := h.opts.AllowManage && (openMode || owner != "")
+	hasKeyStore := h.opts.UserKeys != nil
+	canManageKeys := hasKeyStore && h.opts.AllowManage && (openMode || owner != "")
 
 	var sshRows, gpgRows []keyRow
-	if openMode || owner != "" {
+	if hasKeyStore && (openMode || owner != "") {
 		keys, err := h.opts.UserKeys.ListKeys(r.Context(), owner)
 		if err != nil {
 			http.Error(w, "failed to load keys", http.StatusInternalServerError)
@@ -117,19 +133,60 @@ func (h *handler) renderKeysPage(w http.ResponseWriter, r *http.Request, p auth.
 		}
 	}
 
-	data := keysPageData{
-		basePageData:   h.baseData(r, p, "SSH & GPG Keys", "keys"),
+	accountName := p.DisplayName()
+	authSource := "Open mode (no auth configured)"
+	if h.opts.Auth != nil {
+		switch {
+		case p.ViaProxy:
+			authSource = "Trusted reverse proxy"
+		case p.TokenName != "":
+			authSource = "API token"
+		default:
+			authSource = "Password login"
+		}
+	} else if accountName == "" {
+		accountName = "local"
+	}
+
+	var permRows []profilePermRow
+	for _, perm := range p.Permissions {
+		acts := make([]string, len(perm.Actions))
+		for i, a := range perm.Actions {
+			acts[i] = string(a)
+		}
+		var lbls []string
+		for k, v := range perm.Labels {
+			lbls = append(lbls, k+"="+v)
+		}
+		matchStr := strings.Join(perm.Match, ", ")
+		if matchStr == "" {
+			matchStr = "*"
+		}
+		permRows = append(permRows, profilePermRow{
+			Match:   matchStr,
+			Labels:  strings.Join(lbls, ", "),
+			Actions: strings.Join(acts, ", "),
+		})
+	}
+
+	data := profilePageData{
+		basePageData:   h.baseData(r, p, "Profile", "profile"),
+		AccountName:    accountName,
+		AuthSource:     authSource,
+		FullAccess:     h.opts.Auth == nil || p.FullAccess,
+		Permissions:    permRows,
 		Owner:          owner,
 		OpenMode:       openMode,
+		HasKeyStore:    hasKeyStore,
 		SSHKeys:        sshRows,
 		GPGKeys:        gpgRows,
 		SSHListen:      h.opts.SSHListen,
 		SSHExternalURL: h.opts.SSHExternalURL,
-		CanManage:      canManage,
+		CanManageKeys:  canManageKeys,
 		FlashMsg:       r.URL.Query().Get("msg"),
 		FlashErr:       r.URL.Query().Get("err"),
 	}
-	renderTemplate(w, r, keysTmpl, data)
+	renderTemplate(w, r, profileTmpl, data)
 }
 
 func (h *handler) handleAddKey(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -150,7 +207,7 @@ func (h *handler) handleAddKey(w http.ResponseWriter, r *http.Request, p auth.Pr
 		}
 	}
 	if owner == "" {
-		redirectWithFlash(w, r, "/keys", "err", "SSH and GPG keys can only be added by user accounts (not API tokens)")
+		redirectWithFlash(w, r, "/profile", "err", "SSH and GPG keys can only be added by user accounts (not API tokens)")
 		return
 	}
 
@@ -168,18 +225,18 @@ func (h *handler) handleAddKey(w http.ResponseWriter, r *http.Request, p auth.Pr
 	case storage.UserKeyKindGPG:
 		added, err = h.opts.UserKeys.AddGPGKey(r.Context(), owner, name, pubKey)
 	default:
-		redirectWithFlash(w, r, "/keys", "err", "unknown key kind")
+		redirectWithFlash(w, r, "/profile", "err", "unknown key kind")
 		return
 	}
 	if err != nil {
 		if errors.Is(err, storage.ErrDuplicateUserKey) {
-			redirectWithFlash(w, r, "/keys", "err", "That key is already registered")
+			redirectWithFlash(w, r, "/profile", "err", "That key is already registered")
 			return
 		}
-		redirectWithFlash(w, r, "/keys", "err", err.Error())
+		redirectWithFlash(w, r, "/profile", "err", err.Error())
 		return
 	}
-	redirectWithFlash(w, r, "/keys", "msg", fmt.Sprintf("Added %s key %q", strings.ToUpper(added.Kind), added.Name))
+	redirectWithFlash(w, r, "/profile", "msg", fmt.Sprintf("Added %s key %q", strings.ToUpper(added.Kind), added.Name))
 }
 
 func (h *handler) handleDeleteKey(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -199,12 +256,12 @@ func (h *handler) handleDeleteKey(w http.ResponseWriter, r *http.Request, p auth
 	}
 	id := strings.TrimSpace(r.FormValue("id"))
 	if id == "" {
-		redirectWithFlash(w, r, "/keys", "err", "key id is required")
+		redirectWithFlash(w, r, "/profile", "err", "key id is required")
 		return
 	}
 	if err := h.opts.UserKeys.DeleteKey(r.Context(), owner, id); err != nil {
-		redirectWithFlash(w, r, "/keys", "err", err.Error())
+		redirectWithFlash(w, r, "/profile", "err", err.Error())
 		return
 	}
-	redirectWithFlash(w, r, "/keys", "msg", "Removed key")
+	redirectWithFlash(w, r, "/profile", "msg", "Removed key")
 }

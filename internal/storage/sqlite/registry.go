@@ -21,146 +21,6 @@ import (
 //go:embed schema.sql
 var schema string
 
-// Keep parent foreign keys while allowing child content to arrive or be evicted
-// independently. Strict registries still validate children in their transaction.
-const sparseMigration = `
-CREATE TABLE manifest_blob_v2 (
- repository_id INTEGER NOT NULL, manifest TEXT NOT NULL, blob_digest TEXT NOT NULL,
- PRIMARY KEY(repository_id,manifest,blob_digest),
- FOREIGN KEY(repository_id,manifest) REFERENCES manifests(repository_id,digest) ON DELETE CASCADE
-);
-INSERT INTO manifest_blob_v2 SELECT * FROM manifest_blob;
-DROP TABLE manifest_blob;
-ALTER TABLE manifest_blob_v2 RENAME TO manifest_blob;
-CREATE INDEX manifest_blob_digest ON manifest_blob(repository_id,blob_digest);
-CREATE TABLE manifest_manifest_v2 (
- repository_id INTEGER NOT NULL, manifest TEXT NOT NULL, child_digest TEXT NOT NULL,
- PRIMARY KEY(repository_id,manifest,child_digest),
- FOREIGN KEY(repository_id,manifest) REFERENCES manifests(repository_id,digest) ON DELETE CASCADE
-);
-INSERT INTO manifest_manifest_v2 SELECT * FROM manifest_manifest;
-DROP TABLE manifest_manifest;
-ALTER TABLE manifest_manifest_v2 RENAME TO manifest_manifest;
-CREATE INDEX manifest_manifest_child ON manifest_manifest(repository_id,child_digest);
-PRAGMA user_version=2;
-`
-
-const discoveryIndexMigration = `
-CREATE INDEX IF NOT EXISTS manifests_artifact_type ON manifests(artifact_type, repository_id);
-CREATE INDEX IF NOT EXISTS manifests_repo_created ON manifests(repository_id, created_at DESC, digest ASC);
-CREATE INDEX IF NOT EXISTS manifest_annotations_kv ON manifest_annotations(annotation_key, annotation_value, repository_id);
-CREATE INDEX IF NOT EXISTS tag_repo_created ON tag(repository_id, created_at DESC);
-PRAGMA user_version=3;
-`
-
-const labelsMigration = `
-CREATE TABLE IF NOT EXISTS repo_labels (
-    repo TEXT NOT NULL,
-    label_key TEXT NOT NULL,
-    label_value TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (repo, label_key)
-);
-CREATE INDEX IF NOT EXISTS repo_labels_kv ON repo_labels(label_key, label_value, repo);
-PRAGMA user_version=4;
-`
-
-const userKeysMigration = `
-CREATE TABLE IF NOT EXISTS user_keys (
-    id TEXT PRIMARY KEY,
-    username TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('ssh', 'gpg')),
-    name TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,
-    public_key TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(kind, fingerprint)
-);
-CREATE INDEX IF NOT EXISTS user_keys_username ON user_keys(username, created_at DESC);
-PRAGMA user_version=5;
-`
-
-const mergeRequestsMigration = `
-CREATE TABLE IF NOT EXISTS merge_requests (
-    repo TEXT NOT NULL,
-    number INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    author TEXT NOT NULL,
-    source_branch TEXT NOT NULL,
-    target_branch TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'merged', 'closed')),
-    base_sha TEXT NOT NULL,
-    head_sha TEXT NOT NULL,
-    merge_sha TEXT NOT NULL DEFAULT '',
-    merge_method TEXT NOT NULL DEFAULT '',
-    merged_by TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    merged_at INTEGER,
-    closed_at INTEGER,
-    PRIMARY KEY (repo, number)
-);
-CREATE INDEX IF NOT EXISTS merge_requests_repo_state ON merge_requests(repo, state, number DESC);
-CREATE TABLE IF NOT EXISTS mr_comments (
-    id TEXT PRIMARY KEY,
-    repo TEXT NOT NULL,
-    mr_number INTEGER NOT NULL,
-    author TEXT NOT NULL,
-    body TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS mr_comments_mr ON mr_comments(repo, mr_number, created_at ASC);
-PRAGMA user_version=6;
-`
-
-const ciMigration = `
-CREATE TABLE IF NOT EXISTS ci_runs (
-    id TEXT PRIMARY KEY,
-    repo TEXT NOT NULL,
-    number INTEGER NOT NULL,
-    event TEXT NOT NULL,
-    ref TEXT NOT NULL,
-    ref_name TEXT NOT NULL,
-    target_branch TEXT NOT NULL DEFAULT '',
-    mr_number INTEGER NOT NULL DEFAULT 0,
-    commit_sha TEXT NOT NULL,
-    trigger_user TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL,
-    release_tag TEXT NOT NULL DEFAULT '',
-    error_msg TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    started_at INTEGER,
-    finished_at INTEGER,
-    UNIQUE(repo, number)
-);
-CREATE INDEX IF NOT EXISTS ci_runs_repo_num ON ci_runs(repo, number DESC);
-CREATE INDEX IF NOT EXISTS ci_runs_commit ON ci_runs(repo, commit_sha, number DESC);
-CREATE TABLE IF NOT EXISTS ci_jobs (
-    run_id TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    run_number INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    exit_code INTEGER NOT NULL DEFAULT 0,
-    logs TEXT NOT NULL DEFAULT '',
-    artifacts_json TEXT NOT NULL DEFAULT '',
-    started_at INTEGER,
-    finished_at INTEGER,
-    PRIMARY KEY (repo, run_number, name),
-    FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
-);
-PRAGMA user_version=7;
-`
-
-const inlineMRCommentsMigration = `
-ALTER TABLE mr_comments ADD COLUMN file_path TEXT NOT NULL DEFAULT '';
-ALTER TABLE mr_comments ADD COLUMN line INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE mr_comments ADD COLUMN side TEXT NOT NULL DEFAULT '';
-PRAGMA user_version=8;
-`
-
 // Options configures a registry's SQLite connection pool.
 type Options struct {
 	// AllowSparseManifests permits missing children and independent eviction.
@@ -187,7 +47,7 @@ var (
 	_ storage.ManifestSearch    = (*Registry)(nil)
 	_ storage.LabelStore        = (*Registry)(nil)
 	_ storage.UserKeyStore      = (*Registry)(nil)
-	_ storage.MergeRequestStore = (*Registry)(nil)
+	_ storage.PullRequestStore  = (*Registry)(nil)
 	_ storage.CIStore           = (*Registry)(nil)
 	_ storage.GarbageCollector  = (*Registry)(nil)
 	_ storage.RepositoryCreator = (*Registry)(nil)
@@ -266,86 +126,9 @@ func New(dir string, opts *Options) (*Registry, error) {
 		case 0:
 			return sqlitex.ExecuteScript(conn, schema, nil)
 		case 1:
-			if err := sqlitex.ExecuteScript(conn, sparseMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 2:
-			if err := sqlitex.ExecuteScript(conn, discoveryIndexMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 3:
-			if err := sqlitex.ExecuteScript(conn, labelsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 4:
-			if err := sqlitex.ExecuteScript(conn, userKeysMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 5:
-			if err := sqlitex.ExecuteScript(conn, mergeRequestsMigration, nil); err != nil {
-				return err
-			}
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 6:
-			if err := sqlitex.ExecuteScript(conn, ciMigration, nil); err != nil {
-				return err
-			}
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 7:
-			return sqlitex.ExecuteScript(conn, inlineMRCommentsMigration, nil)
-		case 8:
 			return nil
 		default:
-			return fmt.Errorf("unsupported metadata schema version %d", version)
+			return fmt.Errorf("unsupported metadata schema version %d (expected 1)", version)
 		}
 	})
 	if err != nil {

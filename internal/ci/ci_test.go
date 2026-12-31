@@ -119,7 +119,7 @@ services:
 	}
 }
 
-func TestSelectJobsTriggersAndMRBlocking(t *testing.T) {
+func TestSelectJobsTriggersAndPRBlocking(t *testing.T) {
 	yml := `
 services:
   db:
@@ -141,13 +141,13 @@ services:
       test:
         condition: service_completed_successfully
     x-cairn:
-      on: [mr, push:main, tag:*]
+      on: [pr, push:main, tag:*]
       publish: oci:acme/app
   escape_hatch:
     image: alpine
     command: echo push
     x-cairn:
-      on: [mr, push:main]
+      on: [pr, push:main]
       token: push
 `
 	cf, err := ci.ParseCompose([]byte(yml))
@@ -155,22 +155,22 @@ services:
 		t.Fatal(err)
 	}
 
-	// MR event MUST block both publish_img and escape_hatch even though they listed "mr" in on!
-	mrPlan, err := cf.SelectJobs(storage.CIEventMR, "feature/x", "main", "main")
+	// PR event MUST block both publish_img and escape_hatch even though they listed "pr" in on!
+	prPlan, err := cf.SelectJobs(storage.CIEventPR, "feature/x", "main", "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mrPlan.PublishLevels) != 0 {
-		t.Fatalf("MR plan must not run publish jobs, got %v", mrPlan.PublishLevels)
+	if len(prPlan.PublishLevels) != 0 {
+		t.Fatalf("PR plan must not run publish jobs, got %v", prPlan.PublishLevels)
 	}
-	if !slices.Contains(mrPlan.AllJobs, "lint") || !slices.Contains(mrPlan.AllJobs, "test") {
-		t.Fatalf("MR plan missing lint/test: %v", mrPlan.AllJobs)
+	if !slices.Contains(prPlan.AllJobs, "lint") || !slices.Contains(prPlan.AllJobs, "test") {
+		t.Fatalf("PR plan missing lint/test: %v", prPlan.AllJobs)
 	}
-	if slices.Contains(mrPlan.AllJobs, "publish_img") || slices.Contains(mrPlan.AllJobs, "escape_hatch") {
-		t.Fatalf("MR plan leaked privileged jobs: %v", mrPlan.AllJobs)
+	if slices.Contains(prPlan.AllJobs, "publish_img") || slices.Contains(prPlan.AllJobs, "escape_hatch") {
+		t.Fatalf("PR plan leaked privileged jobs: %v", prPlan.AllJobs)
 	}
-	if !slices.Equal(mrPlan.Sidecars, []string{"db"}) {
-		t.Fatalf("MR sidecars = %v; want [db]", mrPlan.Sidecars)
+	if !slices.Equal(prPlan.Sidecars, []string{"db"}) {
+		t.Fatalf("PR sidecars = %v; want [db]", prPlan.Sidecars)
 	}
 
 	// Main branch push runs pre-release jobs first, then publish jobs.
@@ -357,7 +357,7 @@ func seedGitCommit(
 	return commitHash
 }
 
-func TestComputeNextVersionAndMRPreview(t *testing.T) {
+func TestComputeNextVersionAndPRPreview(t *testing.T) {
 	backend, err := sqlite.New(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -395,12 +395,12 @@ func TestComputeNextVersionAndMRPreview(t *testing.T) {
 
 	// Feature branch with MAJOR commit previews v1.0.0.
 	feat := seedGitCommit(t, gStore, ociRepo, "acme/ver", "refs/heads/feat", c2, "MAJOR: breaking API redesign", map[string]string{"README.md": "v3"})
-	preview, err := ci.PreviewMRVersion(t.Context(), gStore, ociRepo, c2.String(), feat.String(), cfg)
+	preview, err := ci.PreviewPRVersion(t.Context(), gStore, ociRepo, c2.String(), feat.String(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if preview.NextTag != "v1.0.0" || preview.Bump != ci.BumpMajor {
-		t.Fatalf("MR preview = %+v; want v1.0.0 (major)", preview)
+		t.Fatalf("PR preview = %+v; want v1.0.0 (major)", preview)
 	}
 
 	// [skip release] skips tagging.
@@ -604,4 +604,104 @@ services:
 	if resp3.StatusCode != http.StatusOK || !strings.Contains(string(vBody), "v0.1.0") {
 		t.Fatalf("versions.json = (%d, %q); want v0.1.0", resp3.StatusCode, string(vBody))
 	}
+}
+
+type blockingCIExecutor struct {
+	started chan int
+}
+
+func (b *blockingCIExecutor) RunPipeline(ctx context.Context, req *ci.PipelineRequest, cb ci.PipelineCallbacks) error {
+	select {
+	case b.started <- req.Run.Number:
+	default:
+	}
+	if req.Run.Number == 1 {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestManagerReconcileAndCancelSuperseded(t *testing.T) {
+	backend, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+
+	gStore := git.NewStore(backend)
+	ociRepo := "acme/cancel/git"
+	compose := "services:\n  test:\n    image: alpine\n    command: echo ok\n"
+	c1 := seedGitCommit(t, gStore, ociRepo, "acme/cancel", "refs/heads/feat", plumbing.ZeroHash, "c1", map[string]string{
+		"cairn.compose.yaml": compose,
+	})
+	c2 := seedGitCommit(t, gStore, ociRepo, "acme/cancel", "refs/heads/feat", c1, "c2", map[string]string{
+		"cairn.compose.yaml": compose,
+	})
+
+	// Seed an orphaned running run and verify Reconcile marks it failed.
+	if _, err := backend.CreateCIRun(t.Context(), storage.CIRun{
+		ID: "orphan-1", Repo: ociRepo, Event: storage.CIEventPush,
+		Ref: "refs/heads/main", RefName: "main", CommitSHA: c1.String(), Status: storage.CIStatusRunning,
+	}, []storage.CIJob{{RunID: "orphan-1", Repo: ociRepo, Name: "test", Status: storage.CIStatusRunning}}); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := &blockingCIExecutor{started: make(chan int, 4)}
+	mgr := ci.NewManager(ci.ManagerOptions{
+		Store:       backend,
+		GitStore:    gStore,
+		Executor:    exec,
+		Concurrency: 2,
+	})
+	defer mgr.Close()
+
+	mgr.Reconcile(t.Context())
+	orphaned, _, err := backend.GetCIRun(t.Context(), ociRepo, 1)
+	if err != nil || orphaned.Status != storage.CIStatusFailed {
+		t.Fatalf("expected Reconcile to fail orphaned run #1, got (%+v, %v)", orphaned, err)
+	}
+
+	// Trigger run #2 (blocks until canceled), then trigger run #3 on the same branch.
+	run2, err := mgr.TriggerPush(t.Context(), ociRepo, "acme/cancel", "refs/heads/feat", c1.String(), "alice")
+	if err != nil || run2 == nil {
+		t.Fatalf("TriggerPush #2: %v", err)
+	}
+	// Replace blocking condition: wait until run #2 starts before pushing c2.
+	_ = run2
+	mgr2Exec := &blockingCIExecutor{started: make(chan int, 4)}
+	mgr2 := ci.NewManager(ci.ManagerOptions{
+		Store:       backend,
+		GitStore:    gStore,
+		Executor:    mgr2Exec,
+		Concurrency: 2,
+	})
+	defer mgr2.Close()
+
+	// Fresh repo for clean numbering (#1 blocked, #2 supersedes #1).
+	ociRepo2 := "acme/cancel2/git"
+	b1 := seedGitCommit(t, gStore, ociRepo2, "acme/cancel2", "refs/heads/feat", plumbing.ZeroHash, "b1", map[string]string{
+		"cairn.compose.yaml": compose,
+	})
+	b2 := seedGitCommit(t, gStore, ociRepo2, "acme/cancel2", "refs/heads/feat", b1, "b2", map[string]string{
+		"cairn.compose.yaml": compose,
+	})
+	if _, err := mgr2.TriggerPush(t.Context(), ociRepo2, "acme/cancel2", "refs/heads/feat", b1.String(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	<-mgr2Exec.started
+	if _, err := mgr2.TriggerPush(t.Context(), ociRepo2, "acme/cancel2", "refs/heads/feat", b2.String(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	mgr2.Wait()
+
+	r1, _, err := backend.GetCIRun(t.Context(), ociRepo2, 1)
+	if err != nil || r1.Status != storage.CIStatusCanceled {
+		t.Fatalf("superseded run #1 = (%+v, %v); want canceled", r1, err)
+	}
+	r2, _, err := backend.GetCIRun(t.Context(), ociRepo2, 2)
+	if err != nil || r2.Status != storage.CIStatusPassed {
+		t.Fatalf("superseding run #2 = (%+v, %v); want passed", r2, err)
+	}
+	_ = c2
 }

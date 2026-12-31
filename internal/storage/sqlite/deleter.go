@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,8 +109,11 @@ func (r *Registry) DeleteTag(ctx context.Context, repo, tag string) error {
 func (r *Registry) PruneEmptyRepository(ctx context.Context, repo string) error {
 	return r.withConn(ctx, true, func(conn *sqlite.Conn) error {
 		id, err := repository(conn, repo, false)
-		if err != nil {
+		if errors.Is(err, oci.ErrNameUnknown) {
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		n, err := integer(conn, `SELECT
 			(SELECT count(*) FROM repository_blob WHERE repository_id=?) +

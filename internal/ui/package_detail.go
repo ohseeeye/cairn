@@ -161,7 +161,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 					if res, err := renderMarkdown(rBytes, "", "", ""); err == nil {
 						detail.ReadmeHTML = res.HTML
 						if res.HasMermaid {
-							detail.basePageData.HasMermaid = true
+							detail.HasMermaid = true
 						}
 					}
 				}
@@ -171,11 +171,11 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
 	isMirrored := h.isMirrored(repo)
-	hasMermaid := detail.basePageData.HasMermaid
+	hasMermaid := detail.HasMermaid
 	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
-	detail.basePageData.HasMermaid = hasMermaid
+	detail.HasMermaid = hasMermaid
 	if detail.ReadmeHTML != "" {
-		detail.basePageData.ChromaCSS = chromaThemeCSS()
+		detail.ChromaCSS = chromaThemeCSS()
 	}
 	detail.OCIURL = "/_oci/" + repo + "/tags/list"
 	detail.IsCached = isCached

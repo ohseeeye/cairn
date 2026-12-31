@@ -525,7 +525,7 @@ func TestGitForgeBasicsCompareManageAndGoGet(t *testing.T) {
 	}
 }
 
-func TestGitMergeRequestsEndToEnd(t *testing.T) {
+func TestGitPullRequestsEndToEnd(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not installed")
 	}
@@ -538,11 +538,11 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 
 	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
 	uiHandler, err := ui.New(ui.Options{
-		Registry:      reg,
-		Catalog:       reg,
-		MergeRequests: reg,
-		AllowManage:   true,
-		ExternalURL:   "https://cairn.example.com",
+		Registry:     reg,
+		Catalog:      reg,
+		PullRequests: reg,
+		AllowManage:  true,
+		ExternalURL:  "https://cairn.example.com",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -560,18 +560,21 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 	work := filepath.Join(t.TempDir(), "work")
 	_ = os.MkdirAll(work, 0o755)
 	runGitCmd(t, work, "init", "-b", "main")
-	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/mrtest.git")
+	runGitCmd(t, work, "remote", "add", "origin", srv.URL+"/git/acme/prtest.git")
 	writeTestFile(t, filepath.Join(work, "shared.txt"), []byte("base\n"))
 	runGitCmd(t, work, "add", ".")
 	runGitCmd(t, work, "commit", "-m", "Initial commit")
 	runGitCmd(t, work, "push", "-u", "origin", "main")
 
 	// Branch 1: clean feature branch.
-	runGitCmd(t, work, "checkout", "-b", "feature/mr-ui")
-	writeTestFile(t, filepath.Join(work, "mr_feature.go"), []byte("package main\n\nconst MR = true\n"))
+	runGitCmd(t, work, "checkout", "-b", "feature/pr-ui")
+	writeTestFile(t, filepath.Join(work, "pr_feature.go"), []byte("package main\n\nconst PR = true\n"))
 	runGitCmd(t, work, "add", ".")
-	runGitCmd(t, work, "commit", "-m", "Implement MR feature")
-	runGitCmd(t, work, "push", "origin", "feature/mr-ui")
+	runGitCmd(t, work, "commit", "-m", "Implement PR feature")
+	pushOut := runGitCmd(t, work, "push", "origin", "feature/pr-ui")
+	if !strings.Contains(pushOut, "/git/acme/prtest/-/prs/new?source=feature%2Fpr-ui") {
+		t.Fatalf("git push output missing PR creation URL hint; got:\n%s", pushOut)
+	}
 
 	// Branch 2: conflicting branch.
 	runGitCmd(t, work, "checkout", "main")
@@ -580,7 +583,7 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 	runGitCmd(t, work, "commit", "-am", "Conflicting edit")
 	runGitCmd(t, work, "push", "origin", "feature/conflict")
 
-	// Advance main on shared.txt so feature/conflict conflicts while feature/mr-ui stays clean.
+	// Advance main on shared.txt so feature/conflict conflicts while feature/pr-ui stays clean.
 	runGitCmd(t, work, "checkout", "main")
 	writeTestFile(t, filepath.Join(work, "shared.txt"), []byte("main change\n"))
 	runGitCmd(t, work, "commit", "-am", "Main edit on shared.txt")
@@ -601,50 +604,59 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 		return rec
 	}
 
-	// 1. Compare page displays Create Merge Request CTA.
-	rec := get("/git/acme/mrtest/-/compare/main...feature/mr-ui")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Create Merge Request") {
-		t.Fatalf("compare page missing Create Merge Request CTA (status=%d)", rec.Code)
+	// 1. Compare page displays Create Pull Request CTA.
+	rec := get("/git/acme/prtest/-/compare/main...feature/pr-ui")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Create Pull Request") {
+		t.Fatalf("compare page missing Create Pull Request CTA (status=%d)", rec.Code)
 	}
 
-	// 2. Open MR #1 via POST /-/mrs/new.
-	rec = postForm("/git/acme/mrtest/-/mrs/new", url.Values{
-		"source_branch": {"feature/mr-ui"},
+	// 2. Open PR #1 via POST /-/prs/new.
+	rec = postForm("/git/acme/prtest/-/prs/new", url.Values{
+		"source_branch": {"feature/pr-ui"},
 		"target_branch": {"main"},
-		"title":         {"Add MR feature"},
-		"description":   {"Adds `mr_feature.go` cleanly."},
+		"title":         {"Add PR feature"},
+		"description":   {"Adds `pr_feature.go` cleanly."},
 	})
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/mrtest/-/mrs/1") {
-		t.Fatalf("POST /-/mrs/new = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/prtest/-/prs/1") {
+		t.Fatalf("POST /-/prs/new = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 
-	// 3. MR list and MR #1 detail show Ready to merge, commits, and diff.
-	rec = get("/git/acme/mrtest/-/mrs")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Add MR feature") {
-		t.Fatalf("GET /-/mrs failed: %d", rec.Code)
+	// 2b. Edit PR #1 title and description.
+	rec = postForm("/git/acme/prtest/-/prs/1/edit", url.Values{
+		"title":       {"Add PR feature (refined)"},
+		"description": {"Refined description with **bold** text."},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
+		t.Fatalf("POST /-/prs/1/edit = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
-	rec = get("/git/acme/mrtest/-/mrs/1")
+
+	// 3. PR list and PR #1 detail show updated title, Ready to merge, commits, and diff.
+	rec = get("/git/acme/prtest/-/prs")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Add PR feature (refined)") {
+		t.Fatalf("GET /-/prs failed: %d", rec.Code)
+	}
+	rec = get("/git/acme/prtest/-/prs/1")
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(body, "Ready to merge") || !strings.Contains(body, "mr_feature.go") || !strings.Contains(body, "Implement MR feature") {
-		t.Fatalf("GET /-/mrs/1 missing ready status, diff, or commit (status=%d)", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Ready to merge") || !strings.Contains(body, "pr_feature.go") || !strings.Contains(body, "Implement PR feature") || !strings.Contains(body, "<strong>bold</strong>") {
+		t.Fatalf("GET /-/prs/1 missing ready status, diff, edit, or commit (status=%d)", rec.Code)
 	}
 
 	// 4. Add a discussion comment.
-	rec = postForm("/git/acme/mrtest/-/mrs/1/comment", url.Values{"body": {"Looks **great** to me!"}})
+	rec = postForm("/git/acme/prtest/-/prs/1/comment", url.Values{"body": {"Looks **great** to me!"}})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST comment = %d", rec.Code)
 	}
-	rec = get("/git/acme/mrtest/-/mrs/1")
+	rec = get("/git/acme/prtest/-/prs/1")
 	if !strings.Contains(rec.Body.String(), "<strong>great</strong>") {
-		t.Fatalf("MR #1 missing rendered markdown comment")
+		t.Fatalf("PR #1 missing rendered markdown comment")
 	}
 
-	// 5. Merge MR #1 (merge commit + delete source branch) with matching head_sha.
+	// 5. Merge PR #1 (merge commit + delete source branch) with matching head_sha.
 	headSHA1 := extractHiddenInput(t, body, "head_sha")
 	if len(headSHA1) != 40 {
-		t.Fatalf("MR #1 merge form missing 40-char hidden head_sha; got %q", headSHA1)
+		t.Fatalf("PR #1 merge form missing 40-char hidden head_sha; got %q", headSHA1)
 	}
-	rec = postForm("/git/acme/mrtest/-/mrs/1/merge", url.Values{
+	rec = postForm("/git/acme/prtest/-/prs/1/merge", url.Values{
 		"method":        {"merge"},
 		"delete_source": {"1"},
 		"head_sha":      {headSHA1},
@@ -652,49 +664,49 @@ func TestGitMergeRequestsEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
 		t.Fatalf("POST merge = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
-	rec = get("/git/acme/mrtest/-/mrs/1")
+	rec = get("/git/acme/prtest/-/prs/1")
 	mergedBody := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(mergedBody, "Merged") || !strings.Contains(mergedBody, "mr_feature.go") {
-		t.Fatalf("merged MR #1 missing Merged banner or preserved diff")
+	if rec.Code != http.StatusOK || !strings.Contains(mergedBody, "Merged") || !strings.Contains(mergedBody, "pr_feature.go") {
+		t.Fatalf("merged PR #1 missing Merged banner or preserved diff")
 	}
 
 	// Real git clone confirms merged file is on main and source branch was deleted.
 	verifyClone := filepath.Join(t.TempDir(), "verify")
-	runGitCmd(t, t.TempDir(), "clone", srv.URL+"/git/acme/mrtest.git", verifyClone)
-	if _, err := os.Stat(filepath.Join(verifyClone, "mr_feature.go")); err != nil {
-		t.Fatalf("cloned main missing merged mr_feature.go: %v", err)
+	runGitCmd(t, t.TempDir(), "clone", srv.URL+"/git/acme/prtest.git", verifyClone)
+	if _, err := os.Stat(filepath.Join(verifyClone, "pr_feature.go")); err != nil {
+		t.Fatalf("cloned main missing merged pr_feature.go: %v", err)
 	}
 	refsOut := runGitCmd(t, verifyClone, "ls-remote", "--heads", "origin")
-	if strings.Contains(refsOut, "feature/mr-ui") {
-		t.Fatalf("expected feature/mr-ui to be deleted after merge; got:\n%s", refsOut)
+	if strings.Contains(refsOut, "feature/pr-ui") {
+		t.Fatalf("expected feature/pr-ui to be deleted after merge; got:\n%s", refsOut)
 	}
 
-	// 6. Conflicting MR #2 displays conflict banner, then Close -> Reopen works.
-	rec = postForm("/git/acme/mrtest/-/mrs/new", url.Values{
+	// 6. Conflicting PR #2 displays conflict banner, then Close -> Reopen works.
+	rec = postForm("/git/acme/prtest/-/prs/new", url.Values{
 		"source_branch": {"feature/conflict"},
 		"target_branch": {"main"},
 		"title":         {"Conflicting change"},
 	})
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/mrtest/-/mrs/2") {
-		t.Fatalf("POST /-/mrs/new #2 = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/acme/prtest/-/prs/2") {
+		t.Fatalf("POST /-/prs/new #2 = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
-	rec = get("/git/acme/mrtest/-/mrs/2")
+	rec = get("/git/acme/prtest/-/prs/2")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Merge conflict") || !strings.Contains(rec.Body.String(), "shared.txt") {
-		t.Fatalf("MR #2 missing Merge conflict banner for shared.txt")
+		t.Fatalf("PR #2 missing Merge conflict banner for shared.txt")
 	}
-	rec = postForm("/git/acme/mrtest/-/mrs/2/close", url.Values{})
+	rec = postForm("/git/acme/prtest/-/prs/2/close", url.Values{})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST close = %d", rec.Code)
 	}
-	if rec = get("/git/acme/mrtest/-/mrs/2"); !strings.Contains(rec.Body.String(), "This merge request is closed") {
-		t.Fatalf("MR #2 not shown as closed")
+	if rec = get("/git/acme/prtest/-/prs/2"); !strings.Contains(rec.Body.String(), "This pull request is closed") {
+		t.Fatalf("PR #2 not shown as closed")
 	}
-	rec = postForm("/git/acme/mrtest/-/mrs/2/reopen", url.Values{})
+	rec = postForm("/git/acme/prtest/-/prs/2/reopen", url.Values{})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST reopen = %d", rec.Code)
 	}
-	if rec = get("/git/acme/mrtest/-/mrs/2"); !strings.Contains(rec.Body.String(), "Merge conflict") {
-		t.Fatalf("MR #2 not reopened properly")
+	if rec = get("/git/acme/prtest/-/prs/2"); !strings.Contains(rec.Body.String(), "Merge conflict") {
+		t.Fatalf("PR #2 not reopened properly")
 	}
 }
 
@@ -713,7 +725,7 @@ func extractHiddenInput(t *testing.T, htmlBody, name string) string {
 	return rest[:end]
 }
 
-func TestGitMergeRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
+func TestGitPullRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not installed")
 	}
@@ -726,12 +738,12 @@ func TestGitMergeRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
 
 	gitHTTP := gitpkg.NewHTTPHandler(gitpkg.HTTPOptions{Registry: reg})
 	uiHandler, err := ui.New(ui.Options{
-		Registry:      reg,
-		Catalog:       reg,
-		MergeRequests: reg,
-		AllowManage:   true,
-		GitEnabled:    true,
-		ExternalURL:   "https://cairn.example.com",
+		Registry:     reg,
+		Catalog:      reg,
+		PullRequests: reg,
+		AllowManage:  true,
+		GitEnabled:   true,
+		ExternalURL:  "https://cairn.example.com",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -762,14 +774,14 @@ func TestGitMergeRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
 		return rec
 	}
 
-	// Open MR #1 at headSHA1.
-	rec := postForm(uiHandler, "/git/acme/toctou/-/mrs/new", url.Values{
+	// Open PR #1 at headSHA1.
+	rec := postForm(uiHandler, "/git/acme/toctou/-/prs/new", url.Values{
 		"source_branch": {"feature/toctou"},
 		"target_branch": {"main"},
-		"title":         {"TOCTOU test MR"},
+		"title":         {"TOCTOU test PR"},
 	})
 	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("create MR = %d", rec.Code)
+		t.Fatalf("create PR = %d", rec.Code)
 	}
 
 	// Attacker pushes unreviewed commit headSHA2 to source branch before reviewer clicks Merge.
@@ -783,47 +795,47 @@ func TestGitMergeRequestTOCTOUAndSignedPushPolicy(t *testing.T) {
 	}
 
 	// Submitting stale form with head_sha=headSHA1 MUST be rejected without merging headSHA2.
-	rec = postForm(uiHandler, "/git/acme/toctou/-/mrs/1/merge", url.Values{
+	rec = postForm(uiHandler, "/git/acme/toctou/-/prs/1/merge", url.Values{
 		"method":   {"merge"},
 		"head_sha": {headSHA1},
 	})
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
 		t.Fatalf("stale head_sha merge = %d loc=%q; want 303 with err=", rec.Code, rec.Header().Get("Location"))
 	}
-	// Verify MR is still open and main does NOT contain backdoor.txt.
-	mr, err := reg.GetMergeRequest(t.Context(), "acme/toctou/git", 1)
+	// Verify PR is still open and main does NOT contain backdoor.txt.
+	pr, err := reg.GetPullRequest(t.Context(), "acme/toctou/git", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mr.State != storage.MRStateOpen {
-		t.Fatalf("MR state = %q; want open after stale head_sha rejection", mr.State)
+	if pr.State != storage.PRStateOpen {
+		t.Fatalf("PR state = %q; want open after stale head_sha rejection", pr.State)
 	}
-	if mr.HeadSHA != headSHA2 {
-		t.Fatalf("MR HeadSHA = %q; want refreshed %q", mr.HeadSHA, headSHA2)
+	if pr.HeadSHA != headSHA2 {
+		t.Fatalf("PR HeadSHA = %q; want refreshed %q", pr.HeadSHA, headSHA2)
 	}
 
 	// With RequireSignedPushes=true, non-fast-forward merge methods (merge / squash) are rejected.
 	signedUI, err := ui.New(ui.Options{
-		Registry:      reg,
-		Catalog:       reg,
-		MergeRequests: reg,
-		AllowManage:   true,
-		GitEnabled:    true,
-		ExternalURL:   "https://cairn.example.com",
-		Status:        ui.StatusInfo{RequireSignedPushes: true},
+		Registry:     reg,
+		Catalog:      reg,
+		PullRequests: reg,
+		AllowManage:  true,
+		GitEnabled:   true,
+		ExternalURL:  "https://cairn.example.com",
+		Status:       ui.StatusInfo{RequireSignedPushes: true},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec = postForm(signedUI, "/git/acme/toctou/-/mrs/1/merge", url.Values{
+	rec = postForm(signedUI, "/git/acme/toctou/-/prs/1/merge", url.Values{
 		"method":   {"merge"},
 		"head_sha": {headSHA2},
 	})
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
 		t.Fatalf("merge commit under require_signed_pushes = %d loc=%q; want 303 with err=", rec.Code, rec.Header().Get("Location"))
 	}
-	mr, _ = reg.GetMergeRequest(t.Context(), "acme/toctou/git", 1)
-	if mr.State != storage.MRStateOpen {
-		t.Fatalf("MR merged despite require_signed_pushes blocking merge commit")
+	pr, _ = reg.GetPullRequest(t.Context(), "acme/toctou/git", 1)
+	if pr.State != storage.PRStateOpen {
+		t.Fatalf("PR merged despite require_signed_pushes blocking merge commit")
 	}
 }

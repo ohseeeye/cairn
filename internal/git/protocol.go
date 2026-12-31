@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -39,6 +40,7 @@ type Service struct {
 	Store               *Store
 	Agent               string
 	KeyStore            auth.KeyStore
+	ExternalURL         string
 	RequireSignedPushes bool
 	OnPush              func(ctx context.Context, ev PushEvent)
 }
@@ -133,7 +135,7 @@ func (s *Service) AdvertiseRefs(ctx context.Context, ociRepo, service string, pr
 	}
 
 	objStore := s.Store.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	first := true
 	emit := func(oid, ref string) error {
@@ -326,7 +328,7 @@ func (s *Service) handleV2LsRefs(ctx context.Context, ociRepo string, args []str
 		var objStore *ObjectStore
 		if peel {
 			objStore = s.Store.OpenObjectStore(ctx, ociRepo, st.Packs)
-			defer objStore.Close()
+			defer func() { _ = objStore.Close() }()
 		}
 		for _, ref := range SortedRefNames(st.Refs) {
 			if !matchPrefix(ref) {
@@ -379,7 +381,7 @@ func isValidSHA1Hex(s string) bool {
 	}
 	for i := range len(s) {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -446,7 +448,7 @@ func (s *Service) handleV2Fetch(ctx context.Context, ociRepo string, args []stri
 	}
 
 	objStore := s.Store.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	var knownHaves []plumbing.Hash
 	for _, h := range haves {
@@ -581,7 +583,7 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 	}
 
 	objStore := s.Store.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	// If deepen was requested, send shallow/unshallow lines + flush before reading haves.
 	if depth > 0 {
@@ -693,7 +695,7 @@ func (s *Service) uploadPackV1(ctx context.Context, ociRepo string, stateless bo
 		return err
 	}
 
-	var packDst io.Writer = w
+	packDst := w
 	useSideband := false
 	if caps["side-band-64k"] {
 		packDst = newSidebandWriter(w, sidebandPack, maxSidebandData)
@@ -729,6 +731,13 @@ type refResult struct {
 // CAS, triggering compaction when the pack threshold is reached, and writing
 // report-status back to the client.
 func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, pusher auth.Principal, r io.Reader, w io.Writer) error {
+	return s.ReceivePackWithBaseURL(ctx, ociRepo, displayName, s.ExternalURL, pusher, r, w)
+}
+
+// ReceivePackWithBaseURL behaves like [Service.ReceivePack] while using
+// baseURL (if non-empty) to emit sideband pull-request creation hints when new
+// non-default branches are pushed.
+func (s *Service) ReceivePackWithBaseURL(ctx context.Context, ociRepo, displayName, baseURL string, pusher auth.Principal, r io.Reader, w io.Writer) error {
 	var (
 		cmds []refCommand
 		caps = make(map[string]bool)
@@ -826,7 +835,7 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		existingPacks = initialState.Packs
 	}
 	existingStore := s.Store.OpenObjectStore(ctx, ociRepo, existingPacks)
-	defer existingStore.Close()
+	defer func() { _ = existingStore.Close() }()
 
 	var newPack *PackEntry
 	packCommitted := false
@@ -852,7 +861,7 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 		combinedPacks = append(append([]PackEntry(nil), existingPacks...), *newPack)
 	}
 	combinedStore := s.Store.OpenObjectStore(ctx, ociRepo, combinedPacks)
-	defer combinedStore.Close()
+	defer func() { _ = combinedStore.Close() }()
 
 	var newOIDs []plumbing.Hash
 	for _, c := range cmds {
@@ -1100,6 +1109,25 @@ func (s *Service) ReceivePack(ctx context.Context, ociRepo, displayName string, 
 						User:        user,
 					})
 				}
+			}
+		}
+		if caps["side-band-64k"] && strings.TrimSpace(baseURL) != "" {
+			cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+			var hints strings.Builder
+			for i, c := range cmds {
+				if i >= len(results) || results[i].Err != "" {
+					continue
+				}
+				if c.OldOID == zeroOIDHex && c.NewOID != zeroOIDHex && c.RefName != updatedState.Head {
+					if branch, ok := strings.CutPrefix(c.RefName, "refs/heads/"); ok {
+						fmt.Fprintf(&hints, "\nCreate a pull request for '%s' on Cairn by visiting:\n  %s/git/%s/-/prs/new?source=%s\n\n",
+							branch, cleanBase, displayName, url.QueryEscape(branch))
+					}
+				}
+			}
+			if hints.Len() > 0 {
+				sb := newSidebandWriter(w, sidebandProgress, maxSidebandData)
+				_, _ = io.WriteString(sb, hints.String())
 			}
 		}
 	}

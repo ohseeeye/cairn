@@ -289,7 +289,7 @@ func parseTarGzArchive(eco, filename string, raw []byte, targetFile string) (*pa
 			return nil, errDecompressedLimitExceeded
 		}
 		var data []byte
-		if !isDir && (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) && hdr.Size <= maxBlobViewBytes && shouldBufferTarEntry(clean, targetFile) {
+		if !isDir && (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == 0) && hdr.Size <= maxBlobViewBytes && shouldBufferTarEntry(clean, targetFile) {
 			b, err := io.ReadAll(io.LimitReader(tr, maxBlobViewBytes+1))
 			if err == nil && len(b) <= maxBlobViewBytes {
 				data = b
@@ -711,8 +711,8 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 						data.ToggleURL = filesBase + "/" + escapePathSegments(subPath) + "?view=source"
 						if res, err := renderMarkdown(content, "", "", ""); err == nil {
 							data.MarkdownHTML = res.HTML
-							data.basePageData.HasMermaid = res.HasMermaid
-							data.basePageData.ChromaCSS = chromaThemeCSS()
+							data.HasMermaid = res.HasMermaid
+							data.ChromaCSS = chromaThemeCSS()
 						}
 					} else {
 						if data.IsMarkdown {
@@ -722,7 +722,7 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 						data.CodeHTML = codeHTML
 						data.LineCount = lineCount
 						data.LangName = lang
-						data.basePageData.ChromaCSS = chromaThemeCSS()
+						data.ChromaCSS = chromaThemeCSS()
 					}
 				}
 			}
@@ -768,8 +768,8 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 		data.ReadmeName = rName
 		if res, err := renderMarkdown(rBytes, "", "", ""); err == nil {
 			data.ReadmeHTML = res.HTML
-			data.basePageData.HasMermaid = res.HasMermaid
-			data.basePageData.ChromaCSS = chromaThemeCSS()
+			data.HasMermaid = res.HasMermaid
+			data.ChromaCSS = chromaThemeCSS()
 		}
 	}
 	renderTemplate(w, r, pkgFilesTmpl, data)

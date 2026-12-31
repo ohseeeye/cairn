@@ -27,6 +27,13 @@ services:
         go vet ./...
         CGO_ENABLED=0 go build -o /dev/null .
 
+  golangci:
+    image: golangci/golangci-lint:v2-alpine
+    working_dir: /src
+    volumes:
+      - .:/src
+    command: golangci-lint run ./...
+
   test:
     image: golang:1.27-trixie
     working_dir: /src
@@ -40,6 +47,8 @@ services:
       dockerfile: Dockerfile
     depends_on:
       lint:
+        condition: service_completed_successfully
+      golangci:
         condition: service_completed_successfully
       test:
         condition: service_completed_successfully

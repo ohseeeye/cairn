@@ -85,6 +85,32 @@ type treeLeaf struct {
 	Mode filemode.FileMode
 }
 
+// IsAncestor reports whether ancestorOID is equal to or an ancestor of descendantOID.
+func (s *Store) IsAncestor(ctx context.Context, ociRepo, ancestorOID, descendantOID string) (bool, error) {
+	if ancestorOID == "" || descendantOID == "" {
+		return false, nil
+	}
+	if ancestorOID == descendantOID {
+		return true, nil
+	}
+	st, _, err := s.LoadState(ctx, ociRepo)
+	if err != nil || st == nil {
+		return false, err
+	}
+	objStore := s.OpenObjectStore(ctx, ociRepo, st.Packs)
+	defer func() { _ = objStore.Close() }()
+
+	anc, err := object.GetCommit(objStore, plumbing.NewHash(ancestorOID))
+	if err != nil {
+		return false, nil
+	}
+	desc, err := object.GetCommit(objStore, plumbing.NewHash(descendantOID))
+	if err != nil {
+		return false, nil
+	}
+	return anc.IsAncestor(desc)
+}
+
 // CheckMergeability inspects whether sourceBranch can cleanly merge into
 // targetBranch without writing any objects to OCI storage.
 func (s *Store) CheckMergeability(ctx context.Context, ociRepo, sourceBranch, targetBranch string) (MergeCheck, error) {
@@ -96,7 +122,7 @@ func (s *Store) CheckMergeability(ctx context.Context, ociRepo, sourceBranch, ta
 		return MergeCheck{}, ErrRepoNotFound
 	}
 	objStore := s.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	_, _, _, check, err := computeMergePlan(st, objStore, sourceBranch, targetBranch)
 	return check, err
@@ -121,7 +147,7 @@ func (s *Store) MergeBranches(ctx context.Context, ociRepo string, opts MergeOpt
 		return MergeResult{}, ErrRepoNotFound
 	}
 	objStore := s.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	targetCommit, sourceCommit, mergedLeaves, check, err := computeMergePlan(st, objStore, opts.SourceBranch, opts.TargetBranch)
 	if err != nil {

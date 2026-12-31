@@ -741,8 +741,8 @@ func (cf *ComposeFile) SelectJobs(event, refName, targetBranch, defaultBranch st
 			continue
 		}
 		isPub := IsPublishJob(svc)
-		// Security invariant: publish jobs & ephemeral push tokens NEVER run on MRs.
-		if event == storage.CIEventMR && isPub {
+		// Security invariant: publish jobs & ephemeral push tokens NEVER run on PRs.
+		if event == storage.CIEventPR && isPub {
 			continue
 		}
 		rules := svc.XCairn.On
@@ -750,7 +750,7 @@ func (cf *ComposeFile) SelectJobs(event, refName, targetBranch, defaultBranch st
 			if isPub {
 				rules = StringList{"push:" + defaultBranch, "tag:*"}
 			} else {
-				rules = StringList{"push:*", "tag:*", "mr", "manual"}
+				rules = StringList{"push:*", "tag:*", "pr", "manual"}
 			}
 		}
 		if event == storage.CIEventManual || matchesTriggerList(rules, event, refName, targetBranch) {
@@ -771,8 +771,8 @@ func (cf *ComposeFile) SelectJobs(event, refName, targetBranch, defaultBranch st
 					}
 					continue
 				}
-				// On MR events, never pull in a publish job via depends_on.
-				if event == storage.CIEventMR && IsPublishJob(cf.Services[dep]) {
+				// On PR events, never pull in a publish job via depends_on.
+				if event == storage.CIEventPR && IsPublishJob(cf.Services[dep]) {
 					continue
 				}
 				if !selectedJobs[dep] {
@@ -933,8 +933,8 @@ func matchTriggerRule(rule, event, refName, targetBranch string) bool {
 			return true
 		}
 		return matchGlob(pattern, refName)
-	case storage.CIEventMR:
-		if event != storage.CIEventMR {
+	case storage.CIEventPR, "mr":
+		if event != storage.CIEventPR {
 			return false
 		}
 		if !hasPattern || pattern == "" {

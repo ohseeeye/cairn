@@ -291,7 +291,6 @@ func collectIncremental(
 			obj, err := store.EncodedObject(plumbing.AnyObject, cur)
 			if err != nil {
 				if errors.Is(err, plumbing.ErrObjectNotFound) {
-					cur = plumbing.ZeroHash
 					break
 				}
 				return err

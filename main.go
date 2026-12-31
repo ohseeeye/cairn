@@ -65,6 +65,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return apt.RunGenerateKey(args[1:], stdout, stderr)
 		case "validate":
 			return runValidate(args[1:], stdout, stderr)
+		case "version":
+			return runVersion(args[1:], stdout, stderr)
+		case "backup":
+			return runBackup(args[1:], stdout, stderr)
 		case "serve":
 			return runServe(args[1:], stderr)
 		}
@@ -102,6 +106,47 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	authMode := cfg.Auth.Mode()
 	_, err = fmt.Fprintf(stdout, "config valid (storage=%s, server=%s, auth=%s, ui=%t, upstreams=%d)\n",
 		storage, listener, authMode, cfg.UI.IsEnabled(), len(cfg.Upstreams))
+	return err
+}
+
+func runBackup(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configFile := fs.String("config", "", "optional YAML configuration file to resolve SQLite data directory")
+	dataDir := fs.String("data", config.DefaultDataDir, "SQLite data directory to back up")
+	outDir := fs.String("out", "", "destination directory for the backup snapshot (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if strings.TrimSpace(*outDir) == "" {
+		return errors.New("backup requires -out <dir>")
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(fl *flag.Flag) {
+		visited[fl.Name] = true
+	})
+	srcDir := *dataDir
+	if *configFile != "" {
+		cfg, err := config.Load(*configFile)
+		if err != nil {
+			return err
+		}
+		if cfg.Storage != nil && (cfg.Storage.Memory != nil || cfg.Storage.S3 != nil) {
+			return errors.New("backup only supports the sqlite storage backend")
+		}
+		if !visited["data"] && cfg.Storage != nil && cfg.Storage.SQLite != nil && cfg.Storage.SQLite.Dir != "" {
+			srcDir = cfg.Storage.SQLite.Dir
+		}
+	}
+	stats, err := sqlite.Backup(context.Background(), srcDir, *outDir)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "backup complete: %s (db=%d bytes, blobs=%d files/%d bytes, keys=%d, duration=%s)\n",
+		stats.OutputPath, stats.DBBytes, stats.BlobFiles, stats.BlobBytes, stats.KeyFiles, stats.Duration.Round(time.Millisecond))
 	return err
 }
 
@@ -411,6 +456,7 @@ func runServe(args []string, stderr io.Writer) error {
 			Timeout:     ciTimeout,
 			Logger:      slog.Default(),
 		})
+		ciMgr.Reconcile(ctx)
 		slog.Info("cairn compose CI enabled", "runtime", cfg.CI.EffectiveRuntime(), "concurrency", cfg.CI.EffectiveConcurrency(), "cairn_url", cairnURL)
 	}
 
@@ -423,8 +469,8 @@ func runServe(args []string, stderr io.Writer) error {
 			if st.labels != nil {
 				_ = st.labels.DeleteRepoLabels(cleanupCtx, repo)
 			}
-			if st.mergeRequests != nil {
-				_ = st.mergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+			if st.pullRequests != nil {
+				_ = st.pullRequests.DeleteRepoPullRequests(cleanupCtx, repo)
 			}
 			if st.ciRuns != nil {
 				_ = st.ciRuns.DeleteRepoCIRuns(cleanupCtx, repo)
@@ -447,10 +493,49 @@ func runServe(args []string, stderr io.Writer) error {
 			Logger:              slog.Default(),
 		})
 		gitStore = gitHTTP.Store()
-		if ciMgr != nil {
+		if ciMgr != nil || st.pullRequests != nil {
 			gitHTTP.Service().OnPush = func(pushCtx context.Context, ev gitpkg.PushEvent) {
-				if _, err := ciMgr.TriggerPush(pushCtx, ev.OCIRepo, ev.DisplayName, ev.Ref, ev.NewOID, ev.User); err != nil {
-					slog.Error("ci: failed to trigger pipeline on push", "repo", ev.DisplayName, "ref", ev.Ref, "error", err)
+				triggeredPR := false
+				if st.pullRequests != nil {
+					if branch, ok := strings.CutPrefix(ev.Ref, "refs/heads/"); ok {
+						openPRs, err := st.pullRequests.ListPullRequests(pushCtx, ev.OCIRepo, storage.PRStateOpen)
+						if err != nil {
+							slog.Error("pr: failed to list open pull requests on push", "repo", ev.DisplayName, "error", err)
+						} else {
+							now := time.Now().UTC()
+							for _, pr := range openPRs {
+								if pr.SourceBranch == branch {
+									pr.HeadSHA = ev.NewOID
+									pr.UpdatedAt = now
+									_ = st.pullRequests.UpdatePullRequest(pushCtx, pr)
+									if ciMgr != nil {
+										if _, err := ciMgr.TriggerPR(pushCtx, ev.OCIRepo, ev.DisplayName, pr.Number, pr.SourceBranch, pr.TargetBranch, ev.NewOID, ev.User); err != nil {
+											slog.Error("ci: failed to trigger PR pipeline on push", "repo", ev.DisplayName, "pr", pr.Number, "error", err)
+										}
+										triggeredPR = true
+									}
+								} else if pr.TargetBranch == branch && pr.HeadSHA != "" {
+									if merged, err := gitStore.IsAncestor(pushCtx, ev.OCIRepo, pr.HeadSHA, ev.NewOID); err == nil && merged {
+										pr.State = storage.PRStateMerged
+										pr.MergeSHA = ev.NewOID
+										pr.MergedBy = ev.User
+										pr.MergedAt = &now
+										pr.UpdatedAt = now
+										if err := st.pullRequests.UpdatePullRequest(pushCtx, pr); err != nil {
+											slog.Error("pr: failed to auto-close merged pull request", "repo", ev.DisplayName, "pr", pr.Number, "error", err)
+										} else {
+											slog.Info("pr: auto-marked pull request merged on push", "repo", ev.DisplayName, "pr", pr.Number, "branch", branch)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if ciMgr != nil && !triggeredPR {
+					if _, err := ciMgr.TriggerPush(pushCtx, ev.OCIRepo, ev.DisplayName, ev.Ref, ev.NewOID, ev.User); err != nil {
+						slog.Error("ci: failed to trigger pipeline on push", "repo", ev.DisplayName, "ref", ev.Ref, "error", err)
+					}
 				}
 			}
 		}
@@ -500,7 +585,7 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, st.ciRuns, ciMgr, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.pullRequests, st.ciRuns, ciMgr, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
 			if ciMgr != nil {
@@ -663,7 +748,7 @@ type openedStorage struct {
 	manifests     storage.ManifestSearch
 	labels        *storage.CachedLabelStore
 	userKeys      storage.UserKeyStore
-	mergeRequests storage.MergeRequestStore
+	pullRequests  storage.PullRequestStore
 	ciRuns        storage.CIStore
 	gc            storage.GarbageCollector
 	newCache      config.CacheFactory
@@ -694,7 +779,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      raw,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(raw),
-			mergeRequests: storage.NewOCIMergeRequestStore(raw),
+			pullRequests:  storage.NewOCIPullRequestStore(raw),
 			ciRuns:        storage.NewOCICIStore(raw),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
@@ -742,7 +827,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      rawHosted,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
-			mergeRequests: storage.NewOCIMergeRequestStore(rawHosted),
+			pullRequests:  storage.NewOCIPullRequestStore(rawHosted),
 			ciRuns:        storage.NewOCICIStore(rawHosted),
 			newCache:      newCache,
 			readyCheck:    s3ReadyCheck,
@@ -780,7 +865,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		manifests:     backend,
 		labels:        labels,
 		userKeys:      backend,
-		mergeRequests: backend,
+		pullRequests:  backend,
 		ciRuns:        backend,
 		gc:            backend,
 		newCache:      newCache,
@@ -811,7 +896,7 @@ func buildUIHandler(
 	labels *storage.CachedLabelStore,
 	authenticator *auth.BasicAuthenticator,
 	userKeys *auth.StorageKeyStore,
-	mergeRequests storage.MergeRequestStore,
+	pullRequests storage.PullRequestStore,
 	ciRuns storage.CIStore,
 	ciMgr *ci.Manager,
 	gcRunner *storage.GCRunner,
@@ -833,7 +918,7 @@ func buildUIHandler(
 		Auth:           authenticator,
 		KeyStore:       userKeys,
 		UserKeys:       userKeys,
-		MergeRequests:  mergeRequests,
+		PullRequests:   pullRequests,
 		CIStore:        ciRuns,
 		CIManager:      ciMgr,
 		GCRunner:       gcRunner,
@@ -904,7 +989,10 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		return st
 	}
 
+	ver := currentVersionInfo()
 	return ui.StatusInfo{
+		Version:             ver.Version,
+		Commit:              ver.Commit,
 		Storage:             rt.Storage,
 		AuthMode:            authMode,
 		AnonymousPull:       anonPull,

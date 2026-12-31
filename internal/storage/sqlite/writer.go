@@ -118,7 +118,7 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 	}
 	info, err := manifestInfoFromBytes(mediaType, data)
 	if err != nil {
-		return oci.TaggedDescriptor{}, fmt.Errorf("%w: %v", oci.ErrManifestInvalid, err)
+		return oci.TaggedDescriptor{}, fmt.Errorf("%w: %w", oci.ErrManifestInvalid, err)
 	}
 	desc := oci.Descriptor{Digest: digest, Size: int64(len(data)), MediaType: mediaType}
 	r.gcMu.RLock()
@@ -163,7 +163,7 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 				got, err = resolveBlob(conn, id, child.desc.Digest)
 			}
 			if err != nil {
-				return fmt.Errorf("%w: child %s: %v", oci.ErrManifestInvalid, child.desc.Digest, err)
+				return fmt.Errorf("%w: child %s: %w", oci.ErrManifestInvalid, child.desc.Digest, err)
 			}
 			if got.Size != child.desc.Size || (child.manifest && got.MediaType != child.desc.MediaType) {
 				return fmt.Errorf("%w: child descriptor mismatch", oci.ErrManifestInvalid)
@@ -177,7 +177,7 @@ func (r *Registry) PushManifest(ctx context.Context, repo string, data []byte, m
 		if err == nil && existing.MediaType != mediaType {
 			return fmt.Errorf("%w: mismatched manifest media type", oci.ErrDenied)
 		}
-		if err != nil && err != oci.ErrManifestUnknown {
+		if err != nil && !errors.Is(err, oci.ErrManifestUnknown) {
 			return err
 		}
 		if err := execute(conn, `INSERT INTO manifests(repository_id,digest,media_type,artifact_type,subject,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING`, id, digest.String(), mediaType, info.artifactType, info.subject.String(), time.Now().UnixNano()); err != nil {

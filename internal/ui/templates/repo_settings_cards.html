@@ -74,7 +74,7 @@
         </p>
       {{else if .IsGit}}
         <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">
-          Permanently deleting <code class="mono">{{.DisplayName}}</code> removes its Git refs, manifests, labels, merge requests, and CI history. Unreferenced blobs will be reclaimed by garbage collection.
+          Permanently deleting <code class="mono">{{.DisplayName}}</code> removes its Git refs, manifests, labels, pull requests, and CI history. Unreferenced blobs will be reclaimed by garbage collection.
         </p>
       {{else}}
         <p style="margin:0 0 14px;color:var(--muted);font-size:0.9rem;">

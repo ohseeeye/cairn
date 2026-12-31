@@ -32,8 +32,8 @@
 
 <nav class="git-tabbar" aria-label="Repository sections">
   <a class="git-tab {{if eq .Repo.ActiveTab "code"}}active{{end}}" href="{{.Repo.BasePath}}/-/tree/{{.Repo.CurrentRef}}">Code</a>
-  {{if .Repo.HasMRs}}
-    <a class="git-tab {{if eq .Repo.ActiveTab "mrs"}}active{{end}}" href="{{.Repo.BasePath}}/-/mrs">Merge Requests{{if gt .Repo.OpenMRCount 0}} <span class="tab-count">{{.Repo.OpenMRCount}}</span>{{end}}</a>
+  {{if .Repo.HasPRs}}
+    <a class="git-tab {{if eq .Repo.ActiveTab "prs"}}active{{end}}" href="{{.Repo.BasePath}}/-/prs">Pull Requests{{if gt .Repo.OpenPRCount 0}} <span class="tab-count">{{.Repo.OpenPRCount}}</span>{{end}}</a>
   {{end}}
   {{if .Repo.HasCI}}
     <a class="git-tab {{if eq .Repo.ActiveTab "ci"}}active{{end}}" href="{{.Repo.BasePath}}/-/ci">CI</a>

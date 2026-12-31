@@ -97,7 +97,7 @@ func StreamBlob(ctx context.Context, reg oci.Registry, repo string, r io.Reader,
 		writers = append(writers, md5H)
 	}
 
-	var src io.Reader = r
+	src := r
 	if opts.MaxBytes > 0 {
 		src = io.LimitReader(src, opts.MaxBytes+1)
 	}

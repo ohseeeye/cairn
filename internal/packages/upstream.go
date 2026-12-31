@@ -259,7 +259,7 @@ func ValidateUpstreamDownloadURL(rawURL string) error {
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("%w: invalid upstream URL: %v", ErrUpstreamSSRFBlocked, err)
+		return fmt.Errorf("%w: invalid upstream URL: %w", ErrUpstreamSSRFBlocked, err)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("%w: unsupported scheme %q", ErrUpstreamSSRFBlocked, parsed.Scheme)

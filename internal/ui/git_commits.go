@@ -55,7 +55,7 @@ type gitComparePageData struct {
 	ThreeDot       bool
 	MergeBaseShort string
 	SwapURL        string
-	CreateMRURL    string
+	CreatePRURL    string
 	SameRef        bool
 	Error          string
 	Commits        []gitCommitSummary
@@ -374,8 +374,8 @@ func (h *handler) renderGitCompare(
 		ThreeDot:     threeDot,
 		SwapURL:      header.BasePath + "/-/compare/" + escapePathSegments(headRef) + sep + escapePathSegments(baseRef),
 	}
-	if header.HasMRs && header.CanPush && baseRef != headRef && st.Refs["refs/heads/"+baseRef] != "" && st.Refs["refs/heads/"+headRef] != "" {
-		data.CreateMRURL = mrCreateURL(header.BasePath, headRef, baseRef)
+	if header.HasPRs && header.CanPush && baseRef != headRef && st.Refs["refs/heads/"+baseRef] != "" && st.Refs["refs/heads/"+headRef] != "" {
+		data.CreatePRURL = prCreateURL(header.BasePath, headRef, baseRef)
 	}
 
 	if len(st.Refs) == 0 {

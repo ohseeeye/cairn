@@ -97,6 +97,7 @@ func NewHTTPHandler(opts HTTPOptions) *HTTPHandler {
 	}
 	svc := NewService(store)
 	svc.KeyStore = opts.KeyStore
+	svc.ExternalURL = strings.TrimRight(opts.ExternalURL, "/")
 	svc.RequireSignedPushes = opts.RequireSignedPushes
 	return &HTTPHandler{
 		service:     svc,
@@ -368,7 +369,8 @@ func (h *HTTPHandler) handleReceivePack(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	if err := h.service.ReceivePack(r.Context(), ociRepo, displayName, principal, limitedBody, w); err != nil {
+	baseURL := packages.ExternalBaseURL(r, h.externalURL)
+	if err := h.service.ReceivePackWithBaseURL(r.Context(), ociRepo, displayName, baseURL, principal, limitedBody, w); err != nil {
 		h.logger.Error("git receive-pack failed", "repo", ociRepo, "error", err)
 	}
 }

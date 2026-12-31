@@ -183,7 +183,7 @@ func PublishArtifacts(
 				Type:    "nuget",
 				Name:    filepath.Base(file),
 				Version: version,
-				URL:     "/ui/pkg/nuget",
+				URL:     "/?type=nuget",
 			})
 		}
 
@@ -200,7 +200,7 @@ func PublishArtifacts(
 				Type:    "rubygems",
 				Name:    filepath.Base(file),
 				Version: version,
-				URL:     "/ui/pkg/rubygems",
+				URL:     "/?type=rubygems",
 			})
 		}
 
@@ -221,7 +221,7 @@ func PublishArtifacts(
 				Type:    "apt",
 				Name:    base,
 				Version: version,
-				URL:     "/ui/pkg/apt",
+				URL:     "/?type=apt",
 			})
 		}
 
@@ -241,7 +241,7 @@ func PublishArtifacts(
 				Type:    "composer",
 				Name:    filepath.Base(file),
 				Version: version,
-				URL:     "/ui/pkg/composer",
+				URL:     "/?type=composer",
 			})
 		}
 
@@ -258,7 +258,7 @@ func PublishArtifacts(
 				Type:    "go",
 				Name:    filepath.Base(file),
 				Version: version,
-				URL:     "/ui/pkg/go",
+				URL:     "/?type=go",
 			})
 		}
 
@@ -371,7 +371,7 @@ func uploadPyPIFile(ctx context.Context, client *http.Client, baseURL, token, fa
 		Type:    "pypi",
 		Name:    pkgName,
 		Version: pkgVer,
-		URL:     "/ui/pkg/pypi",
+		URL:     "/?type=pypi",
 	}, nil
 }
 
@@ -473,7 +473,7 @@ func uploadNPMTarball(ctx context.Context, client *http.Client, baseURL, token, 
 		Type:    "npm",
 		Name:    name,
 		Version: version,
-		URL:     "/ui/pkg/npm",
+		URL:     "/?type=npm",
 	}, nil
 }
 

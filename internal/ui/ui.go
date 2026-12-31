@@ -51,6 +51,8 @@ type UpstreamStatus struct {
 
 // StatusInfo supplies read-only runtime metadata displayed on /status.
 type StatusInfo struct {
+	Version             string
+	Commit              string
 	Storage             string
 	AuthMode            string
 	AnonymousPull       bool
@@ -75,7 +77,7 @@ type Options struct {
 	Auth           *auth.BasicAuthenticator
 	KeyStore       auth.KeyStore
 	UserKeys       *auth.StorageKeyStore
-	MergeRequests  storage.MergeRequestStore
+	PullRequests   storage.PullRequestStore
 	CIStore        storage.CIStore
 	CIManager      *ci.Manager
 	GCRunner       *storage.GCRunner
@@ -187,7 +189,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, ok := h.sessions.resolvePrincipal(r, h.opts.Auth)
 	if !ok {
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-			!(strings.HasPrefix(r.URL.Path, "/git/") && r.URL.Query().Get("go-get") == "1") {
+			(!strings.HasPrefix(r.URL.Path, "/git/") || r.URL.Query().Get("go-get") != "1") {
 			next := r.URL.RequestURI()
 			http.Redirect(w, r, "/_login?next="+url.QueryEscape(safeNextURL(next)), http.StatusSeeOther)
 			return
@@ -216,8 +218,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleStatus(w, r, principal)
-	case r.URL.Path == "/keys" || strings.HasPrefix(r.URL.Path, "/keys/"):
-		h.handleKeys(w, r, principal)
+	case r.URL.Path == "/profile" || strings.HasPrefix(r.URL.Path, "/profile/"):
+		h.handleProfile(w, r, principal)
 	case strings.HasPrefix(r.URL.Path, "/git/"):
 		h.handleGitBrowser(w, r, principal)
 	case strings.HasPrefix(r.URL.Path, "/packages/"):
@@ -315,7 +317,6 @@ func (h *handler) baseData(r *http.Request, p auth.Principal, title, activeNav s
 		AuthEnabled: h.opts.Auth != nil,
 		SignedIn:    signedIn,
 		CanSignOut:  signedIn && !p.ViaProxy,
-		ShowKeysNav: h.opts.UserKeys != nil && (h.opts.Auth == nil || (signedIn && p.Username != "")),
 		Principal:   p.DisplayName(),
 		BaseURL:     h.externalBaseURL(r),
 	}

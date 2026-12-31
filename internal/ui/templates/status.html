@@ -2,6 +2,12 @@
 <h1 style="margin:0 0 18px;font-size:1.45rem;">Registry Status</h1>
 
 <div class="kv-grid">
+  {{if .Status.Version}}
+  <div class="kv">
+    <div class="kv-k">Version</div>
+    <div class="kv-v mono">{{.Status.Version}}{{if and .Status.Commit (ne .Status.Commit "unknown")}} <span style="font-size:0.78rem;font-weight:400;color:var(--muted);">({{.Status.Commit}})</span>{{end}}</div>
+  </div>
+  {{end}}
   <div class="kv">
     <div class="kv-k">Storage Backend</div>
     <div class="kv-v mono">{{.Status.Storage}}</div>

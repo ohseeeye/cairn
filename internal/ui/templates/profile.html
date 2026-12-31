@@ -1,0 +1,216 @@
+
+<div style="margin-bottom:18px;">
+  <h1 style="margin:0 0 6px;font-size:1.45rem;">Profile</h1>
+  <p style="margin:0;color:var(--muted);font-size:0.92rem;">
+    Account details, theme preference, and SSH/GPG keys for Git authentication and commit signature verification.
+  </p>
+</div>
+
+{{if .FlashMsg}}
+  <div class="card" style="margin-bottom:16px;padding:12px 16px;border-color:var(--accent);background:var(--accent-soft);font-size:0.9rem;">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+  <div class="alert">{{.FlashErr}}</div>
+{{end}}
+
+<div class="kv-grid" style="margin-bottom:20px;">
+  <div class="kv">
+    <div class="kv-k">Account</div>
+    <div class="kv-v mono">{{.AccountName}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Authentication</div>
+    <div class="kv-v">{{.AuthSource}}</div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Permissions</div>
+    <div class="kv-v">
+      {{if .FullAccess}}
+        Full access
+      {{else}}
+        Scoped ({{len .Permissions}} rule{{if ne (len .Permissions) 1}}s{{end}})
+      {{end}}
+    </div>
+  </div>
+</div>
+
+{{if and (not .FullAccess) .Permissions}}
+  <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Repository Match</th>
+          <th>Labels</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Permissions}}
+          <tr>
+            <td class="mono" style="font-size:0.84rem;">{{.Match}}</td>
+            <td class="mono" style="font-size:0.84rem;color:var(--muted);">{{if .Labels}}{{.Labels}}{{else}}—{{end}}</td>
+            <td class="mono" style="font-size:0.84rem;">{{.Actions}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+{{end}}
+
+<div class="card" style="margin-bottom:20px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <div>
+      <h2 style="margin:0 0 4px;font-size:1.1rem;">Appearance</h2>
+      <p style="margin:0;color:var(--muted);font-size:0.88rem;">Choose how Cairn renders code, diffs, and diagrams in this browser.</p>
+    </div>
+    <div class="theme-seg" role="group" aria-label="Theme preference">
+      <button type="button" class="theme-seg-btn" data-theme-choice="system">System</button>
+      <button type="button" class="theme-seg-btn" data-theme-choice="light">Light</button>
+      <button type="button" class="theme-seg-btn" data-theme-choice="dark">Dark</button>
+    </div>
+  </div>
+</div>
+
+{{if .HasKeyStore}}
+  <div id="keys">
+  {{if and (not .OpenMode) (not .Owner)}}
+    <div class="card empty">
+      <h2>SSH &amp; GPG Keys</h2>
+      <p>SSH and GPG keys belong to user accounts (Basic or reverse-proxy login), not machine API tokens.</p>
+    </div>
+  {{else}}
+    <div class="card" style="margin-bottom:20px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+        <h2 style="margin:0;font-size:1.1rem;">SSH Keys ({{len .SSHKeys}})</h2>
+        {{if .SSHListen}}
+          <span class="badge badge-pub mono">SSH enabled{{if .SSHExternalURL}} &middot; {{.SSHExternalURL}}{{else}} &middot; {{.SSHListen}}{{end}}</span>
+        {{else}}
+          <span class="badge badge-tag">SSH listener disabled (signing verification still active)</span>
+        {{end}}
+      </div>
+
+      {{if .SSHKeys}}
+        <div style="overflow-x:auto;margin-bottom:18px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                {{if .OpenMode}}<th>Owner</th>{{end}}
+                <th>Fingerprint</th>
+                <th>Added</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .SSHKeys}}
+                <tr>
+                  <td style="font-weight:600;">{{.Name}}</td>
+                  {{if $.OpenMode}}<td class="mono">{{.Username}}</td>{{end}}
+                  <td class="mono" style="font-size:0.8rem;color:var(--muted);">{{.Fingerprint}}</td>
+                  <td class="mono" style="font-size:0.8rem;color:var(--muted);white-space:nowrap;">{{.CreatedAt}}</td>
+                  <td style="text-align:right;">
+                    {{if $.CanManageKeys}}
+                      <form method="POST" action="/profile/keys/delete" style="display:inline;margin:0;" onsubmit="return confirm('Delete SSH key {{.Name}}?')">
+                        <input type="hidden" name="id" value="{{.ID}}">
+                        <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                      </form>
+                    {{end}}
+                  </td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{else}}
+        <p style="color:var(--muted);font-size:0.9rem;margin:0 0 16px;">No SSH keys registered yet.</p>
+      {{end}}
+
+      {{if .CanManageKeys}}
+        <form method="POST" action="/profile/keys/add" style="border-top:1px solid var(--border);padding-top:16px;">
+          <input type="hidden" name="kind" value="ssh">
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <div class="field" style="flex:1;min-width:200px;">
+              <label for="ssh-name">Title</label>
+              <input id="ssh-name" name="name" type="text" placeholder="Framework laptop (optional — uses key comment)">
+            </div>
+            {{if .OpenMode}}
+              <div class="field" style="width:200px;">
+                <label for="ssh-owner">Username</label>
+                <input id="ssh-owner" name="username" type="text" placeholder="local" value="local">
+              </div>
+            {{end}}
+          </div>
+          <div class="field">
+            <label for="ssh-key">Public key (<code class="mono">~/.ssh/id_ed25519.pub</code>)</label>
+            <textarea id="ssh-key" name="public_key" rows="3" placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... you@host" required style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:ui-monospace,monospace;font-size:0.84rem;"></textarea>
+          </div>
+          <button type="submit" class="btn btn-primary">Add SSH Key</button>
+        </form>
+      {{end}}
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 14px;font-size:1.1rem;">GPG Keys ({{len .GPGKeys}})</h2>
+
+      {{if .GPGKeys}}
+        <div style="overflow-x:auto;margin-bottom:18px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                {{if .OpenMode}}<th>Owner</th>{{end}}
+                <th>Key ID / Fingerprint</th>
+                <th>Added</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .GPGKeys}}
+                <tr>
+                  <td style="font-weight:600;">{{.Name}}</td>
+                  {{if $.OpenMode}}<td class="mono">{{.Username}}</td>{{end}}
+                  <td class="mono" style="font-size:0.8rem;color:var(--muted);" title="{{.Fingerprint}}">{{.ShortFP}}</td>
+                  <td class="mono" style="font-size:0.8rem;color:var(--muted);white-space:nowrap;">{{.CreatedAt}}</td>
+                  <td style="text-align:right;">
+                    {{if $.CanManageKeys}}
+                      <form method="POST" action="/profile/keys/delete" style="display:inline;margin:0;" onsubmit="return confirm('Delete GPG key {{.Name}}?')">
+                        <input type="hidden" name="id" value="{{.ID}}">
+                        <button type="submit" class="btn" style="padding:4px 9px;font-size:0.78rem;color:var(--danger);">Delete</button>
+                      </form>
+                    {{end}}
+                  </td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{else}}
+        <p style="color:var(--muted);font-size:0.9rem;margin:0 0 16px;">No GPG keys registered yet.</p>
+      {{end}}
+
+      {{if .CanManageKeys}}
+        <form method="POST" action="/profile/keys/add" style="border-top:1px solid var(--border);padding-top:16px;">
+          <input type="hidden" name="kind" value="gpg">
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <div class="field" style="flex:1;min-width:200px;">
+              <label for="gpg-name">Title</label>
+              <input id="gpg-name" name="name" type="text" placeholder="Optional — defaults to PGP identity">
+            </div>
+            {{if .OpenMode}}
+              <div class="field" style="width:200px;">
+                <label for="gpg-owner">Username</label>
+                <input id="gpg-owner" name="username" type="text" placeholder="local" value="local">
+              </div>
+            {{end}}
+          </div>
+          <div class="field">
+            <label for="gpg-key">ASCII-armored public key (<code class="mono">gpg --armor --export</code>)</label>
+            <textarea id="gpg-key" name="public_key" rows="5" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" required style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:ui-monospace,monospace;font-size:0.82rem;"></textarea>
+          </div>
+          <button type="submit" class="btn btn-primary">Add GPG Key</button>
+        </form>
+      {{end}}
+    </div>
+  {{end}}
+  </div>
+{{end}}

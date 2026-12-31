@@ -48,7 +48,7 @@ type Options struct {
 
 	// OnDeleteRepository, when non-nil, is called after a repository is
 	// removed via DELETE /v2/<repo>/_ohseeeye/repository so Cairn can clean up
-	// associated metadata (labels, merge requests, CI runs).
+	// associated metadata (labels, pull requests, CI runs).
 	OnDeleteRepository func(ctx context.Context, repo string)
 }
 

@@ -304,7 +304,7 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		FlashErr:      r.URL.Query().Get("err"),
 	}
 	if hasConfigJSON || len(raw) > 0 {
-		data.basePageData.ChromaCSS = chromaThemeCSS()
+		data.ChromaCSS = chromaThemeCSS()
 	}
 	renderTemplate(w, r, ociManifestTmpl, data)
 }

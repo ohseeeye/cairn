@@ -21,7 +21,9 @@ var (
 	chromaCSSVal  template.CSS
 )
 
-// chromaThemeCSS returns light + dark Chroma CSS classes (generated once).
+// chromaThemeCSS returns light + dark Chroma CSS classes (generated once),
+// honoring both explicit <html data-theme="light|dark"> overrides and system
+// prefers-color-scheme when no override is set.
 func chromaThemeCSS() template.CSS {
 	chromaCSSOnce.Do(func() {
 		f := chromahtml.New(chromahtml.WithClasses(true))
@@ -30,14 +32,43 @@ func chromaThemeCSS() template.CSS {
 		darkStyle := styles.Get("github-dark")
 		_ = f.WriteCSS(&lightBuf, lightStyle)
 		_ = f.WriteCSS(&darkBuf, darkStyle)
+		darkCSS := darkBuf.String()
+
 		var out strings.Builder
 		out.WriteString(lightBuf.String())
+		out.WriteString("\n")
+		out.WriteString(scopeCSSLines(darkCSS, `:root[data-theme="dark"]`))
 		out.WriteString("\n@media (prefers-color-scheme: dark) {\n")
-		out.WriteString(darkBuf.String())
+		out.WriteString(scopeCSSLines(darkCSS, `:root:not([data-theme="light"])`))
 		out.WriteString("\n}\n")
 		chromaCSSVal = template.CSS(out.String())
 	})
 	return chromaCSSVal
+}
+
+func scopeCSSLines(css, prefix string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(css, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/*") {
+			continue
+		}
+		if idx := strings.IndexByte(trimmed, '{'); idx > 0 {
+			selectors := strings.Split(trimmed[:idx], ",")
+			for i, sel := range selectors {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(prefix)
+				b.WriteByte(' ')
+				b.WriteString(strings.TrimSpace(sel))
+			}
+			b.WriteByte(' ')
+			b.WriteString(trimmed[idx:])
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
 }
 
 // highlightFile renders source code for filename with syntax highlighting and

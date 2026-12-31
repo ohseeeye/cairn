@@ -57,6 +57,14 @@ type CairnAnnotationData =
 
 let sharedWorkerPool: WorkerPoolManager | undefined;
 
+function currentThemeType(): 'light' | 'dark' | 'system' {
+  const attr = document.documentElement.getAttribute('data-theme');
+  if (attr === 'light' || attr === 'dark') {
+    return attr;
+  }
+  return 'system';
+}
+
 function getWorkerPool(): WorkerPoolManager | undefined {
   if (sharedWorkerPool) return sharedWorkerPool;
   try {
@@ -665,7 +673,7 @@ async function mountDiffApp(root: HTMLElement): Promise<void> {
     const instance = new FileDiff<CairnAnnotationData>(
       {
         theme: { light: 'pierre-light', dark: 'pierre-dark' },
-        themeType: 'system',
+        themeType: currentThemeType(),
         diffStyle,
         overflow,
         diffIndicators: 'bars',
@@ -788,6 +796,17 @@ async function mountDiffApp(root: HTMLElement): Promise<void> {
         (entry.meta.prevName?.toLowerCase().includes(q) ?? false);
       entry.card.style.display = match ? '' : 'none';
       entry.sidebarRow.style.display = match ? '' : 'none';
+    }
+  });
+
+  window.addEventListener('cairn:themechange', () => {
+    const nextTheme = currentThemeType();
+    for (const entry of entries) {
+      entry.instance.setOptions({
+        ...entry.instance.options,
+        themeType: nextTheme,
+      });
+      entry.instance.rerender();
     }
   });
 

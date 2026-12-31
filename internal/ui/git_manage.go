@@ -142,8 +142,8 @@ func (h *handler) renderGitSettings(
 }
 
 func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName, actionPath string) {
-	if sub, ok := strings.CutPrefix(actionPath, "mrs/"); ok {
-		h.handleGitMRPost(w, r, p, ociRepo, displayName, sub)
+	if sub, ok := strings.CutPrefix(actionPath, "prs/"); ok {
+		h.handleGitPRPost(w, r, p, ociRepo, displayName, sub)
 		return
 	}
 	if sub, ok := strings.CutPrefix(actionPath, "ci/"); ok {
@@ -208,8 +208,8 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		if h.opts.Labels != nil {
 			_ = h.opts.Labels.DeleteRepoLabels(r.Context(), ociRepo)
 		}
-		if h.opts.MergeRequests != nil {
-			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(r.Context(), ociRepo)
+		if h.opts.PullRequests != nil {
+			_ = h.opts.PullRequests.DeleteRepoPullRequests(r.Context(), ociRepo)
 		}
 		if h.opts.CIStore != nil {
 			_ = h.opts.CIStore.DeleteRepoCIRuns(r.Context(), ociRepo)

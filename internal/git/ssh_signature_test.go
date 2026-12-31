@@ -136,8 +136,8 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Register Alice's SSH key via POST /keys/add (Basic auth) and Bob's via POST /keys/add (Tailscale proxy auth).
-	addAliceReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/add", strings.NewReader(url.Values{
+	// Register Alice's SSH key via POST /profile/keys/add (Basic auth) and Bob's via POST /profile/keys/add (Tailscale proxy auth).
+	addAliceReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/profile/keys/add", strings.NewReader(url.Values{
 		"kind":       {"ssh"},
 		"name":       {"Alice Laptop"},
 		"public_key": {alicePub},
@@ -147,10 +147,10 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 	rec := httptest.NewRecorder()
 	uiHandler.ServeHTTP(rec, addAliceReq)
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
-		t.Fatalf("alice POST /keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+		t.Fatalf("alice POST /profile/keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 
-	addBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/add", strings.NewReader(url.Values{
+	addBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/profile/keys/add", strings.NewReader(url.Values{
 		"kind":       {"ssh"},
 		"name":       {"Bob Key"},
 		"public_key": {bobPub},
@@ -161,7 +161,7 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 	rec = httptest.NewRecorder()
 	uiHandler.ServeHTTP(rec, addBobReq)
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
-		t.Fatalf("bob POST /keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+		t.Fatalf("bob POST /profile/keys/add = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 
 	hostKeyPath := filepath.Join(t.TempDir(), "ssh_host_ed25519_key")
@@ -286,7 +286,7 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		t.Fatalf("unregistered SSH key unexpectedly succeeded:\n%s", out)
 	}
 
-	// 6. Verify SSHSIG commit & tag signatures AND /keys UI page.
+	// 6. Verify SSHSIG commit & tag signatures AND /profile UI page.
 	getAsAlice := func(p string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+p, nil)
@@ -296,9 +296,12 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		return rec
 	}
 
-	rec = getAsAlice("/keys")
+	rec = getAsAlice("/profile")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Alice Laptop") || strings.Contains(rec.Body.String(), "Bob Key") {
-		t.Errorf("GET /keys as alice should show only Alice's key (status=%d)", rec.Code)
+		t.Errorf("GET /profile as alice should show only Alice's key (status=%d)", rec.Code)
+	}
+	if oldRec := getAsAlice("/keys"); oldRec.Code != http.StatusNotFound {
+		t.Errorf("GET /keys = %d; want 404 after moving to /profile", oldRec.Code)
 	}
 
 	rec = getAsAlice("/git/acme/sshdemo/-/commit/" + signedSHA)
@@ -320,19 +323,19 @@ func TestGitSSHServerAndSSHSIGEndToEnd(t *testing.T) {
 		t.Errorf("signed tag v1.0.0 missing Verified badge on /-/refs (status=%d)", rec.Code)
 	}
 
-	// 7. Revoking Bob's SSH key via POST /keys/delete immediately blocks Bob over SSH.
+	// 7. Revoking Bob's SSH key via POST /profile/keys/delete immediately blocks Bob over SSH.
 	bobKeys, err := keyStore.ListKeys(t.Context(), "bob@tailnet")
 	if err != nil || len(bobKeys) != 1 {
 		t.Fatalf("ListKeys(bob) = (%d, %v)", len(bobKeys), err)
 	}
-	delBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/keys/delete", strings.NewReader(url.Values{"id": {bobKeys[0].ID}}.Encode()))
+	delBobReq := httptest.NewRequest(http.MethodPost, "https://cairn.example.com/profile/keys/delete", strings.NewReader(url.Values{"id": {bobKeys[0].ID}}.Encode()))
 	delBobReq.RemoteAddr = "127.0.0.1:44321"
 	delBobReq.Header.Set("Tailscale-User-Login", "bob@tailnet")
 	delBobReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	uiHandler.ServeHTTP(rec, delBobReq)
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "msg=") {
-		t.Fatalf("bob POST /keys/delete = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+		t.Fatalf("bob POST /profile/keys/delete = %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 	if out, err := runGitWithEnv(t, t.TempDir(), sshCmdFor(bobPriv), "ls-remote", sshURL); err == nil {
 		t.Fatalf("revoked bob SSH key unexpectedly succeeded:\n%s", out)

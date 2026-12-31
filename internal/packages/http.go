@@ -174,8 +174,9 @@ func FetchUpstreamBytes(ctx context.Context, u *Upstream, targetURL string, maxB
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = resp.Body.Close() }()
 	body := newIdleTimeoutReader(reqCtx, resp.Body, upstreamIdleTimeout(u), cancel)
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return nil, ErrUpstreamNotFound
 	}
@@ -209,8 +210,9 @@ func StreamUpstreamBlob(ctx context.Context, u *Upstream, targetURL, repo string
 	if err != nil {
 		return StreamedBlob{}, err
 	}
+	defer func() { _ = resp.Body.Close() }()
 	body := newIdleTimeoutReader(reqCtx, resp.Body, upstreamIdleTimeout(u), cancel)
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return StreamedBlob{}, ErrUpstreamNotFound
 	}

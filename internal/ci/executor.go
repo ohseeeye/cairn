@@ -30,6 +30,8 @@ import (
 const (
 	maxJobLogBytes        = 2 << 20 // 2 MiB per job
 	defaultHealthWaitTime = 60 * time.Second
+	logFlushInterval      = 1500 * time.Millisecond
+	ciResourceLabel       = "cairn.ci=true"
 )
 
 // OCIUpstreamRule mirrors a configured OCI pull-through upstream's match globs
@@ -196,6 +198,35 @@ func (e *DockerExecutor) runtimeBin() string {
 	return "docker"
 }
 
+// CleanupOrphans removes any leftover containers, networks, or volumes labeled
+// with cairn.ci=true from a previous hard crash or interrupted run.
+func (e *DockerExecutor) CleanupOrphans(ctx context.Context) error {
+	bin := e.runtimeBin()
+	listIDs := func(args ...string) []string {
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
+		if err != nil {
+			return nil
+		}
+		var ids []string
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if id := strings.TrimSpace(line); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	if cids := listIDs("ps", "-aq", "--filter", "label="+ciResourceLabel); len(cids) > 0 {
+		_ = e.runCmdSilent(ctx, bin, append([]string{"rm", "-f"}, cids...)...)
+	}
+	if nids := listIDs("network", "ls", "-q", "--filter", "label="+ciResourceLabel); len(nids) > 0 {
+		_ = e.runCmdSilent(ctx, bin, append([]string{"network", "rm"}, nids...)...)
+	}
+	if vids := listIDs("volume", "ls", "-q", "--filter", "label="+ciResourceLabel); len(vids) > 0 {
+		_ = e.runCmdSilent(ctx, bin, append([]string{"volume", "rm", "-f"}, vids...)...)
+	}
+	return nil
+}
+
 // RunPipeline checks out the Git commit tree, boots required sidecars on an
 // isolated bridge network, runs PreReleaseLevels, runs optional AutoTag, and
 // runs PublishLevels with automatic Cairn caching and declarative publishing.
@@ -216,7 +247,7 @@ func (e *DockerExecutor) RunPipeline(ctx context.Context, req *PipelineRequest, 
 	if err != nil {
 		return fmt.Errorf("create checkout dir: %w", err)
 	}
-	defer os.RemoveAll(workDir)
+	defer func() { _ = os.RemoveAll(workDir) }()
 	_ = os.Chmod(workDir, 0o755)
 
 	if err := CheckoutCommitTree(ctx, e.GitStore, req.Run.Repo, req.Run.CommitSHA, workDir); err != nil {
@@ -228,13 +259,44 @@ func (e *DockerExecutor) RunPipeline(ctx context.Context, req *PipelineRequest, 
 	if len(runNet) > 48 {
 		runNet = runNet[:48]
 	}
-	if err := e.runCmdSilent(ctx, e.runtimeBin(), "network", "create", runNet); err != nil {
+	if err := e.runCmdSilent(ctx, e.runtimeBin(), "network", "create", "--label", ciResourceLabel, runNet); err != nil {
 		return fmt.Errorf("create container network: %w", err)
 	}
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = e.runCmdSilent(cleanCtx, e.runtimeBin(), "network", "rm", runNet)
+	}()
+
+	// Pre-create and label any named volumes referenced by services so we can
+	// deterministically remove them after the pipeline finishes.
+	var runVolumes []string
+	seenVols := make(map[string]bool)
+	for _, jobName := range req.Plan.AllJobs {
+		for _, vol := range req.Compose.Services[jobName].Volumes {
+			if vol.Type == "bind" {
+				continue
+			}
+			volName := "cairn-ci-" + sanitizeContainerToken(req.Run.ID) + "-" + sanitizeContainerToken(vol.Source)
+			if seenVols[volName] {
+				continue
+			}
+			seenVols[volName] = true
+			if err := e.runCmdSilent(ctx, e.runtimeBin(), "volume", "create", "--label", ciResourceLabel, volName); err != nil {
+				return fmt.Errorf("create container volume %q: %w", volName, err)
+			}
+			runVolumes = append(runVolumes, volName)
+		}
+	}
+	defer func() {
+		if len(runVolumes) == 0 {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, volName := range runVolumes {
+			_ = e.runCmdSilent(cleanCtx, e.runtimeBin(), "volume", "rm", "-f", volName)
+		}
 	}()
 
 	// Mint a short-lived pull-only token for automatic Cairn cache access.
@@ -412,7 +474,7 @@ func (e *DockerExecutor) runSingleJob(
 	if err != nil {
 		return e.finishJobError(ctx, &job, &logBuf, secrets, 1, err, cb)
 	}
-	defer os.RemoveAll(dockerCfgDir)
+	defer func() { _ = os.RemoveAll(dockerCfgDir) }()
 
 	// Mint ephemeral push token if needed for declarative OCI/package publish or escape hatch.
 	var pushToken string
@@ -437,9 +499,14 @@ func (e *DockerExecutor) runSingleJob(
 		}
 	}
 
+	// Periodically flush live logs to CIStore while the job executes so the UI
+	// shows incremental progress rather than waiting until completion.
+	stopLogFlush := startLiveLogFlusher(job, &logBuf, func() []string { return secrets }, cb.UpdateJob)
+
 	// Case 1: Declarative OCI image build & push (no container run required unless command is set).
 	if svc.XCairn.Publish != nil && svc.XCairn.Publish.Type == "oci" {
 		artifacts, exitCode, pubErr := e.buildAndPublishOCI(jobCtx, req, jobName, svc, workDir, dockerCfgDir, releaseTag, useCache, &logBuf)
+		stopLogFlush()
 		if pubErr != nil {
 			return e.finishJobError(ctx, &job, &logBuf, secrets, exitCode, pubErr, cb)
 		}
@@ -452,6 +519,7 @@ func (e *DockerExecutor) runSingleJob(
 	if svc.Build != nil {
 		localTag := fmt.Sprintf("cairn-ci-local/%s:%s-%s", sanitizeContainerToken(req.DisplayName), sanitizeContainerToken(req.Run.ID), sanitizeContainerToken(jobName))
 		if exitCode, buildErr := e.buildImage(jobCtx, req, jobName, svc, workDir, dockerCfgDir, []string{localTag}, false, useCache, &logBuf); buildErr != nil {
+			stopLogFlush()
 			return e.finishJobError(ctx, &job, &logBuf, secrets, exitCode, buildErr, cb)
 		}
 		imageRef = localTag
@@ -472,6 +540,7 @@ func (e *DockerExecutor) runSingleJob(
 	args := []string{
 		"run", "--rm",
 		"--name", cidName,
+		"--label", ciResourceLabel,
 		"--network", runNet,
 		"--security-opt", "no-new-privileges:true",
 	}
@@ -596,6 +665,7 @@ func (e *DockerExecutor) runSingleJob(
 		runErr = cmd.Run()
 	}
 	if runErr != nil {
+		stopLogFlush()
 		// Force-remove container if context was canceled.
 		if jobCtx.Err() != nil {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -614,6 +684,7 @@ func (e *DockerExecutor) runSingleJob(
 	if svc.XCairn.Publish != nil && svc.XCairn.Publish.Type != "oci" {
 		artFiles, err := CollectArtifactFiles(workDir, svc.XCairn.Artifacts)
 		if err != nil {
+			stopLogFlush()
 			return e.finishJobError(ctx, &job, &logBuf, secrets, 1, fmt.Errorf("collect artifacts: %w", err), cb)
 		}
 		ver := releaseTag
@@ -623,6 +694,7 @@ func (e *DockerExecutor) runSingleJob(
 		_, _ = fmt.Fprintf(&logBuf, "\n--- Publishing %d artifact(s) to Cairn (%s) ---\n", len(artFiles), svc.XCairn.Publish.Type)
 		arts, err := PublishArtifacts(jobCtx, e.HTTPClient, e.Cache.CairnURL, pushToken, req.DisplayName, ver, artFiles, *svc.XCairn.Publish)
 		if err != nil {
+			stopLogFlush()
 			return e.finishJobError(ctx, &job, &logBuf, secrets, 1, err, cb)
 		}
 		for _, a := range arts {
@@ -631,6 +703,7 @@ func (e *DockerExecutor) runSingleJob(
 		job.Artifacts = arts
 	}
 
+	stopLogFlush()
 	return e.finishJobOK(ctx, &job, &logBuf, secrets, cb)
 }
 
@@ -667,7 +740,7 @@ func (e *DockerExecutor) buildAndPublishOCI(
 			Type:    "oci",
 			Name:    repo + ":" + t,
 			Version: t,
-			URL:     "/ui/oci/r/" + repo,
+			URL:     "/_oci/" + repo + "/tags/list",
 		})
 	}
 	return artifacts, 0, nil
@@ -775,6 +848,7 @@ func (e *DockerExecutor) startSidecar(ctx context.Context, req *PipelineRequest,
 	args := []string{
 		"run", "-d",
 		"--name", cidName,
+		"--label", ciResourceLabel,
 		"--network", runNet,
 		"--network-alias", name,
 		"--security-opt", "no-new-privileges:true",
@@ -954,7 +1028,7 @@ func CheckoutCommitTree(ctx context.Context, store *git.Store, ociRepo, commitSH
 		return git.ErrRepoNotFound
 	}
 	objStore := store.OpenObjectStore(ctx, ociRepo, st.Packs)
-	defer objStore.Close()
+	defer func() { _ = objStore.Close() }()
 
 	commit, err := object.GetCommit(objStore, plumbing.NewHash(commitSHA))
 	if err != nil {
@@ -1016,6 +1090,47 @@ func CheckoutCommitTree(ctx context.Context, store *git.Store, ociRepo, commitSH
 		}
 		return closeErr
 	})
+}
+
+func startLiveLogFlusher(
+	baseJob storage.CIJob,
+	logBuf *boundedBuffer,
+	getSecrets func() []string,
+	updateJob func(context.Context, storage.CIJob) error,
+) func() {
+	if updateJob == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(logFlushInterval)
+		defer ticker.Stop()
+		lastLen := 0
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				cur := logBuf.String()
+				if len(cur) == lastLen {
+					continue
+				}
+				lastLen = len(cur)
+				snap := baseJob
+				snap.Logs = scrubSecrets(cur, getSecrets()...)
+				_ = updateJob(context.Background(), snap)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-stopped
+		})
+	}
 }
 
 func scrubSecrets(s string, secrets ...string) string {

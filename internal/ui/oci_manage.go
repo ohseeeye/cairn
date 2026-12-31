@@ -159,8 +159,8 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		if h.opts.Labels != nil {
 			_ = h.opts.Labels.DeleteRepoLabels(cleanupCtx, repo)
 		}
-		if h.opts.MergeRequests != nil {
-			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+		if h.opts.PullRequests != nil {
+			_ = h.opts.PullRequests.DeleteRepoPullRequests(cleanupCtx, repo)
 		}
 		if h.opts.CIStore != nil {
 			_ = h.opts.CIStore.DeleteRepoCIRuns(cleanupCtx, repo)
