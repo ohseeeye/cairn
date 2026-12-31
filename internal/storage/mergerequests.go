@@ -51,13 +51,18 @@ type MergeRequest struct {
 	ClosedAt     *time.Time `json:"closed_at,omitempty"`
 }
 
-// MRComment represents a single discussion comment on a [MergeRequest].
+// MRComment represents a single discussion or inline diff review comment on a
+// [MergeRequest]. When FilePath is non-empty, the comment is anchored to
+// (FilePath, Line, Side) inside the MR diff viewer.
 type MRComment struct {
 	ID        string    `json:"id"`
 	Repo      string    `json:"repo"`
 	MRNumber  int       `json:"mr_number"`
 	Author    string    `json:"author"`
 	Body      string    `json:"body"`
+	FilePath  string    `json:"file_path,omitempty"`
+	Line      int       `json:"line,omitempty"`
+	Side      string    `json:"side,omitempty"` // "additions" or "deletions"
 	CreatedAt time.Time `json:"created_at"`
 }
 

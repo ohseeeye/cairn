@@ -3,6 +3,7 @@ package ui
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -62,6 +63,18 @@ type gitMRCommentView struct {
 	Author    string
 	CreatedAt string
 	BodyHTML  template.HTML
+	FilePath  string
+	Line      int
+	Side      string
+}
+
+type gitMRCIJobView struct {
+	Name        string
+	Status      string
+	StatusClass string
+	Icon        string
+	Duration    string
+	URL         string
 }
 
 type gitMRDetailPageData struct {
@@ -88,6 +101,14 @@ type gitMRDetailPageData struct {
 	TotalAdd            int
 	TotalDel            int
 	DiffTrimmed         bool
+	CIRun               *storage.CIRun
+	CIClass             string
+	CIRunURL            string
+	CIJobs              []gitMRCIJobView
+	ReleasePreviewTag   string
+	DiffDataURL         string
+	DiffFileURL         string
+	CommentURL          string
 }
 
 func (h *handler) handleGitMRGet(
@@ -132,9 +153,11 @@ func (h *handler) handleGitMRPost(
 		http.NotFound(w, r)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
-		return
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
 	}
 	sub = strings.Trim(sub, "/")
 	if sub == "new" {
@@ -357,6 +380,9 @@ func (h *handler) handleGitMRCreateSubmit(w http.ResponseWriter, r *http.Request
 		renderErr(http.StatusInternalServerError, "Failed to create merge request: "+err.Error())
 		return
 	}
+	if h.opts.CIManager != nil {
+		_, _ = h.opts.CIManager.TriggerMR(r.Context(), ociRepo, displayName, created.Number, sourceBranch, targetBranch, headSHA, author)
+	}
 	redirectWithFlash(w, r, fmt.Sprintf("/git/%s/-/mrs/%d", displayName, created.Number), "msg", fmt.Sprintf("Opened merge request #%d", created.Number))
 }
 
@@ -408,6 +434,9 @@ func (h *handler) renderGitMRDetail(
 			Author:    c.Author,
 			CreatedAt: c.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
 			BodyHTML:  bodyHTML,
+			FilePath:  c.FilePath,
+			Line:      c.Line,
+			Side:      c.Side,
 		})
 	}
 
@@ -472,6 +501,35 @@ func (h *handler) renderGitMRDetail(
 	base := h.baseData(r, p, fmt.Sprintf("!%d %s · %s", mr.Number, mr.Title, displayName), "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
+	base.HasDiffs = len(files) > 0
+
+	var ciRun *storage.CIRun
+	var ciClass, ciRunURL, releasePreview string
+	var ciJobs []gitMRCIJobView
+	if h.opts.CIStore != nil && headSHA != "" {
+		if run, err := h.opts.CIStore.LatestCIRunForCommit(r.Context(), ociRepo, headSHA); err == nil && run != nil {
+			ciRun = run
+			ciClass = ciStatusBadgeClass(run.Status)
+			ciRunURL = fmt.Sprintf("%s/-/ci/%d", header.BasePath, run.Number)
+			if _, jobs, err := h.opts.CIStore.GetCIRun(r.Context(), ociRepo, run.Number); err == nil {
+				for _, j := range jobs {
+					ciJobs = append(ciJobs, gitMRCIJobView{
+						Name:        j.Name,
+						Status:      j.Status,
+						StatusClass: ciStatusBadgeClass(j.Status),
+						Icon:        ciStatusIcon(j.Status),
+						Duration:    formatCIDuration(j.StartedAt, j.FinishedAt),
+						URL:         ciRunURL + "#job-" + url.PathEscape(j.Name),
+					})
+				}
+			}
+		}
+	}
+	if mr.State == storage.MRStateOpen && h.opts.CIManager != nil && !sourceMissing && !targetMissing {
+		if tag, ok := h.opts.CIManager.PreviewMRReleaseTag(r.Context(), ociRepo, mr.TargetBranch, mr.SourceBranch); ok {
+			releasePreview = tag
+		}
+	}
 
 	data := gitMRDetailPageData{
 		basePageData:        base,
@@ -493,6 +551,14 @@ func (h *handler) renderGitMRDetail(
 		TotalAdd:            totalAdd,
 		TotalDel:            totalDel,
 		DiffTrimmed:         diffTrimmed,
+		CIRun:               ciRun,
+		CIClass:             ciClass,
+		CIRunURL:            ciRunURL,
+		CIJobs:              ciJobs,
+		ReleasePreviewTag:   releasePreview,
+		DiffDataURL:         fmt.Sprintf("%s/-/diff-data?mr=%d", header.BasePath, mr.Number),
+		DiffFileURL:         header.BasePath + "/-/diff-file",
+		CommentURL:          fmt.Sprintf("%s/-/mrs/%d/comment", header.BasePath, mr.Number),
 	}
 	if mr.MergedAt != nil {
 		data.MergedAtLabel = mr.MergedAt.UTC().Format("2006-01-02 15:04 UTC")
@@ -512,14 +578,67 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	isJSON := strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") ||
+		strings.Contains(r.Header.Get("Accept"), "application/json")
 	detailURL := fmt.Sprintf("/git/%s/-/mrs/%d", displayName, number)
-	body := strings.TrimSpace(r.FormValue("body"))
+
+	var (
+		body     string
+		filePath string
+		line     int
+		side     string
+	)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var req struct {
+			Body     string `json:"body"`
+			FilePath string `json:"file_path"`
+			Line     int    `json:"line"`
+			Side     string `json:"side"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+		body = strings.TrimSpace(req.Body)
+		filePath = cleanSubPath(req.FilePath)
+		line = req.Line
+		side = strings.TrimSpace(req.Side)
+	} else {
+		body = strings.TrimSpace(r.FormValue("body"))
+		filePath = cleanSubPath(r.FormValue("file_path"))
+		if rawLine := strings.TrimSpace(r.FormValue("line")); rawLine != "" {
+			if n, err := strconv.Atoi(rawLine); err == nil && n > 0 {
+				line = n
+			}
+		}
+		side = strings.TrimSpace(r.FormValue("side"))
+	}
+	if filePath != "" {
+		if line <= 0 {
+			line = 1
+		}
+		if side != "deletions" {
+			side = "additions"
+		}
+	} else {
+		line = 0
+		side = ""
+	}
+
+	fail := func(status int, msg string) {
+		if isJSON {
+			http.Error(w, msg, status)
+			return
+		}
+		redirectWithFlash(w, r, detailURL, "err", msg)
+	}
+
 	if body == "" {
-		redirectWithFlash(w, r, detailURL, "err", "Comment body must not be empty")
+		fail(http.StatusBadRequest, "Comment body must not be empty")
 		return
 	}
 	if len(body) > 64<<10 {
-		redirectWithFlash(w, r, detailURL, "err", "Comment body exceeds 64 KiB limit")
+		fail(http.StatusRequestEntityTooLarge, "Comment body exceeds 64 KiB limit")
 		return
 	}
 	author := p.DisplayName()
@@ -528,15 +647,32 @@ func (h *handler) handleGitMRCommentSubmit(w http.ResponseWriter, r *http.Reques
 	}
 	var idBytes [12]byte
 	_, _ = rand.Read(idBytes[:])
-	_, err := h.opts.MergeRequests.AddMRComment(r.Context(), storage.MRComment{
+	created, err := h.opts.MergeRequests.AddMRComment(r.Context(), storage.MRComment{
 		ID:       hex.EncodeToString(idBytes[:]),
 		Repo:     ociRepo,
 		MRNumber: number,
 		Author:   author,
 		Body:     body,
+		FilePath: filePath,
+		Line:     line,
+		Side:     side,
 	})
 	if err != nil {
-		redirectWithFlash(w, r, detailURL, "err", "Failed to post comment: "+err.Error())
+		fail(http.StatusInternalServerError, "Failed to post comment: "+err.Error())
+		return
+	}
+	if isJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(inlineCommentJSON{
+			ID:        created.ID,
+			Author:    created.Author,
+			Body:      created.Body,
+			CreatedAt: created.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
+			FilePath:  created.FilePath,
+			Line:      created.Line,
+			Side:      created.Side,
+		})
 		return
 	}
 	redirectWithFlash(w, r, detailURL, "msg", "Comment added")
@@ -640,6 +776,9 @@ func (h *handler) handleGitMRMergeSubmit(w http.ResponseWriter, r *http.Request,
 	if err := h.opts.MergeRequests.UpdateMergeRequest(r.Context(), *mr); err != nil {
 		redirectWithFlash(w, r, detailURL, "err", "Merged in Git, but failed to update MR record: "+err.Error())
 		return
+	}
+	if h.opts.CIManager != nil {
+		_, _ = h.opts.CIManager.TriggerPush(r.Context(), ociRepo, displayName, "refs/heads/"+mr.TargetBranch, res.MergeSHA, authorName)
 	}
 
 	msg := fmt.Sprintf("Merged !%d into %s (%s)", mr.Number, mr.TargetBranch, res.Method)
@@ -865,6 +1004,31 @@ const gitMRDetailContentHTML = `
   </div>
 {{else}}
   <div class="card" style="margin-bottom:18px;">
+    {{if or .CIRun .ReleasePreviewTag}}
+      <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          {{if .CIRun}}
+            <a class="badge {{.CIClass}}" href="{{.CIRunURL}}">CI #{{.CIRun.Number}}: {{.CIRun.Status}}</a>
+            <span style="font-size:0.84rem;color:var(--muted);">for latest commit <code class="mono">{{slice .CIRun.CommitSHA 0 8}}</code></span>
+          {{end}}
+          {{if .ReleasePreviewTag}}
+            <span class="badge badge-pub mono">Will release {{.ReleasePreviewTag}} on merge</span>
+          {{end}}
+        </div>
+        {{if .CIJobs}}
+          <div class="ci-checks-list">
+            {{range .CIJobs}}
+              <a class="ci-check-pill ci-check-{{.Status}}" href="{{.URL}}" title="{{.Name}}: {{.Status}} ({{.Duration}})">
+                <span class="ci-check-icon">{{.Icon}}</span>
+                <strong class="mono">{{.Name}}</strong>
+                <span style="color:var(--muted);">{{.Status}}</span>
+                {{if ne .Duration "—"}}<span class="mono" style="color:var(--muted);font-size:0.74rem;">{{.Duration}}</span>{{end}}
+              </a>
+            {{end}}
+          </div>
+        {{end}}
+      </div>
+    {{end}}
     {{if or .SourceMissing .TargetMissing}}
       <div style="color:var(--danger);font-size:0.9rem;margin-bottom:12px;">
         {{if .SourceMissing}}Source branch <code class="mono">{{.MR.SourceBranch}}</code> no longer exists.{{end}}
@@ -926,35 +1090,38 @@ const gitMRDetailContentHTML = `
 {{end}}
 
 {{if .Commits}}
-  <div class="card" style="padding:0;overflow-x:auto;margin-bottom:20px;">
-    <div class="blob-header">
-      <strong>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
+  <details class="card collapsible-card" style="padding:0;overflow:hidden;margin-bottom:20px;">
+    <summary class="blob-header">
+      <strong><span class="collapsible-caret">&#9656;</span>Commits ({{len .Commits}}{{if .CommitsTrimmed}}+{{end}})</strong>
       <span class="mono" style="font-size:0.8rem;color:var(--muted);">{{.MR.TargetBranch}} &rarr; {{.MR.SourceBranch}}</span>
+    </summary>
+    <div style="overflow-x:auto;">
+      <table>
+        <tbody>
+          {{range .Commits}}
+            <tr>
+              <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
+              <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
+              <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
+              <td class="mono" style="text-align:right;white-space:nowrap;">
+                {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
+                <a href="{{.URL}}">{{.ShortHash}}</a>
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
     </div>
-    <table>
-      <tbody>
-        {{range .Commits}}
-          <tr>
-            <td><a href="{{.URL}}" style="font-weight:600;color:var(--text);">{{.Subject}}</a></td>
-            <td style="color:var(--muted);white-space:nowrap;">{{.AuthorName}}</td>
-            <td class="mono" style="color:var(--muted);font-size:0.82rem;white-space:nowrap;">{{.When}}</td>
-            <td class="mono" style="text-align:right;white-space:nowrap;">
-              {{if eq .SigStatus "verified"}}<span class="badge badge-pub" style="margin-right:6px;" title="Signed by {{.SigSigner}} ({{.SigFormat}} {{.SigKeyID}})">Verified</span>{{else if eq .SigStatus "unverified"}}<span class="badge badge-tag" style="margin-right:6px;" title="{{.SigReason}}">Unverified</span>{{else if eq .SigStatus "invalid"}}<span class="badge badge-warn" style="margin-right:6px;" title="{{.SigReason}}">Invalid sig</span>{{end}}
-              <a href="{{.URL}}">{{.ShortHash}}</a>
-            </td>
-          </tr>
-        {{end}}
-      </tbody>
-    </table>
-  </div>
+  </details>
 {{end}}
 
 <div class="card" style="margin-bottom:20px;">
   <h3 style="margin:0 0 14px;font-size:1.05rem;">Discussion ({{len .Comments}})</h3>
   {{range .Comments}}
     <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:12px;">
-      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;">
-        <strong>{{.Author}}</strong> &middot; {{.CreatedAt}}
+      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span><strong>{{.Author}}</strong> &middot; {{.CreatedAt}}</span>
+        {{if .FilePath}}<span class="badge badge-tag mono">{{.FilePath}}:{{.Line}}</span>{{end}}
       </div>
       <article class="markdown-body">{{.BodyHTML}}</article>
     </div>
@@ -971,6 +1138,7 @@ const gitMRDetailContentHTML = `
 </div>
 
 {{if .Files}}
+  <div class="cairn-diff-app" data-diff-url="{{.DiffDataURL}}" data-file-url="{{.DiffFileURL}}" data-comment-url="{{.CommentURL}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}" data-scope-key="mr:{{.Repo.OCIRepo}}:{{.MR.Number}}">
   <div style="margin-bottom:12px;font-size:0.88rem;color:var(--muted);">
     Showing <strong>{{len .Files}}</strong> changed file{{if ne (len .Files) 1}}s{{end}}
     (<span style="color:#16a34a;font-weight:600;">+{{.TotalAdd}}</span> /
@@ -1007,5 +1175,6 @@ const gitMRDetailContentHTML = `
       {{end}}
     </div>
   {{end}}
+  </div>
 {{end}}
 `

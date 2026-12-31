@@ -43,6 +43,11 @@ tasks:
       - mkdir -p bin
       - CGO_ENABLED=0 go build -trimpath -o ./bin/cairn .
 
+  ui:build:
+    desc: Rebuild embedded @pierre/diffs UI assets from ./web into internal/ui/static
+    dir: '{{.ROOT_DIR}}'
+    cmd: npm --prefix web run build
+
   e2e:
     desc: Run Docker-based E2E suites (pass extra flags after --, e.g. task e2e -- --only git,npm)
     dir: '{{.ROOT_DIR}}'

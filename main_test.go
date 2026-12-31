@@ -328,7 +328,7 @@ func TestBuildPackageRouterRegistersAllDefaultEcosystems(t *testing.T) {
 	}
 
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, st.ciRuns, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}
@@ -428,7 +428,7 @@ func TestCatchAllOCIUpstreamDoesNotHijackHostedPackagesGitOrUI(t *testing.T) {
 
 	// 3. UI Git repo creation wired to st.hosted must succeed without hitting the OCI upstream.
 	keyStore := auth.NewStorageKeyStore(st.userKeys, nil, 0)
-	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, nil, nil)
+	uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, nil, keyStore, st.mergeRequests, st.ciRuns, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildUIHandler: %v", err)
 	}

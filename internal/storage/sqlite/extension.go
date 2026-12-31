@@ -156,8 +156,9 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 	}
 
 	type repoRow struct {
-		id   int64
-		name string
+		id        int64
+		name      string
+		createdAt int64
 	}
 
 	queryLower := strings.ToLower(p.Query)
@@ -166,7 +167,7 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 	err := r.withConn(ctx, false, func(conn *sqlite.Conn) error {
 		var sb strings.Builder
 		args := []any{p.StartAfter}
-		sb.WriteString("SELECT id, name FROM repository WHERE name > ?")
+		sb.WriteString("SELECT id, name, created_at FROM repository WHERE name > ?")
 
 		if p.Prefix != "" {
 			sb.WriteString(" AND name >= ?")
@@ -213,7 +214,7 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 			if p.Prefix != "" && !strings.HasPrefix(name, p.Prefix) {
 				return nil
 			}
-			candidates = append(candidates, repoRow{id: s.ColumnInt64(0), name: name})
+			candidates = append(candidates, repoRow{id: s.ColumnInt64(0), name: name, createdAt: s.ColumnInt64(2)})
 			return nil
 		}, args...); err != nil {
 			return err
@@ -263,7 +264,6 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 			}, idArgs...); err != nil {
 				return err
 			}
-
 			// Batched query 2: annotations of each repository's newest tag.
 			q2 := `WITH latest AS (
 				SELECT repository_id, digest,
@@ -300,6 +300,9 @@ func (r *Registry) Catalog(ctx context.Context, params *storage.CatalogParameter
 				summary.UpdatedAt = rm.updatedAt
 				summary.ArtifactTypes = rm.artifactTypes
 				summary.Annotations = rm.annotations
+			}
+			if summary.UpdatedAt.IsZero() && cand.createdAt > 0 {
+				summary.UpdatedAt = time.Unix(0, cand.createdAt).UTC()
 			}
 			if queryLower != "" && !matchRepoQuery(summary, queryLower) {
 				continue

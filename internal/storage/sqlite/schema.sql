@@ -1,4 +1,4 @@
--- Schema version 6. Content lives in blobs/<algorithm>/<encoded digest>.
+-- Schema version 7. Content lives in blobs/<algorithm>/<encoded digest>.
 CREATE TABLE repository (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -132,8 +132,46 @@ CREATE TABLE mr_comments (
     mr_number INTEGER NOT NULL,
     author TEXT NOT NULL,
     body TEXT NOT NULL,
+    file_path TEXT NOT NULL DEFAULT '',
+    line INTEGER NOT NULL DEFAULT 0,
+    side TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     FOREIGN KEY (repo, mr_number) REFERENCES merge_requests(repo, number) ON DELETE CASCADE
 );
 CREATE INDEX mr_comments_mr ON mr_comments(repo, mr_number, created_at ASC);
-PRAGMA user_version = 6;
+CREATE TABLE ci_runs (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    ref_name TEXT NOT NULL,
+    target_branch TEXT NOT NULL DEFAULT '',
+    mr_number INTEGER NOT NULL DEFAULT 0,
+    commit_sha TEXT NOT NULL,
+    trigger_user TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    release_tag TEXT NOT NULL DEFAULT '',
+    error_msg TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    UNIQUE(repo, number)
+);
+CREATE INDEX ci_runs_repo_num ON ci_runs(repo, number DESC);
+CREATE INDEX ci_runs_commit ON ci_runs(repo, commit_sha, number DESC);
+CREATE TABLE ci_jobs (
+    run_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    run_number INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER NOT NULL DEFAULT 0,
+    logs TEXT NOT NULL DEFAULT '',
+    artifacts_json TEXT NOT NULL DEFAULT '',
+    started_at INTEGER,
+    finished_at INTEGER,
+    PRIMARY KEY (repo, run_number, name),
+    FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
+);
+PRAGMA user_version = 8;

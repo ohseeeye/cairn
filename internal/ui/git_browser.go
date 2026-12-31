@@ -66,21 +66,25 @@ type gitTreeEntry struct {
 }
 
 type gitCommitSummary struct {
-	Hash       string
-	ShortHash  string
-	Subject    string
-	Body       string
-	AuthorName string
-	AuthorMail string
-	When       string
-	URL        string
-	TreeURL    string
-	Parents    []string
-	SigStatus  string // "", "verified", "unverified", "invalid"
-	SigFormat  string // "ssh" or "gpg"
-	SigSigner  string
-	SigKeyID   string
-	SigReason  string
+	Hash        string
+	ShortHash   string
+	Subject     string
+	Body        string
+	AuthorName  string
+	AuthorMail  string
+	When        string
+	URL         string
+	TreeURL     string
+	Parents     []string
+	SigStatus   string // "", "verified", "unverified", "invalid"
+	SigFormat   string // "ssh" or "gpg"
+	SigSigner   string
+	SigKeyID    string
+	SigReason   string
+	CIStatus    string
+	CIClass     string
+	CIRunNumber int
+	CIRunURL    string
 }
 
 type gitDiffLine struct {
@@ -121,6 +125,7 @@ type gitRepoHeader struct {
 	CanDelete     bool
 	HasMRs        bool
 	OpenMRCount   int
+	HasCI         bool
 	CurrentURL    string
 	FlashMsg      string
 	FlashErr      string
@@ -177,6 +182,8 @@ type gitCommitDetailPageData struct {
 	TotalAdd    int
 	TotalDel    int
 	DiffTrimmed bool
+	DiffDataURL string
+	DiffFileURL string
 }
 
 type gitRefRow struct {
@@ -222,6 +229,8 @@ type gitComparePageData struct {
 	TotalAdd       int
 	TotalDel       int
 	DiffTrimmed    bool
+	DiffDataURL    string
+	DiffFileURL    string
 }
 
 type gitNewRepoPageData struct {
@@ -237,6 +246,7 @@ type gitSettingsPageData struct {
 	basePageData
 	Repo     gitRepoHeader
 	Branches []string
+	Settings repoSettingsData
 }
 
 func redirectWithFlash(w http.ResponseWriter, r *http.Request, target, key, val string) {
@@ -390,6 +400,12 @@ func (h *handler) handleGitBrowser(w http.ResponseWriter, r *http.Request, p aut
 		h.renderGitRefs(w, r, p, st, objStore, ociRepo, displayName, baseURL)
 	case "mrs":
 		h.handleGitMRGet(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
+	case "ci":
+		h.handleGitCIGet(w, r, p, st, ociRepo, displayName, baseURL, sub)
+	case "diff-data":
+		h.handleGitDiffData(w, r, st, objStore, ociRepo)
+	case "diff-file":
+		h.handleGitDiffFile(w, r, objStore)
 	case "compare":
 		h.renderGitCompare(w, r, p, st, objStore, ociRepo, displayName, baseURL, sub)
 	case "settings":
@@ -642,6 +658,7 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 		CanDelete:     h.opts.AllowManage && p.Can(ociRepo, auth.ActionDelete),
 		HasMRs:        h.opts.MergeRequests != nil,
 		OpenMRCount:   h.openMRCount(r, ociRepo),
+		HasCI:         h.opts.CIStore != nil || h.opts.CIManager != nil,
 		CurrentURL:    r.URL.Path,
 		FlashMsg:      r.URL.Query().Get("msg"),
 		FlashErr:      r.URL.Query().Get("err"),
@@ -859,6 +876,7 @@ func (h *handler) renderGitTree(
 	}
 
 	headSum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
+	h.attachCommitCI(r, ociRepo, header.BasePath, &headSum)
 	base := h.baseData(r, p, displayName, "catalog")
 	base.ChromaCSS = chromaThemeCSS()
 	base.HasMermaid = hasMermaid
@@ -1147,14 +1165,19 @@ func (h *handler) renderGitCommitDetail(
 
 	header := h.buildRepoHeader(r, p, st, ociRepo, displayName, baseURL, defaultRefName(st), "commits")
 	sum := h.commitSummaryFrom(r, objStore, commit, header.BasePath)
+	h.attachCommitCI(r, ociRepo, header.BasePath, &sum)
+	base := h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog")
+	base.HasDiffs = len(files) > 0
 	data := gitCommitDetailPageData{
-		basePageData: h.baseData(r, p, sum.ShortHash+" · "+displayName, "catalog"),
+		basePageData: base,
 		Repo:         header,
 		Commit:       sum,
 		Files:        files,
 		TotalAdd:     totalAdd,
 		TotalDel:     totalDel,
 		DiffTrimmed:  trimmed,
+		DiffDataURL:  header.BasePath + "/-/diff-data?commit=" + url.QueryEscape(sum.Hash),
+		DiffFileURL:  header.BasePath + "/-/diff-file",
 	}
 	renderTemplate(w, r, gitCommitDetailTmpl, data)
 }
@@ -1406,6 +1429,15 @@ func (h *handler) renderGitCompare(
 	data.TotalAdd = totalAdd
 	data.TotalDel = totalDel
 	data.DiffTrimmed = diffTrimmed
+	if len(files) > 0 {
+		mode := "three"
+		if !threeDot {
+			mode = "two"
+		}
+		data.HasDiffs = true
+		data.DiffDataURL = fmt.Sprintf("%s/-/diff-data?base=%s&head=%s&mode=%s", header.BasePath, url.QueryEscape(baseRef), url.QueryEscape(headRef), mode)
+		data.DiffFileURL = header.BasePath + "/-/diff-file"
+	}
 	renderTemplate(w, r, gitCompareTmpl, data)
 }
 
@@ -1490,6 +1522,7 @@ func (h *handler) renderGitSettings(
 		basePageData: h.baseData(r, p, "Settings · "+displayName, "catalog"),
 		Repo:         header,
 		Branches:     branches,
+		Settings:     h.buildRepoSettings(p, ociRepo, displayName, "Git repository", header.BasePath+"/-/settings", "/?type=git", true),
 	}
 	renderTemplate(w, r, gitSettingsTmpl, data)
 }
@@ -1497,6 +1530,10 @@ func (h *handler) renderGitSettings(
 func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p auth.Principal, ociRepo, displayName, actionPath string) {
 	if sub, ok := strings.CutPrefix(actionPath, "mrs/"); ok {
 		h.handleGitMRPost(w, r, p, ociRepo, displayName, sub)
+		return
+	}
+	if sub, ok := strings.CutPrefix(actionPath, "ci/"); ok {
+		h.handleGitCIPost(w, r, p, ociRepo, displayName, sub)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -1559,6 +1596,9 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		if h.opts.MergeRequests != nil {
 			_ = h.opts.MergeRequests.DeleteRepoMergeRequests(r.Context(), ociRepo)
+		}
+		if h.opts.CIStore != nil {
+			_ = h.opts.CIStore.DeleteRepoCIRuns(r.Context(), ociRepo)
 		}
 		redirectWithFlash(w, r, "/?type=git", "msg", fmt.Sprintf("Deleted Git repository %s", displayName))
 

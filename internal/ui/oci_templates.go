@@ -96,7 +96,7 @@ const ociTagsContentHTML = `
   <div class="alert">{{.FlashErr}}</div>
 {{end}}
 
-<div class="detail-header" style="margin-bottom:18px;">
+<div class="detail-header" style="margin-bottom:16px;">
   <div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
@@ -104,42 +104,11 @@ const ociTagsContentHTML = `
       {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
       {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
       {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
-      {{range .UserLabels}}
-        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
-          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
-          {{if $.CanEditLabels}}
-            <form method="POST" action="/_manage/{{$.Repo}}/labels" style="display:inline;margin:0;">
-              <input type="hidden" name="op" value="delete">
-              <input type="hidden" name="key" value="{{.Key}}">
-              <input type="hidden" name="next" value="{{$.CurrentURL}}">
-              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
-            </form>
-          {{end}}
-        </span>
-      {{end}}
+      {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
     </div>
     <h1 class="mono" style="font-size:1.45rem;">{{.Repo}}</h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    {{if .CanEditLabels}}
-      <form method="POST" action="/_manage/{{.Repo}}/labels" style="margin:0;">
-        <input type="hidden" name="op" value="toggle-public">
-        <input type="hidden" name="next" value="{{.CurrentURL}}">
-        <button type="submit" class="btn">{{if .IsPublic}}Make Private{{else}}Make Public{{end}}</button>
-      </form>
-      <details style="position:relative;">
-        <summary class="btn" style="list-style:none;">+ Label</summary>
-        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
-          <form method="POST" action="/_manage/{{.Repo}}/labels">
-            <input type="hidden" name="op" value="set">
-            <input type="hidden" name="next" value="{{.CurrentURL}}">
-            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
-            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
-            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
-          </form>
-        </div>
-      </details>
-    {{end}}
     {{if .ForgeURL}}<a class="btn" href="{{.ForgeURL}}">Open {{.EcoLabel}} View &rarr;</a>{{end}}
     {{if and .CanPush (or .Tags .InternalTags)}}
       <details style="position:relative;">
@@ -164,6 +133,11 @@ const ociTagsContentHTML = `
     {{end}}
   </div>
 </div>
+
+<nav class="git-tabbar" aria-label="OCI repository sections">
+  <a class="git-tab active" href="{{.CurrentURL}}">Tags</a>
+  {{if .ShowSettings}}<a class="git-tab" href="{{.SettingsURL}}">Settings</a>{{end}}
+</nav>
 
 {{if .PullSnippet}}
   <div class="card snippet-box" style="margin-bottom:20px;">
@@ -222,9 +196,16 @@ const ociTagsContentHTML = `
     </div>
   {{end}}
 {{else if not .InternalTags}}
+  {{if .PushSnippet}}
+    <div class="card snippet-box" style="margin-bottom:20px;">
+      <div class="snippet-label">Push Your First Image</div>
+      <pre class="code">{{.PushSnippet}}</pre>
+      <button type="button" class="copy-btn" data-copy="{{.PushSnippet}}">Copy</button>
+    </div>
+  {{end}}
   <div class="card empty" style="margin-bottom:20px;">
-    <h2>No tags remaining</h2>
-    <p>All tags have been removed from <code class="mono">{{.Repo}}</code>.</p>
+    <h2>Empty OCI repository</h2>
+    <p>No tags have been pushed to <code class="mono">{{.Repo}}</code> yet.{{if .ShowSettings}} Configure visibility and labels in <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
   </div>
 {{end}}
 

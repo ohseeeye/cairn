@@ -10,7 +10,7 @@
 //   - GET  /_oci                                    Native OCI Explorer repository index
 //   - GET  /_oci, /_oci/<repo>/tags/list, /_oci/<repo>:<tag>, /_oci/<repo>@<digest>
 //     Native OCI tag, manifest, layer & referrer inspector
-//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest,labels}
+//   - POST /_manage/<repo>/{retag,delete-tag,delete-manifest,delete-repo,labels}
 //     CSRF-protected, permission-scoped OCI management
 //   - GET  /_login, POST /_login, POST /_logout     Browser session authentication
 package ui
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/ci"
 	"github.com/ohseeeye/cairn/internal/mirror"
 	"github.com/ohseeeye/cairn/internal/packages"
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -58,6 +59,9 @@ type StatusInfo struct {
 	SSHListen           string
 	SSHExternalURL      string
 	RequireSignedPushes bool
+	CIEnabled           bool
+	CIRuntime           string
+	CIConcurrency       int
 	Ecosystems          []EcosystemStatus
 	OCIUpstreams        []UpstreamStatus
 }
@@ -72,6 +76,8 @@ type Options struct {
 	KeyStore       auth.KeyStore
 	UserKeys       *auth.StorageKeyStore
 	MergeRequests  storage.MergeRequestStore
+	CIStore        storage.CIStore
+	CIManager      *ci.Manager
 	GCRunner       *storage.GCRunner
 	MirrorRunner   *mirror.OCIRunner
 	AllowManage    bool
@@ -136,14 +142,21 @@ func (h *handler) externalBaseURL(r *http.Request) string {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Static brand icon stays accessible even on the login page.
-	if r.URL.Path == "/favicon.svg" || r.URL.Path == "/assets/logo.svg" {
+	// Static brand icon and bundled JS assets stay accessible without login redirect.
+	switch r.URL.Path {
+	case "/favicon.svg", "/assets/logo.svg":
 		if len(h.opts.LogoSVG) > 0 {
 			w.Header().Set("Content-Type", "image/svg+xml")
 			w.Header().Set("Cache-Control", "public, max-age=3600")
 			_, _ = w.Write(h.opts.LogoSVG)
 			return
 		}
+	case "/assets/cairn-diffs.js":
+		serveEmbeddedGzipJS(w, r, cairnDiffsJSGz, cairnDiffsJSETag)
+		return
+	case "/assets/cairn-diffs-worker.js":
+		serveEmbeddedGzipJS(w, r, cairnDiffsWorkerJSGz, cairnDiffsWorkerJSETag)
+		return
 	}
 
 	// Auth endpoints when auth is configured.
@@ -194,6 +207,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleCatalog(w, r, principal)
+	case r.URL.Path == "/new":
+		h.handleNewRepo(w, r, principal)
 	case r.URL.Path == "/status":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")

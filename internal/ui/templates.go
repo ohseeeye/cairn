@@ -22,6 +22,7 @@ type basePageData struct {
 	BaseURL     string
 	ChromaCSS   template.CSS
 	HasMermaid  bool
+	HasDiffs    bool
 }
 
 type loginPageData struct {
@@ -57,6 +58,8 @@ type catalogPageData struct {
 	PrevPageURL    string
 	NextPageURL    string
 	CanCreateGit   bool
+	CanCreateRepo  bool
+	NewRepoURL     string
 	FlashMsg       string
 	FlashErr       string
 }
@@ -165,24 +168,40 @@ const layoutHTML = `<!DOCTYPE html>
     }
     .topbar-inner {
       max-width: 1120px; margin: 0 auto; padding: 0 20px;
-      height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      min-height: 58px; display: flex; align-items: center; gap: 16px;
     }
     .brand {
-      display: flex; align-items: center; gap: 10px;
+      display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
       font-weight: 700; font-size: 1.08rem; color: var(--text); letter-spacing: -0.01em;
     }
     .brand:hover { text-decoration: none; }
     .brand img { width: 28px; height: 28px; }
-    .nav { display: flex; align-items: center; gap: 6px; }
+    .nav {
+      display: flex; align-items: center; gap: 4px;
+      min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+    }
+    .nav::-webkit-scrollbar { display: none; }
     .nav a {
       color: var(--muted); padding: 6px 12px; border-radius: 7px; font-size: 0.9rem; font-weight: 500;
+      white-space: nowrap; flex: 0 0 auto;
     }
     .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
     .nav a.active { color: var(--accent); background: var(--accent-soft); }
-    .auth-box { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+    .auth-box {
+      display: flex; align-items: center; gap: 8px; font-size: 0.85rem;
+      margin-left: auto; min-width: 0; flex: 0 1 auto;
+    }
     .user-pill {
       padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
       border: 1px solid var(--border); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.8rem;
+      max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    @media (max-width: 720px) {
+      .topbar-inner { padding: 10px 16px; gap: 8px 12px; flex-wrap: wrap; }
+      .nav { order: 3; flex: 1 0 100%; border-top: 1px solid var(--border); padding-top: 6px; margin-top: 2px; }
+      .nav a { padding: 5px 10px; font-size: 0.86rem; }
+      .user-pill { max-width: 170px; font-size: 0.76rem; }
+      .cd-toolbar { position: static; }
     }
     .btn {
       display: inline-flex; align-items: center; gap: 6px;
@@ -194,16 +213,24 @@ const layoutHTML = `<!DOCTYPE html>
     .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
     .btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
     main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 56px; }
+    main.wide { max-width: 1520px; }
     .card {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 20px;
     }
-    .search-bar { display: flex; gap: 10px; margin-bottom: 18px; }
+    .search-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
     .search-bar input {
-      flex: 1; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--surface); color: var(--text); font-size: 0.95rem;
+      flex: 1 1 220px; min-width: 0; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.94rem;
     }
     .search-bar input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .catalog-toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .catalog-toolbar-group {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
     .tab-pill {
       display: inline-flex; align-items: center; gap: 6px;
@@ -253,7 +280,7 @@ const layoutHTML = `<!DOCTYPE html>
     }
     .repo-list { display: flex; flex-direction: column; gap: 10px; }
     .repo-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap;
       padding: 15px 18px; background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); transition: border-color 0.12s ease;
     }
@@ -313,20 +340,77 @@ const layoutHTML = `<!DOCTYPE html>
     .readme { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 0.9rem; color: var(--text); }
 
     /* Git code browser & Markdown */
-    .git-toolbar {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      flex-wrap: wrap; margin-bottom: 18px;
+    .git-tabbar {
+      display: flex; align-items: center; gap: 2px;
+      flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+      scrollbar-width: none; border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
     }
-    .git-subnav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .git-tabbar::-webkit-scrollbar { display: none; }
+    .git-tab {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 9px 12px; margin-bottom: -1px;
+      border-bottom: 2px solid transparent;
+      color: var(--muted); font-size: 0.88rem; font-weight: 500;
+      white-space: nowrap; flex: 0 0 auto; text-decoration: none;
+    }
+    .git-tab:hover { color: var(--text); border-bottom-color: var(--border); text-decoration: none; }
+    .git-tab.active { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+    .git-code-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      flex-wrap: wrap; margin-bottom: 14px; max-width: 100%;
+    }
     .ref-select {
       padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
       background: var(--surface); color: var(--text); font-family: ui-monospace, monospace; font-size: 0.82rem;
+      max-width: 100%;
+    }
+    .clone-menu { position: relative; }
+    .clone-menu > summary { list-style: none; user-select: none; }
+    .clone-menu > summary::-webkit-details-marker { display: none; }
+    .clone-popover {
+      position: absolute; right: 0; top: calc(100% + 6px);
+      width: min(390px, calc(100vw - 40px)); z-index: 25;
+      padding: 14px; box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+    }
+    .clone-popover-label {
+      font-size: 0.74rem; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px;
     }
     .clone-pill {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 3px 4px 3px 10px; border-radius: 8px;
-      border: 1px solid var(--border); background: var(--surface); font-size: 0.8rem;
+      display: flex; align-items: center; gap: 8px;
+      padding: 4px 5px 4px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); font-size: 0.8rem;
+      max-width: 100%; min-width: 0; overflow: hidden;
     }
+    .clone-pill code {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .clone-pill .btn { flex: 0 0 auto; white-space: nowrap; }
+    .collapsible-card > summary {
+      cursor: pointer; list-style: none; border-bottom: 0; user-select: none;
+    }
+    .collapsible-card > summary::-webkit-details-marker { display: none; }
+    .collapsible-card[open] > summary { border-bottom: 1px solid var(--border); }
+    .collapsible-caret {
+      display: inline-block; width: 1em; color: var(--muted); transition: transform 0.12s ease;
+    }
+    .collapsible-card[open] .collapsible-caret { transform: rotate(90deg); }
+    .ci-checks-list {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;
+    }
+    .ci-check-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface-2);
+      color: var(--text); font-size: 0.8rem; text-decoration: none;
+    }
+    .ci-check-pill:hover { border-color: var(--accent); text-decoration: none; }
+    .ci-check-icon { font-weight: 700; font-size: 0.82rem; }
+    .ci-check-passed .ci-check-icon { color: #16a34a; }
+    .ci-check-failed .ci-check-icon { color: var(--danger); }
+    .ci-check-running .ci-check-icon, .ci-check-queued .ci-check-icon { color: var(--accent); }
+    .ci-check-skipped .ci-check-icon, .ci-check-canceled .ci-check-icon { color: var(--muted); }
     .breadcrumbs {
       display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
       margin-bottom: 12px; font-size: 0.88rem; color: var(--muted);
@@ -394,27 +478,99 @@ const layoutHTML = `<!DOCTYPE html>
       background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
       padding: 18px; margin: 14px 0; overflow-x: auto;
     }
+    /* @pierre/diffs workspace */
+    .cd-loading { color: var(--muted); font-size: 0.9rem; text-align: center; padding: 28px; }
+    .cd-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 14px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      position: sticky; top: 58px; z-index: 15;
+    }
+    .cd-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.88rem; }
+    .cd-add { color: #16a34a; font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.82rem; }
+    .cd-del { color: var(--danger); font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.82rem; }
+    .cd-viewed-count { font-size: 0.8rem; color: var(--muted); padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+    .cd-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .cd-filter {
+      padding: 5px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.82rem; width: 180px;
+    }
+    .cd-filter:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .cd-seg {
+      display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+      background: var(--surface-2);
+    }
+    .cd-seg-btn {
+      border: 0; background: transparent; color: var(--muted); padding: 5px 10px;
+      font-size: 0.8rem; font-weight: 500; cursor: pointer;
+    }
+    .cd-seg-btn.active { background: var(--surface); color: var(--text); font-weight: 600; }
+    .cd-btn { padding: 5px 10px; font-size: 0.8rem; }
+    .cd-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .cd-workspace { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 16px; align-items: start; }
+    @media (max-width: 960px) {
+      .cd-workspace { grid-template-columns: minmax(0, 1fr); }
+      .cd-sidebar { position: static !important; max-height: 240px !important; }
+    }
+    .cd-sidebar {
+      position: sticky; top: 118px; max-height: calc(100vh - 138px); overflow-y: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 6px;
+    }
+    .cd-file-list { display: flex; flex-direction: column; gap: 2px; }
+    .cd-file-row {
+      display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
+      border: 0; background: transparent; color: var(--text); padding: 6px 8px;
+      border-radius: 7px; cursor: pointer; font-size: 0.8rem; line-height: 1.3;
+    }
+    .cd-file-row:hover { background: var(--surface-2); }
+    .cd-file-row.viewed { opacity: 0.55; }
+    .cd-st {
+      flex: 0 0 auto; width: 17px; height: 17px; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.7rem; font-weight: 700;
+    }
+    .cd-st-add { background: rgba(22, 163, 74, 0.16); color: #16a34a; }
+    .cd-st-del { background: rgba(220, 38, 38, 0.16); color: var(--danger); }
+    .cd-st-mod { background: rgba(2, 132, 199, 0.16); color: var(--accent); }
+    .cd-st-ren { background: rgba(217, 119, 6, 0.16); color: var(--gold); }
+    .cd-sb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 0.76rem; }
+    .cd-sb-dir { color: var(--muted); }
+    .cd-sb-base { font-weight: 600; }
+    .cd-sb-stat { flex: 0 0 auto; display: inline-flex; gap: 4px; font-size: 0.72rem; }
+    .cd-sb-badges { flex: 0 0 auto; display: inline-flex; gap: 3px; }
+    .cd-dot-err, .cd-dot-cm {
+      min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 0.68rem; font-weight: 700; color: #fff;
+    }
+    .cd-dot-err { background: var(--danger); }
+    .cd-dot-cm { background: var(--accent); }
+    .cd-stream { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+    .cd-file-card {
+      border: 1px solid var(--border); border-radius: var(--radius);
+      overflow: hidden; background: var(--surface); scroll-margin-top: 120px;
+    }
+    .cd-file-card.is-viewed { opacity: 0.78; }
+    .cd-file-host { min-width: 0; }
   </style>
   {{if .ChromaCSS}}<style>{{.ChromaCSS}}</style>{{end}}
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div style="display:flex;align-items:center;gap:20px;">
-        <a class="brand" href="/">
-          <img src="/favicon.svg" alt="Cairn logo">
-          <span>cairn</span>
-        </a>
-        <nav class="nav">
-          <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
-          <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
-          <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
-          {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
-        </nav>
-      </div>
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="Cairn logo">
+        <span>cairn</span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{{if eq .ActiveNav "catalog"}}active{{end}}">Catalog</a>
+        <a href="/status" class="{{if eq .ActiveNav "status"}}active{{end}}">Status</a>
+        <a href="/_oci" class="{{if eq .ActiveNav "oci"}}active{{end}}">OCI Explorer</a>
+        {{if .ShowKeysNav}}<a href="/keys" class="{{if eq .ActiveNav "keys"}}active{{end}}">Keys</a>{{end}}
+      </nav>
       <div class="auth-box">
         {{if .SignedIn}}
-          <span class="user-pill">{{.Principal}}</span>
+          <span class="user-pill" title="{{.Principal}}">{{.Principal}}</span>
           {{if .CanSignOut}}
             <form method="POST" action="/_logout" style="margin:0;">
               <button type="submit" class="btn">Sign out</button>
@@ -426,7 +582,7 @@ const layoutHTML = `<!DOCTYPE html>
       </div>
     </div>
   </header>
-  <main>
+  <main{{if .HasDiffs}} class="wide"{{end}}>
     {{template "content" .}}
   </main>
   <script>
@@ -448,6 +604,9 @@ const layoutHTML = `<!DOCTYPE html>
       }
     });
   </script>
+  {{if .HasDiffs}}
+  <script type="module" src="/assets/cairn-diffs.js"></script>
+  {{end}}
   {{if .HasMermaid}}
   <script type="module">
     import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
@@ -472,43 +631,47 @@ const catalogContentHTML = `
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
   {{if ne .SelectedSort "name"}}<input type="hidden" name="sort" value="{{.SelectedSort}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, Generic, APT)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{.ClearQueryURL}}">Clear</a>{{end}}
-  {{if .CanCreateGit}}<a class="btn" href="/git/-/new">+ New Git Repo</a>{{end}}
+  {{if .CanCreateRepo}}<a class="btn" href="{{.NewRepoURL}}">+ New Repo</a>{{end}}
 </form>
 
-{{if or .HasCached .LabelFilter}}
-  <div class="tabs" style="margin-bottom:10px;">
-    {{if .HasCached}}
-      {{range .OriginTabs}}
-        <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
-          <span>{{.Label}}</span>
-          <span class="tab-count">{{.Count}}</span>
-        </a>
-      {{end}}
+{{if gt (len .Tabs) 1}}
+  <nav class="git-tabbar" aria-label="Filter by artifact type">
+    {{range .Tabs}}
+      <a class="git-tab {{if .Active}}active{{end}}" href="{{.URL}}">
+        <span>{{.Label}}</span>
+        <span class="tab-count">{{.Count}}</span>
+      </a>
     {{end}}
-    {{if .LabelFilter}}
-      <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter">label: {{.LabelFilter}} &times;</a>
-    {{end}}
-  </div>
+  </nav>
 {{end}}
 
-<div class="tabs">
-  {{range .Tabs}}
-    <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
-      <span>{{.Label}}</span>
-      <span class="tab-count">{{.Count}}</span>
-    </a>
-  {{end}}
-</div>
-
-{{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
-  <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:-8px 0 14px;">
-    <span style="font-size:0.8rem;color:var(--muted);">Sort:</span>
-    {{range .SortTabs}}
-      <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}" style="padding:4px 10px;font-size:0.8rem;">{{.Label}}</a>
-    {{end}}
+{{if or .HasCached .LabelFilter (and .SortTabs (or .Items (ne .SelectedSort "name"))) .Items}}
+  <div class="catalog-toolbar">
+    <div class="catalog-toolbar-group">
+      <span style="font-size:0.84rem;color:var(--muted);">{{.FilteredCount}} {{if eq .FilteredCount 1}}repository{{else}}repositories{{end}}</span>
+      {{if .LabelFilter}}
+        <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter" style="padding:3px 9px;font-size:0.78rem;">label: {{.LabelFilter}} &times;</a>
+      {{end}}
+    </div>
+    <div class="catalog-toolbar-group">
+      {{if .HasCached}}
+        <select class="ref-select" aria-label="Filter by origin" onchange="if(this.value)location.href=this.value">
+          {{range .OriginTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Origin: {{.Label}} ({{.Count}})</option>
+          {{end}}
+        </select>
+      {{end}}
+      {{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
+        <select class="ref-select" aria-label="Sort repositories" onchange="if(this.value)location.href=this.value">
+          {{range .SortTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Sort: {{.Label}}</option>
+          {{end}}
+        </select>
+      {{end}}
+    </div>
   </div>
 {{end}}
 
@@ -569,55 +732,30 @@ const packageDetailContentHTML = `
   <div class="alert">{{.FlashErr}}</div>
 {{end}}
 
-<div class="detail-header">
+<div class="detail-header" style="margin-bottom:16px;">
   <div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span class="badge badge-{{.Ecosystem}}">{{.EcoLabel}}</span>
       {{if .LatestVersion}}<span class="badge badge-tag">{{.LatestVersion}}</span>{{end}}
       {{if .IsPublic}}<span class="badge badge-pub">Public</span>{{end}}
+      {{if .IsMirrored}}<span class="badge badge-mirror">mirrored{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
       {{if .IsCached}}<span class="badge badge-cache">cached{{if .Upstream}} &middot; {{.Upstream}}{{end}}</span>{{end}}
-      {{range .UserLabels}}
-        <span class="badge badge-tag" style="display:inline-flex;align-items:center;gap:4px;">
-          <a href="{{.URL}}" style="color:inherit;">{{.Key}}={{.Value}}</a>
-          {{if $.CanEditLabels}}
-            <form method="POST" action="/_manage/{{$.Repo}}/labels" style="display:inline;margin:0;">
-              <input type="hidden" name="op" value="delete">
-              <input type="hidden" name="key" value="{{.Key}}">
-              <input type="hidden" name="next" value="{{$.CurrentURL}}">
-              <button type="submit" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:0.85em;" title="Remove label">&times;</button>
-            </form>
-          {{end}}
-        </span>
-      {{end}}
+      {{range .UserLabels}}<a class="badge badge-tag" href="{{.URL}}">{{.Key}}={{.Value}}</a>{{end}}
     </div>
     <h1>{{.DisplayName}}</h1>
     {{if .Description}}<p style="margin:0;color:var(--muted);">{{.Description}}</p>{{end}}
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    {{if .CanEditLabels}}
-      <form method="POST" action="/_manage/{{.Repo}}/labels" style="margin:0;">
-        <input type="hidden" name="op" value="toggle-public">
-        <input type="hidden" name="next" value="{{.CurrentURL}}">
-        <button type="submit" class="btn">{{if .IsPublic}}Make Private{{else}}Make Public{{end}}</button>
-      </form>
-      <details style="position:relative;">
-        <summary class="btn" style="list-style:none;">+ Label</summary>
-        <div class="card" style="position:absolute;right:0;top:42px;width:270px;z-index:20;box-shadow:0 12px 28px rgba(0,0,0,0.22);">
-          <form method="POST" action="/_manage/{{.Repo}}/labels">
-            <input type="hidden" name="op" value="set">
-            <input type="hidden" name="next" value="{{.CurrentURL}}">
-            <div class="field"><label>Key</label><input name="key" type="text" placeholder="project" required></div>
-            <div class="field"><label>Value</label><input name="value" type="text" placeholder="cairn" required></div>
-            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Save Label</button>
-          </form>
-        </div>
-      </details>
-    {{end}}
     {{if .GitURL}}<a class="btn" href="{{.GitURL}}">Git Repo &rarr;</a>{{end}}
-    {{if .FilesURL}}<a class="btn" href="{{.FilesURL}}">Browse Files &rarr;</a>{{end}}
-    <a class="btn" href="{{.OCIURL}}">Inspect OCI Artifact &rarr;</a>
+    <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
   </div>
 </div>
+
+<nav class="git-tabbar" aria-label="Package sections">
+  <a class="git-tab active" href="{{.CurrentURL}}">Overview</a>
+  {{if .FilesURL}}<a class="git-tab" href="{{.FilesURL}}">Files</a>{{end}}
+  {{if .ShowSettings}}<a class="git-tab" href="{{.SettingsURL}}">Settings</a>{{end}}
+</nav>
 
 {{if .Snippets}}
   <div class="grid-2">
@@ -743,6 +881,7 @@ const packageDetailContentHTML = `
   </div>
 {{end}}
 
+{{if .Versions}}
 <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
   <table>
     <thead>
@@ -777,6 +916,12 @@ const packageDetailContentHTML = `
     </tbody>
   </table>
 </div>
+{{else}}
+  <div class="card empty" style="margin-bottom:20px;">
+    <h2>No versions published yet</h2>
+    <p>Publish your first <code class="mono">{{.EcoLabel}}</code> artifact using the commands above{{if .ShowSettings}}, or configure visibility and labels in <a href="{{.SettingsURL}}">Settings</a>{{end}}.</p>
+  </div>
+{{end}}
 
 {{if .ReadmeHTML}}
   <div class="card">
@@ -807,13 +952,18 @@ const pkgFilesContentHTML = `
       <span class="badge badge-tag">{{.Version}}</span>
       {{if .Filename}}<span class="mono" style="font-size:0.82rem;color:var(--muted);">{{.Filename}}</span>{{end}}
     </div>
-    <h1>{{.DisplayName}}</h1>
+    <h1><a href="{{.PackageURL}}" style="color:var(--text);">{{.DisplayName}}</a></h1>
   </div>
   <div style="display:flex;gap:8px;align-items:center;">
-    <a class="btn" href="{{.PackageURL}}">&larr; Package Overview</a>
     <a class="btn" href="{{.OCIURL}}">Inspect OCI &rarr;</a>
   </div>
 </div>
+
+<nav class="git-tabbar" aria-label="Package sections">
+  <a class="git-tab" href="{{.PackageURL}}">Overview</a>
+  <a class="git-tab active" href="{{.FilesURL}}">Files</a>
+  {{if .ShowSettings}}<a class="git-tab" href="{{.SettingsURL}}">Settings</a>{{end}}
+</nav>
 
 <div class="breadcrumbs mono">
   {{range $i, $c := .Breadcrumbs}}
@@ -915,6 +1065,16 @@ const statusContentHTML = `
       {{end}}
       {{if .Status.RequireSignedPushes}}
         <div style="font-size:0.78rem;font-weight:400;color:var(--muted);margin-top:2px;">Signed pushes required</div>
+      {{end}}
+    </div>
+  </div>
+  <div class="kv">
+    <div class="kv-k">Compose CI Runner</div>
+    <div class="kv-v">
+      {{if .Status.CIEnabled}}
+        Enabled <span style="font-size:0.82rem;font-weight:400;color:var(--muted);">({{.Status.CIRuntime}} &middot; concurrency {{.Status.CIConcurrency}})</span>
+      {{else}}
+        Disabled
       {{end}}
     </div>
   </div>

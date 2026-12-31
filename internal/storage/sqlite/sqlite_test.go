@@ -197,8 +197,8 @@ PRAGMA user_version = 2;
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 {
-		t.Fatalf("user_version = %d; want 6", version)
+	if version != 8 {
+		t.Fatalf("user_version = %d; want 8", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
 		t.Fatalf("SetLabels on migrated DB: %v", err)
@@ -216,6 +216,11 @@ PRAGMA user_version = 2;
 		Repo: "acme/app/git", Title: "Test MR", Author: "alice", SourceBranch: "feat", TargetBranch: "main",
 	}); err != nil {
 		t.Fatalf("CreateMergeRequest on migrated DB: %v", err)
+	}
+	if _, err := r.CreateCIRun(t.Context(), storage.CIRun{
+		ID: "r1", Repo: "acme/app/git", Event: storage.CIEventPush, Ref: "refs/heads/main", RefName: "main", CommitSHA: "deadbeef", Status: storage.CIStatusQueued,
+	}, []storage.CIJob{{RunID: "r1", Repo: "acme/app/git", Name: "test", Status: storage.CIStatusQueued}}); err != nil {
+		t.Fatalf("CreateCIRun on migrated DB: %v", err)
 	}
 }
 

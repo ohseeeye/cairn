@@ -15,6 +15,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
+	"github.com/ohseeeye/oci/pkg/ociref"
 )
 
 // Options configures optional HTTP server behavior.
@@ -38,6 +39,17 @@ type Options struct {
 	// ReadyCheck, when non-nil, is invoked by GET/HEAD /readyz to verify storage
 	// readiness (for example a SQLite ping). Returning a non-nil error yields 503.
 	ReadyCheck func(context.Context) error
+
+	// DeleteBackend, when non-nil, is the underlying local registry used by
+	// DELETE /v2/<repo>/_ohseeeye/repository (for example the unwrapped hosted
+	// registry when backend is wrapped by pull-through upstream selectors).
+	// If nil, the backend passed to RunWithOptions/Serve is used directly.
+	DeleteBackend oci.Registry
+
+	// OnDeleteRepository, when non-nil, is called after a repository is
+	// removed via DELETE /v2/<repo>/_ohseeeye/repository so Cairn can clean up
+	// associated metadata (labels, merge requests, CI runs).
+	OnDeleteRepository func(ctx context.Context, repo string)
 }
 
 func ValidateTimeout(timeout time.Duration) error {
@@ -48,8 +60,18 @@ func ValidateTimeout(timeout time.Duration) error {
 }
 
 func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
-	if opts != nil && opts.Authorizer != nil {
-		backend = ociserver.WithAuthorizer(backend, opts.Authorizer)
+	deleteBackend := backend
+	var authorizer ociserver.Authorizer
+	var onDeleteRepo func(context.Context, string)
+	if opts != nil {
+		authorizer = opts.Authorizer
+		onDeleteRepo = opts.OnDeleteRepository
+		if opts.DeleteBackend != nil {
+			deleteBackend = opts.DeleteBackend
+		}
+	}
+	if authorizer != nil {
+		backend = ociserver.WithAuthorizer(backend, authorizer)
 	}
 	ociHandler, err := ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
 	if err != nil {
@@ -75,6 +97,10 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
 			if isBlockedV2StagingRequest(r) {
 				http.NotFound(w, r)
+				return
+			}
+			if repo, ok := parseOhSeeEyeDeleteRepoPath(r.URL.Path); ok {
+				serveDeleteRepository(w, r, deleteBackend, authorizer, onDeleteRepo, repo)
 				return
 			}
 			ociHandler.ServeHTTP(w, r)
@@ -105,6 +131,70 @@ func isBlockedV2StagingRequest(r *http.Request) bool {
 		return false
 	}
 	return storage.IsStagingRepo(rest)
+}
+
+func parseOhSeeEyeDeleteRepoPath(p string) (string, bool) {
+	rest, ok := strings.CutPrefix(p, "/v2/")
+	if !ok {
+		return "", false
+	}
+	repo, ok := strings.CutSuffix(rest, "/_ohseeeye/repository")
+	if !ok || repo == "" {
+		return "", false
+	}
+	return repo, true
+}
+
+func serveDeleteRepository(
+	w http.ResponseWriter,
+	r *http.Request,
+	backend oci.Registry,
+	authorizer ociserver.Authorizer,
+	onDelete func(context.Context, string),
+	repo string,
+) {
+	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", http.MethodDelete)
+		ociserver.WriteError(w, ociserver.ErrMethodNotAllowed("only DELETE is supported on _ohseeeye/repository"))
+		return
+	}
+	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
+		ociserver.WriteError(w, ociserver.ErrNameInvalid(repo))
+		return
+	}
+	if storage.IsInternalRepo(repo) || storage.IsStagingRepo(repo) {
+		ociserver.WriteError(w, ociserver.ErrDenied("repository cannot be deleted"))
+		return
+	}
+	exec := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := storage.DeleteRepository(r.Context(), backend, repo); err != nil {
+			switch {
+			case errors.Is(err, oci.ErrNameUnknown):
+				ociserver.WriteError(w, ociserver.ErrNameUnknown(repo))
+			case errors.Is(err, oci.ErrNameInvalid):
+				ociserver.WriteError(w, ociserver.ErrNameInvalid(repo))
+			case errors.Is(err, oci.ErrDenied):
+				ociserver.WriteError(w, ociserver.ErrDenied("repository cannot be deleted"))
+			case errors.Is(err, oci.ErrUnauthorized):
+				ociserver.WriteError(w, ociserver.ErrUnauthorized())
+			default:
+				slog.Error("delete repository failed", "repo", repo, "error", err)
+				ociserver.WriteError(w, ociserver.ErrServerError())
+			}
+			return
+		}
+		if onDelete != nil {
+			onDelete(r.Context(), repo)
+		}
+		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	if authorizer != nil {
+		authorizer.Authorize(w, r, repo, "", exec)
+		return
+	}
+	exec.ServeHTTP(w, r)
 }
 
 func serveHealth(w http.ResponseWriter, r *http.Request, check func(context.Context) error) {

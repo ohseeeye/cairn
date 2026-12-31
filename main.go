@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/ci"
 	"github.com/ohseeeye/cairn/internal/config"
 	gitpkg "github.com/ohseeeye/cairn/internal/git"
 	"github.com/ohseeeye/cairn/internal/mirror"
@@ -349,9 +350,86 @@ func runServe(args []string, stderr io.Writer) error {
 		}()
 	}
 
+	var ciMgr *ci.Manager
+	if cfg.CI != nil && cfg.CI.Enabled {
+		ciTimeout, err := cfg.CI.ParsedTimeout()
+		if err != nil {
+			stop()
+			bgWG.Wait()
+			return errors.Join(fmt.Errorf("ci: %w", err), st.closeBackends())
+		}
+		cairnURL := strings.TrimSpace(cfg.CI.CairnURL)
+		if cairnURL == "" {
+			cairnURL = strings.TrimSpace(rt.ExternalURL)
+		}
+		if cairnURL == "" {
+			hostPort := rt.HTTPListen
+			if strings.HasPrefix(hostPort, ":") {
+				hostPort = "127.0.0.1" + hostPort
+			} else if strings.HasPrefix(hostPort, "0.0.0.0:") {
+				hostPort = "127.0.0.1:" + strings.TrimPrefix(hostPort, "0.0.0.0:")
+			}
+			cairnURL = "http://" + hostPort
+		}
+		var ociUps []ci.OCIUpstreamRule
+		for _, u := range cfg.Upstreams {
+			ociUps = append(ociUps, ci.OCIUpstreamRule{
+				Name:  u.Name,
+				Match: append([]string(nil), u.Match...),
+			})
+		}
+		var goCfg, npmCfg, pypiCfg, cargoCfg, rubygemsCfg *config.PackageEcosystemConfig
+		if cfg.Packages != nil {
+			goCfg = cfg.Packages.Go
+			npmCfg = cfg.Packages.NPM
+			pypiCfg = cfg.Packages.PyPI
+			cargoCfg = cfg.Packages.Cargo
+			rubygemsCfg = cfg.Packages.RubyGems
+		}
+		gitStore := gitpkg.NewStore(st.hosted)
+		exec := &ci.DockerExecutor{
+			Runtime:  cfg.CI.EffectiveRuntime(),
+			GitStore: gitStore,
+			WorkRoot: cfg.CI.WorkDir,
+			Network:  cfg.CI.Network,
+			Cache: ci.CacheConfig{
+				CairnURL:       cairnURL,
+				OCIUpstreams:   ociUps,
+				EnableGo:       goCfg.IsEnabled(),
+				EnableNPM:      npmCfg.IsEnabled(),
+				EnablePyPI:     pypiCfg.IsEnabled(),
+				EnableCargo:    cargoCfg.IsEnabled(),
+				EnableRubyGems: rubygemsCfg.IsEnabled(),
+			},
+		}
+		ciMgr = ci.NewManager(ci.ManagerOptions{
+			Store:       st.ciRuns,
+			GitStore:    gitStore,
+			Executor:    exec,
+			Auth:        basicAuth,
+			Concurrency: cfg.CI.EffectiveConcurrency(),
+			Timeout:     ciTimeout,
+			Logger:      slog.Default(),
+		})
+		slog.Info("cairn compose CI enabled", "runtime", cfg.CI.EffectiveRuntime(), "concurrency", cfg.CI.EffectiveConcurrency(), "cairn_url", cairnURL)
+	}
+
 	srvOpts := &server.Options{
 		PackagesHandler: pkgRouter,
 		ReadyCheck:      st.readyCheck,
+		DeleteBackend:   st.hosted,
+		OnDeleteRepository: func(delCtx context.Context, repo string) {
+			cleanupCtx := context.WithoutCancel(delCtx)
+			if st.labels != nil {
+				_ = st.labels.DeleteRepoLabels(cleanupCtx, repo)
+			}
+			if st.mergeRequests != nil {
+				_ = st.mergeRequests.DeleteRepoMergeRequests(cleanupCtx, repo)
+			}
+			if st.ciRuns != nil {
+				_ = st.ciRuns.DeleteRepoCIRuns(cleanupCtx, repo)
+			}
+		},
 	}
 	var gitCfg *config.GitConfig
 	if cfg.Packages != nil {
@@ -369,6 +447,13 @@ func runServe(args []string, stderr io.Writer) error {
 			Logger:              slog.Default(),
 		})
 		gitStore = gitHTTP.Store()
+		if ciMgr != nil {
+			gitHTTP.Service().OnPush = func(pushCtx context.Context, ev gitpkg.PushEvent) {
+				if _, err := ciMgr.TriggerPush(pushCtx, ev.OCIRepo, ev.DisplayName, ev.Ref, ev.NewOID, ev.User); err != nil {
+					slog.Error("ci: failed to trigger pipeline on push", "repo", ev.DisplayName, "ref", ev.Ref, "error", err)
+				}
+			}
+		}
 		srvOpts.GitHandler = gitHTTP
 
 		if rt.SSHListen != "" {
@@ -415,9 +500,12 @@ func runServe(args []string, stderr io.Writer) error {
 		srvOpts.Authorizer = basicAuth
 	}
 	if rt.UIEnabled {
-		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, gcRunner, mirrorRunner)
+		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.mergeRequests, st.ciRuns, ciMgr, gcRunner, mirrorRunner)
 		if err != nil {
 			stop()
+			if ciMgr != nil {
+				ciMgr.Close()
+			}
 			bgWG.Wait()
 			return errors.Join(err, st.closeBackends())
 		}
@@ -428,12 +516,18 @@ func runServe(args []string, stderr io.Writer) error {
 		// main exits on failure. In particular, do not close the SQLite pool
 		// underneath handlers still unwinding after a forced shutdown.
 		stop()
+		if ciMgr != nil {
+			ciMgr.Close()
+		}
 		if gitStore != nil {
 			gitStore.Close()
 		}
 		return err
 	}
 	stop()
+	if ciMgr != nil {
+		ciMgr.Close()
+	}
 	bgWG.Wait()
 	if gitStore != nil {
 		gitStore.Close()
@@ -570,6 +664,7 @@ type openedStorage struct {
 	labels        *storage.CachedLabelStore
 	userKeys      storage.UserKeyStore
 	mergeRequests storage.MergeRequestStore
+	ciRuns        storage.CIStore
 	gc            storage.GarbageCollector
 	newCache      config.CacheFactory
 	readyCheck    func(context.Context) error
@@ -600,6 +695,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(raw),
 			mergeRequests: storage.NewOCIMergeRequestStore(raw),
+			ciRuns:        storage.NewOCICIStore(raw),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -647,6 +743,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
 			mergeRequests: storage.NewOCIMergeRequestStore(rawHosted),
+			ciRuns:        storage.NewOCICIStore(rawHosted),
 			newCache:      newCache,
 			readyCheck:    s3ReadyCheck,
 			closeBackends: func() error { return nil },
@@ -684,6 +781,7 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		labels:        labels,
 		userKeys:      backend,
 		mergeRequests: backend,
+		ciRuns:        backend,
 		gc:            backend,
 		newCache:      newCache,
 		readyCheck:    backend.Ping,
@@ -714,6 +812,8 @@ func buildUIHandler(
 	authenticator *auth.BasicAuthenticator,
 	userKeys *auth.StorageKeyStore,
 	mergeRequests storage.MergeRequestStore,
+	ciRuns storage.CIStore,
+	ciMgr *ci.Manager,
 	gcRunner *storage.GCRunner,
 	mirrorRunner *mirror.OCIRunner,
 ) (http.Handler, error) {
@@ -734,6 +834,8 @@ func buildUIHandler(
 		KeyStore:       userKeys,
 		UserKeys:       userKeys,
 		MergeRequests:  mergeRequests,
+		CIStore:        ciRuns,
+		CIManager:      ciMgr,
 		GCRunner:       gcRunner,
 		MirrorRunner:   mirrorRunner,
 		AllowManage:    rt.UIAllowManage,
@@ -811,6 +913,9 @@ func buildUIStatusInfo(cfg config.Config, rt runtimeSettings, authenticator *aut
 		SSHListen:           rt.SSHListen,
 		SSHExternalURL:      rt.SSHExternalURL,
 		RequireSignedPushes: gitCfg != nil && gitCfg.RequireSignedPushes,
+		CIEnabled:           cfg.CI != nil && cfg.CI.Enabled,
+		CIRuntime:           cfg.CI.EffectiveRuntime(),
+		CIConcurrency:       cfg.CI.EffectiveConcurrency(),
 		OCIUpstreams:        ociUpstreams,
 		Ecosystems: []ui.EcosystemStatus{
 			{Name: "git", DisplayName: "Git", MountPath: "/git", Enabled: gitCfg.IsEnabled()},

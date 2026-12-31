@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -13,9 +15,12 @@ import (
 	"time"
 
 	"github.com/ohseeeye/cairn/internal/auth"
+	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	cairnui "github.com/ohseeeye/cairn/internal/ui"
+	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
+	"github.com/ohseeeye/oci/pkg/ocidigest"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -561,5 +566,145 @@ func TestStagingRepoBlockedOnV2(t *testing.T) {
 		if rec.Code != http.StatusNotFound && rec.Code != http.StatusForbidden {
 			t.Errorf("auth mode %s %s = %d; want 404 or 403", tc.method, tc.target, rec.Code)
 		}
+	}
+}
+
+func TestDeleteRepositoryOCIExtension(t *testing.T) {
+	reg, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+
+	ctx := context.Background()
+	cfgBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
+	cfgDesc, err := reg.PushBlob(ctx, "acme/app", oci.Descriptor{
+		MediaType: oci.MediaTypeImageConfig,
+		Digest:    ocidigest.FromBytes(cfgBytes),
+		Size:      int64(len(cfgBytes)),
+	}, bytes.NewReader(cfgBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDesc.MediaType = oci.MediaTypeImageConfig
+	manifestBytes, err := json.Marshal(oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		Config:        &cfgDesc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.PushManifest(ctx, "acme/app", manifestBytes, oci.MediaTypeImageManifest, &oci.PushManifestParameters{
+		Tags: []string{"v1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	adminHash, err := auth.HashBcrypt("admin-pass", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerHash, err := auth.HashBcrypt("reader-pass", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Realm: "test",
+		Users: []auth.User{
+			{Username: "admin", PasswordHash: adminHash},
+			{
+				Username:     "reader",
+				PasswordHash: readerHash,
+				Permissions:  []auth.Permission{{Match: []string{"**"}, Actions: []auth.Action{auth.ActionPull}}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var deletedRepos []string
+	h, err := newHandler(reg, &Options{
+		Authorizer: authenticator,
+		OnDeleteRepository: func(_ context.Context, repo string) {
+			deletedRepos = append(deletedRepos, repo)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-DELETE returns 405 Method Not Allowed.
+	req := httptest.NewRequest(http.MethodGet, "/v2/acme/app/_ohseeeye/repository", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodDelete {
+		t.Fatalf("GET _ohseeeye/repository = %d (Allow=%q); want 405 DELETE", rec.Code, rec.Header().Get("Allow"))
+	}
+
+	// Unauthenticated DELETE returns 401 Unauthorized.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v2/acme/app/_ohseeeye/repository", nil))
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("unauth DELETE = %d; want 401 with challenge", rec.Code)
+	}
+
+	// Pull-only user DELETE returns 403 Forbidden.
+	req = httptest.NewRequest(http.MethodDelete, "/v2/acme/app/_ohseeeye/repository", nil)
+	req.SetBasicAuth("reader", "reader-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("pull-only DELETE = %d; want 403", rec.Code)
+	}
+
+	// Internal repository is denied.
+	req = httptest.NewRequest(http.MethodDelete, "/v2/cairn-internal/labels/_ohseeeye/repository", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("internal repo DELETE = %d; want 403", rec.Code)
+	}
+
+	// Invalid repository name returns 400.
+	req = httptest.NewRequest(http.MethodDelete, "/v2/BAD_REPO/_ohseeeye/repository", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid repo DELETE = %d; want 400", rec.Code)
+	}
+
+	// Missing repository returns 404 NAME_UNKNOWN.
+	req = httptest.NewRequest(http.MethodDelete, "/v2/acme/does-not-exist/_ohseeeye/repository", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NAME_UNKNOWN") {
+		t.Fatalf("missing repo DELETE = %d %s; want 404 NAME_UNKNOWN", rec.Code, rec.Body.String())
+	}
+
+	// Admin DELETE removes existing repository and triggers OnDeleteRepository.
+	req = httptest.NewRequest(http.MethodDelete, "/v2/acme/app/_ohseeeye/repository", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("admin DELETE = %d %s; want 202", rec.Code, rec.Body.String())
+	}
+	if len(deletedRepos) != 1 || deletedRepos[0] != "acme/app" {
+		t.Fatalf("OnDeleteRepository calls = %v; want [acme/app]", deletedRepos)
+	}
+
+	// Subsequent tag list returns 404.
+	req = httptest.NewRequest(http.MethodGet, "/v2/acme/app/tags/list", nil)
+	req.SetBasicAuth("admin", "admin-pass")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("tags/list after delete = %d; want 404", rec.Code)
 	}
 }
