@@ -21,6 +21,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/pypi"
 	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/oci"
 )
 
 type ecosystemMeta struct {
@@ -357,6 +358,9 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		URL:    catalogFilterURL("", selectedOrigin, q, labelFilter, selectedSort),
 	})
 	for _, eco := range allEcosystems {
+		if counts[eco.Key] == 0 && selectedType != eco.Key {
+			continue
+		}
 		tabs = append(tabs, filterTab{
 			Key:    eco.Key,
 			Label:  eco.Label,
@@ -385,6 +389,12 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		}
 	}
 
+	canCreateRepo := h.canCreateRepo(p)
+	newRepoURL := "/new"
+	if selectedType != "" && selectedType != "all" {
+		newRepoURL = "/new?type=" + url.QueryEscape(selectedType)
+	}
+
 	data := catalogPageData{
 		basePageData:   h.baseData(r, p, "Catalog", "catalog"),
 		Query:          q,
@@ -401,10 +411,27 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 		Items:          filtered,
 		TotalCount:     len(items),
 		CanCreateGit:   h.opts.AllowManage && h.opts.GitEnabled && (h.opts.Auth == nil || p.HasAnyAction(auth.ActionPush)),
+		CanCreateRepo:  canCreateRepo,
+		NewRepoURL:     newRepoURL,
 		FlashMsg:       r.URL.Query().Get("msg"),
 		FlashErr:       r.URL.Query().Get("err"),
 	}
 	renderTemplate(w, r, catalogTmpl, data)
+}
+
+func (h *handler) supportsPrecreateRepo() bool {
+	_, ok := oci.As[storage.RepositoryCreator](h.opts.Registry)
+	return ok
+}
+
+func (h *handler) canCreateRepo(p auth.Principal) bool {
+	if !h.opts.AllowManage {
+		return false
+	}
+	if h.opts.Auth != nil && !p.HasAnyAction(auth.ActionPush) {
+		return false
+	}
+	return h.opts.GitEnabled || h.supportsPrecreateRepo()
 }
 
 func catalogFilterURL(ecoType, origin, q, label, sortBy string) string {
@@ -474,7 +501,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, true)
+			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, summary.TagCount > 0)
 			detailURL := "/_oci/" + summary.Name + "/tags/list"
 			if ecoKey == "git" {
 				detailURL = "/git/" + displayName

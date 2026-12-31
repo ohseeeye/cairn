@@ -73,6 +73,7 @@ type ociTagsPageData struct {
 	EcoLabel      string
 	ForgeURL      string
 	PullSnippet   string
+	PushSnippet   string
 	Tags          []ociTagRow
 	InternalTags  []ociTagRow
 	CanPush       bool
@@ -223,7 +224,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			if storage.IsInternalRepo(summary.Name) || storage.IsStagingRepo(summary.Name) || !p.Can(summary.Name, auth.ActionPull) {
 				continue
 			}
-			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, true)
+			ecoKey, ecoLabel, displayName := classifyRepository(summary.Name, summary.ArtifactTypes, summary.Annotations, summary.TagCount > 0)
 			forgeURL := ""
 			if ecoKey == "git" {
 				forgeURL = "/git/" + displayName
@@ -407,8 +408,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		tagNames = append(tagNames, tag)
 	}
 	if len(tagNames) == 0 {
-		// Still allow viewing an empty/deleted repo if flash message is present; otherwise 404.
-		if r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
+		exists, _ := h.repoExistsInRegistry(ctx, repo)
+		if !exists && r.URL.Query().Get("msg") == "" && r.URL.Query().Get("err") == "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -444,9 +445,14 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 	}
 
 	pullSnippet := ""
-	if ecoKey == "oci" && len(userTags) > 0 {
-		host := registryHostFromBase(packages.ExternalBaseURL(r, h.opts.ExternalURL))
-		pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
+	pushSnippet := ""
+	if ecoKey == "oci" {
+		if len(userTags) > 0 {
+			host := registryHostFromBase(packages.ExternalBaseURL(r, h.opts.ExternalURL))
+			pullSnippet = fmt.Sprintf("docker pull %s/%s:%s", host, repo, userTags[0].Tag)
+		} else {
+			pushSnippet = ociPushSnippet(r, h.opts.ExternalURL, repo)
+		}
 	}
 
 	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
@@ -458,6 +464,7 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		EcoLabel:      ecoLabel,
 		ForgeURL:      forgeURL,
 		PullSnippet:   pullSnippet,
+		PushSnippet:   pushSnippet,
 		Tags:          userTags,
 		InternalTags:  internalTags,
 		CanPush:       h.opts.AllowManage && !isCached && !isMirrored && p.Can(repo, auth.ActionPush),

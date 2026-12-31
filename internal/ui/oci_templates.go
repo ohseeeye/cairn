@@ -176,9 +176,16 @@ const ociTagsContentHTML = `
     </table>
   </div>
 {{else if not .InternalTags}}
+  {{if .PushSnippet}}
+    <div class="card snippet-box" style="margin-bottom:20px;">
+      <div class="snippet-label">Push Your First Image</div>
+      <pre class="code">{{.PushSnippet}}</pre>
+      <button type="button" class="copy-btn" data-copy="{{.PushSnippet}}">Copy</button>
+    </div>
+  {{end}}
   <div class="card empty" style="margin-bottom:20px;">
-    <h2>No tags remaining</h2>
-    <p>All tags have been removed from <code class="mono">{{.Repo}}</code>.</p>
+    <h2>Empty OCI repository</h2>
+    <p>No tags have been pushed to <code class="mono">{{.Repo}}</code> yet.{{if .ShowSettings}} Configure visibility and labels in <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
   </div>
 {{end}}
 

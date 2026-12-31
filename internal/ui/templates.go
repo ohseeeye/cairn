@@ -51,6 +51,8 @@ type catalogPageData struct {
 	Items          []catalogItem
 	TotalCount     int
 	CanCreateGit   bool
+	CanCreateRepo  bool
+	NewRepoURL     string
 	FlashMsg       string
 	FlashErr       string
 }
@@ -209,12 +211,19 @@ const layoutHTML = `<!DOCTYPE html>
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 20px;
     }
-    .search-bar { display: flex; gap: 10px; margin-bottom: 18px; }
+    .search-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
     .search-bar input {
-      flex: 1; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--surface); color: var(--text); font-size: 0.95rem;
+      flex: 1 1 220px; min-width: 0; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.94rem;
     }
     .search-bar input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .catalog-toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .catalog-toolbar-group {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
     .tab-pill {
       display: inline-flex; align-items: center; gap: 6px;
@@ -264,7 +273,7 @@ const layoutHTML = `<!DOCTYPE html>
     }
     .repo-list { display: flex; flex-direction: column; gap: 10px; }
     .repo-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap;
       padding: 15px 18px; background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); transition: border-color 0.12s ease;
     }
@@ -615,43 +624,47 @@ const catalogContentHTML = `
   {{if ne .SelectedOrigin "all"}}<input type="hidden" name="origin" value="{{.SelectedOrigin}}">{{end}}
   {{if .LabelFilter}}<input type="hidden" name="label" value="{{.LabelFilter}}">{{end}}
   {{if ne .SelectedSort "name"}}<input type="hidden" name="sort" value="{{.SelectedSort}}">{{end}}
-  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages (Go, npm, PyPI, Cargo, NuGet, Composer, Maven, RubyGems, Generic, APT)..." autofocus>
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search containers, Git repos, and packages..." autofocus>
   <button type="submit" class="btn btn-primary">Search</button>
   {{if .Query}}<a class="btn" href="{{.ClearQueryURL}}">Clear</a>{{end}}
-  {{if .CanCreateGit}}<a class="btn" href="/git/-/new">+ New Git Repo</a>{{end}}
+  {{if .CanCreateRepo}}<a class="btn" href="{{.NewRepoURL}}">+ New Repo</a>{{end}}
 </form>
 
-{{if or .HasCached .LabelFilter}}
-  <div class="tabs" style="margin-bottom:10px;">
-    {{if .HasCached}}
-      {{range .OriginTabs}}
-        <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
-          <span>{{.Label}}</span>
-          <span class="tab-count">{{.Count}}</span>
-        </a>
-      {{end}}
+{{if gt (len .Tabs) 1}}
+  <nav class="git-tabbar" aria-label="Filter by artifact type">
+    {{range .Tabs}}
+      <a class="git-tab {{if .Active}}active{{end}}" href="{{.URL}}">
+        <span>{{.Label}}</span>
+        <span class="tab-count">{{.Count}}</span>
+      </a>
     {{end}}
-    {{if .LabelFilter}}
-      <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter">label: {{.LabelFilter}} &times;</a>
-    {{end}}
-  </div>
+  </nav>
 {{end}}
 
-<div class="tabs">
-  {{range .Tabs}}
-    <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}">
-      <span>{{.Label}}</span>
-      <span class="tab-count">{{.Count}}</span>
-    </a>
-  {{end}}
-</div>
-
-{{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
-  <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:-8px 0 14px;">
-    <span style="font-size:0.8rem;color:var(--muted);">Sort:</span>
-    {{range .SortTabs}}
-      <a class="tab-pill {{if .Active}}active{{end}}" href="{{.URL}}" style="padding:4px 10px;font-size:0.8rem;">{{.Label}}</a>
-    {{end}}
+{{if or .HasCached .LabelFilter (and .SortTabs (or .Items (ne .SelectedSort "name"))) .Items}}
+  <div class="catalog-toolbar">
+    <div class="catalog-toolbar-group">
+      <span style="font-size:0.84rem;color:var(--muted);">{{len .Items}} {{if eq (len .Items) 1}}repository{{else}}repositories{{end}}</span>
+      {{if .LabelFilter}}
+        <a class="tab-pill active mono" href="{{.ClearLabelURL}}" title="Clear label filter" style="padding:3px 9px;font-size:0.78rem;">label: {{.LabelFilter}} &times;</a>
+      {{end}}
+    </div>
+    <div class="catalog-toolbar-group">
+      {{if .HasCached}}
+        <select class="ref-select" aria-label="Filter by origin" onchange="if(this.value)location.href=this.value">
+          {{range .OriginTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Origin: {{.Label}} ({{.Count}})</option>
+          {{end}}
+        </select>
+      {{end}}
+      {{if and .SortTabs (or .Items (ne .SelectedSort "name"))}}
+        <select class="ref-select" aria-label="Sort repositories" onchange="if(this.value)location.href=this.value">
+          {{range .SortTabs}}
+            <option value="{{.URL}}" {{if .Active}}selected{{end}}>Sort: {{.Label}}</option>
+          {{end}}
+        </select>
+      {{end}}
+    </div>
   </div>
 {{end}}
 
@@ -851,6 +864,7 @@ const packageDetailContentHTML = `
   </div>
 {{end}}
 
+{{if .Versions}}
 <div class="card" style="margin-bottom:20px;padding:0;overflow-x:auto;">
   <table>
     <thead>
@@ -885,6 +899,12 @@ const packageDetailContentHTML = `
     </tbody>
   </table>
 </div>
+{{else}}
+  <div class="card empty" style="margin-bottom:20px;">
+    <h2>No versions published yet</h2>
+    <p>Publish your first <code class="mono">{{.EcoLabel}}</code> artifact using the commands above{{if .ShowSettings}}, or configure visibility and labels in <a href="{{.SettingsURL}}">Settings</a>{{end}}.</p>
+  </div>
+{{end}}
 
 {{if .ReadmeHTML}}
   <div class="card">

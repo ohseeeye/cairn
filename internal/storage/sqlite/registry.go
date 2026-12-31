@@ -190,6 +190,7 @@ var (
 	_ storage.MergeRequestStore = (*Registry)(nil)
 	_ storage.CIStore           = (*Registry)(nil)
 	_ storage.GarbageCollector  = (*Registry)(nil)
+	_ storage.RepositoryCreator = (*Registry)(nil)
 	_ storage.RepositoryDeleter = (*Registry)(nil)
 )
 

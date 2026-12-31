@@ -474,6 +474,13 @@ func (h *hostedRegistry) DeleteTag(ctx context.Context, repo, name string) error
 	return h.Registry.DeleteTag(ctx, repo, name)
 }
 
+func (h *hostedRegistry) CreateRepository(ctx context.Context, repo string) error {
+	if h.isWriteProtected(repo) || IsStagingRepo(repo) {
+		return oci.ErrDenied
+	}
+	return CreateRepository(ctx, h.Registry, repo)
+}
+
 func (h *hostedRegistry) DeleteRepository(ctx context.Context, repo string) error {
 	if h.isWriteProtected(repo) || IsStagingRepo(repo) {
 		return oci.ErrDenied

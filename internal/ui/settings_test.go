@@ -261,3 +261,171 @@ func pushNPMPackageForSettingsTest(ctx context.Context, reg oci.Registry, ociRep
 	})
 	return err
 }
+
+func TestCatalogOption1AndUnifiedNewRepo(t *testing.T) {
+	raw, err := sqlite.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	labels, err := storage.NewCachedLabelStore(raw, 0)
+	if err != nil {
+		t.Fatalf("NewCachedLabelStore: %v", err)
+	}
+	hosted := storage.NewHostedRegistry(raw, labels)
+
+	authenticator, err := auth.NewAuthenticator(auth.AuthenticatorOptions{
+		Realm:       "test",
+		LabelLookup: labels.LookupLabels,
+		Proxy: &auth.ProxyAuthOptions{
+			UserHeader:   "Tailscale-User-Login",
+			TrustedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			Users: []auth.ProxyUser{
+				{Username: "alice@example.com"},
+				{
+					Username: "bob@example.com",
+					Permissions: []auth.Permission{
+						{Match: []string{"**"}, Actions: []auth.Action{auth.ActionPull}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	h, err := ui.New(ui.Options{
+		Registry:    hosted,
+		Catalog:     raw,
+		Manifests:   raw,
+		Labels:      labels,
+		Auth:        authenticator,
+		AllowManage: true,
+		GitEnabled:  true,
+		ExternalURL: "https://cairn.example.com",
+	})
+	if err != nil {
+		t.Fatalf("ui.New: %v", err)
+	}
+
+	asUser := func(user string, req *http.Request) *http.Request {
+		req.RemoteAddr = "127.0.0.1:4242"
+		req.Header.Set("Tailscale-User-Login", user)
+		return req
+	}
+	get := func(user, target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, asUser(user, httptest.NewRequest(http.MethodGet, "https://cairn.example.com"+target, nil)))
+		return rec
+	}
+	post := func(user, target string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cairn.example.com"+target, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, asUser(user, req))
+		return rec
+	}
+
+	// Pull-only user cannot access /new.
+	if rec := get("bob@example.com", "/new"); rec.Code != http.StatusForbidden {
+		t.Fatalf("bob GET /new = %d; want 403", rec.Code)
+	}
+
+	// Admin GET /new renders type selector and initial labels input.
+	rec := get("alice@example.com", "/new")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice GET /new = %d; want 200", rec.Code)
+	}
+	for _, want := range []string{"Create Repository", "Git Repository", "OCI Container / Artifact", "npm Package", `name="labels"`} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("GET /new missing %q", want)
+		}
+	}
+
+	// Invalid label rejects creation cleanly.
+	rec = post("alice@example.com", "/new", url.Values{
+		"type":   {"oci"},
+		"name":   {"team/bad"},
+		"labels": {"origin=cached"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("reserved label POST /new = %d; want 400", rec.Code)
+	}
+
+	// Create pre-configured OCI repo with visibility=public and custom labels.
+	rec = post("alice@example.com", "/new", url.Values{
+		"type":       {"oci"},
+		"name":       {"team/service"},
+		"visibility": {"public"},
+		"labels":     {"project=cairn, env=prod"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/_oci/team/service/tags/list") {
+		t.Fatalf("POST /new (oci) = %d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+
+	// Duplicate returns 409 Conflict.
+	rec = post("alice@example.com", "/new", url.Values{"type": {"oci"}, "name": {"team/service"}})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate POST /new (oci) = %d; want 409", rec.Code)
+	}
+
+	// Empty OCI repo renders cleanly with push snippet, labels, Public badge, and Settings tab.
+	rec = get("alice@example.com", "/_oci/team/service/tags/list")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET empty OCI repo = %d; want 200", rec.Code)
+	}
+	for _, want := range []string{"Empty OCI repository", "docker push", "Public", "project=cairn", "env=prod", "/_oci/team/service/-/settings"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("empty OCI page missing %q", want)
+		}
+	}
+
+	// Create pre-configured scoped npm package with label.
+	rec = post("alice@example.com", "/new", url.Values{
+		"type":   {"npm"},
+		"name":   {"@acme/ui"},
+		"labels": {"project=web"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/packages/npm/acme/ui/npm") {
+		t.Fatalf("POST /new (npm) = %d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+	rec = get("alice@example.com", "/packages/npm/acme/ui/npm")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET empty npm package = %d; want 200", rec.Code)
+	}
+	for _, want := range []string{"@acme/ui", "No versions published yet", "npm publish", "project=web", "/packages/npm/acme/ui/npm/-/settings"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("empty npm package page missing %q", want)
+		}
+	}
+
+	// Create Git repo via /new with initial label.
+	rec = post("alice@example.com", "/new", url.Values{
+		"type":           {"git"},
+		"name":           {"team/app"},
+		"default_branch": {"main"},
+		"labels":         {"project=cairn"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/git/team/app") {
+		t.Fatalf("POST /new (git) = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Catalog Option 1: shows only populated ecosystems (All, OCI, Git, npm) in .git-tabbar and hides 0-count ones (Cargo, Maven, etc.).
+	rec = get("alice@example.com", "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d; want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"git-tabbar", "team/service", "@acme/ui", "team/app", `href="/new"`, "Sort: Name"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("catalog missing %q", want)
+		}
+	}
+	for _, absent := range []string{"?type=cargo", "?type=maven", "?type=composer", "?type=rubygems"} {
+		if strings.Contains(body, absent) {
+			t.Errorf("catalog should hide 0-count ecosystem tab %q", absent)
+		}
+	}
+}

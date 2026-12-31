@@ -31,6 +31,36 @@ type EmptyRepoPruner interface {
 	PruneEmptyRepository(ctx context.Context, repo string) error
 }
 
+// ErrRepoExists is returned by [RepositoryCreator.CreateRepository] when a
+// repository already exists in storage.
+var ErrRepoExists = errors.New("repository already exists")
+
+// RepositoryCreator is optionally implemented by storage backends (such as
+// SQLite) that can pre-create an empty repository record before any manifests
+// or tags are pushed (for example to configure visibility or access-control
+// labels up front).
+type RepositoryCreator interface {
+	CreateRepository(ctx context.Context, repo string) error
+}
+
+// CreateRepository pre-creates an empty repository record in reg when supported.
+func CreateRepository(ctx context.Context, reg oci.Registry, repo string) error {
+	if reg == nil {
+		return oci.ErrUnsupported
+	}
+	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
+		return oci.ErrNameInvalid
+	}
+	if IsInternalRepo(repo) || IsStagingRepo(repo) {
+		return oci.ErrDenied
+	}
+	c, ok := oci.As[RepositoryCreator](reg)
+	if !ok {
+		return oci.ErrUnsupported
+	}
+	return c.CreateRepository(ctx, repo)
+}
+
 // RepositoryDeleter is optionally implemented by storage backends (such as
 // SQLite) that support atomic removal of an entire OCI repository, including
 // all of its tags, manifests, and repository-scoped blob links. Shared

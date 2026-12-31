@@ -44,6 +44,7 @@ type scopedRegistry struct {
 
 var (
 	_ oci.Registry              = (*scopedRegistry)(nil)
+	_ storage.RepositoryCreator = (*scopedRegistry)(nil)
 	_ storage.RepositoryDeleter = (*scopedRegistry)(nil)
 )
 
@@ -218,6 +219,13 @@ func (s *scopedRegistry) DeleteTag(ctx context.Context, repo, tag string) error 
 		return err
 	}
 	return s.Registry.DeleteTag(ctx, repo, tag)
+}
+
+func (s *scopedRegistry) CreateRepository(ctx context.Context, repo string) error {
+	if err := s.check(ctx, repo, ActionPush); err != nil {
+		return err
+	}
+	return storage.CreateRepository(ctx, s.Registry, repo)
 }
 
 func (s *scopedRegistry) DeleteRepository(ctx context.Context, repo string) error {

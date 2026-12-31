@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 	"zombiezen.com/go/sqlite"
@@ -154,4 +156,30 @@ func (r *Registry) DeleteRepository(ctx context.Context, repo string) error {
 		_ = os.Remove(filepath.Join(r.dir, "uploads", sess))
 	}
 	return nil
+}
+
+// CreateRepository pre-creates an empty repository record and stamps it with
+// origin=hosted so garbage collection preserves it until explicitly deleted or
+// populated. Returns [storage.ErrRepoExists] if repo already exists.
+func (r *Registry) CreateRepository(ctx context.Context, repo string) error {
+	if !ociref.IsValidRepository(repo) || len(repo) > 255 {
+		return oci.ErrNameInvalid
+	}
+	now := time.Now().UnixNano()
+	return r.withConn(ctx, true, func(conn *sqlite.Conn) error {
+		existing, err := integer(conn, "SELECT id FROM repository WHERE name=?", repo)
+		if err != nil {
+			return err
+		}
+		if existing != 0 {
+			return storage.ErrRepoExists
+		}
+		if err := execute(conn, "INSERT INTO repository(name,created_at) VALUES (?,?)", repo, now); err != nil {
+			return err
+		}
+		return execute(conn, `INSERT INTO repo_labels (repo, label_key, label_value, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(repo, label_key) DO UPDATE SET label_value = excluded.label_value, updated_at = excluded.updated_at`,
+			repo, storage.LabelOrigin, storage.OriginHosted, now)
+	})
 }

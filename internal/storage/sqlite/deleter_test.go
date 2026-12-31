@@ -92,3 +92,56 @@ func TestDeleteRepositoryAndGC(t *testing.T) {
 		t.Fatal("expected shared and repo/b blobs to survive GC")
 	}
 }
+
+func TestCreateRepositorySurvivesGC(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := New(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	ctx := context.Background()
+
+	if err := storage.CreateRepository(ctx, reg, "acme/precreated"); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	if err := storage.CreateRepository(ctx, reg, "acme/precreated"); !errors.Is(err, storage.ErrRepoExists) {
+		t.Fatalf("duplicate CreateRepository = %v; want ErrRepoExists", err)
+	}
+	if err := reg.SetLabels(ctx, "acme/precreated", map[string]string{
+		storage.LabelVisibility: "public",
+		"project":               "cairn",
+	}); err != nil {
+		t.Fatalf("SetLabels: %v", err)
+	}
+
+	// GC with GracePeriod=0 must preserve explicitly pre-created empty repositories.
+	stats, err := reg.GC(ctx, storage.GCOptions{GracePeriod: 0})
+	if err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if stats.ReposDeleted != 0 {
+		t.Fatalf("GC deleted pre-created repo: %+v", stats)
+	}
+
+	found := false
+	for sum, err := range reg.Catalog(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Name == "acme/precreated" {
+			found = true
+			if sum.UpdatedAt.IsZero() {
+				t.Errorf("expected non-zero UpdatedAt on pre-created repo")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("pre-created repo missing from Catalog after GC")
+	}
+
+	// Explicit DeleteRepository removes it completely.
+	if err := storage.DeleteRepository(ctx, reg, "acme/precreated"); err != nil {
+		t.Fatalf("DeleteRepository: %v", err)
+	}
+}

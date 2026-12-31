@@ -151,6 +151,12 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 			detail, err = h.loadCachedPackageDetail(r.Context(), eco, repo, baseURL)
 		}
 	}
+	if err != nil && (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) {
+		if exists, checkErr := h.repoExistsInRegistry(r.Context(), repo); checkErr == nil && exists {
+			detail = h.loadEmptyPackageDetail(eco, repo, baseURL)
+			err = nil
+		}
+	}
 	if err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
 			http.NotFound(w, r)

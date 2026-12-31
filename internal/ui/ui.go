@@ -207,6 +207,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleCatalog(w, r, principal)
+	case r.URL.Path == "/new":
+		h.handleNewRepo(w, r, principal)
 	case r.URL.Path == "/status":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
