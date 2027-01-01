@@ -36,6 +36,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/packages/rubygems"
 	"github.com/ohseeeye/cairn/internal/server"
 	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/cairn/internal/storage/postgres"
 	"github.com/ohseeeye/cairn/internal/storage/sqlite"
 	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
@@ -70,6 +71,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return runVersion(args[1:], stdout, stderr)
 		case "backup":
 			return runBackup(args[1:], stdout, stderr)
+		case "migrate":
+			return runMigrate(args[1:], stdout, stderr)
 		case "serve":
 			return runServe(args[1:], stderr)
 		}
@@ -101,6 +104,8 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 			storage = "memory"
 		case cfg.Storage.S3 != nil:
 			storage = "s3"
+		case cfg.Storage.Postgres != nil:
+			storage = "postgres"
 		}
 	}
 	listener := "http"
@@ -135,7 +140,7 @@ func runBackup(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if cfg.Storage != nil && (cfg.Storage.Memory != nil || cfg.Storage.S3 != nil) {
+		if cfg.Storage != nil && (cfg.Storage.Memory != nil || cfg.Storage.S3 != nil || cfg.Storage.Postgres != nil) {
 			return errors.New("backup only supports the sqlite storage backend")
 		}
 		if !visited["data"] && cfg.Storage != nil && cfg.Storage.SQLite != nil && cfg.Storage.SQLite.Dir != "" {
@@ -151,6 +156,59 @@ func runBackup(args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
+func runMigrate(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configFile := fs.String("config", "", "YAML configuration file with storage.postgres configured (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if *configFile == "" {
+		return errors.New("migrate requires -config <file>")
+	}
+	cfg, err := config.Load(*configFile)
+	if err != nil {
+		return err
+	}
+	if cfg.Storage == nil || cfg.Storage.Postgres == nil {
+		return errors.New("migrate requires storage.postgres configuration in -config YAML")
+	}
+	resolved, err := cfg.Storage.Postgres.Resolve(os.Getenv)
+	if err != nil {
+		return err
+	}
+	bucket, err := resolved.Blobs.OpenBucket()
+	if err != nil {
+		return err
+	}
+	autoMigrate := false
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	backend, err := postgres.New(ctx, resolved.DSN, bucket, &postgres.Options{
+		Prefix:          resolved.Blobs.Prefix,
+		PartSize:        resolved.Blobs.PartSize,
+		Concurrency:     resolved.Blobs.Concurrency,
+		RedirectTTL:     resolved.Blobs.RedirectTTL,
+		MaxConns:        resolved.MaxConns,
+		MinConns:        resolved.MinConns,
+		MaxConnLifetime: resolved.MaxConnLifetime,
+		MaxConnIdleTime: resolved.MaxConnIdleTime,
+		AutoMigrate:     &autoMigrate,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = backend.Close() }()
+	if err := backend.Migrate(ctx); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, "postgres schema migrations complete")
+	return err
+}
+
 type serveFlags struct {
 	configFile      string
 	storage         string
@@ -163,10 +221,11 @@ type serveFlags struct {
 }
 
 type runtimeSettings struct {
-	Storage             string // "sqlite", "memory", or "s3"
+	Storage             string // "sqlite", "memory", "s3", or "postgres"
 	DataDir             string
 	SQLitePoolSize      int
 	S3                  *config.ResolvedS3Config
+	Postgres            *config.ResolvedPostgresConfig
 	ShutdownTimeout     time.Duration
 	ExternalURL         string
 	UIEnabled           bool
@@ -187,7 +246,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, map[string]bo
 	fs.SetOutput(stderr)
 	var f serveFlags
 	fs.StringVar(&f.configFile, "config", "", "optional YAML configuration file")
-	fs.StringVar(&f.storage, "storage", "sqlite", "storage backend: sqlite, memory, or s3")
+	fs.StringVar(&f.storage, "storage", "sqlite", "storage backend: sqlite, memory, s3, or postgres")
 	fs.StringVar(&f.dataDir, "data", config.DefaultDataDir, "SQLite metadata and blob storage directory")
 	fs.StringVar(&f.listen, "listen", config.DefaultHTTPListen, "listen address (host:port)")
 	fs.StringVar(&f.sshListen, "ssh-listen", "", "optional Git SSH listen address (host:port, e.g. :2222)")
@@ -220,6 +279,8 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 			rt.Storage = "memory"
 		case cfg.Storage.S3 != nil:
 			rt.Storage = "s3"
+		case cfg.Storage.Postgres != nil:
+			rt.Storage = "postgres"
 		case cfg.Storage.SQLite != nil:
 			if cfg.Storage.SQLite.Dir != "" {
 				rt.DataDir = cfg.Storage.SQLite.Dir
@@ -229,10 +290,10 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 	}
 	if visited["storage"] {
 		switch flags.storage {
-		case "sqlite", "memory", "s3":
+		case "sqlite", "memory", "s3", "postgres":
 			rt.Storage = flags.storage
 		default:
-			return runtimeSettings{}, fmt.Errorf("unsupported -storage %q (want sqlite, memory, or s3)", flags.storage)
+			return runtimeSettings{}, fmt.Errorf("unsupported -storage %q (want sqlite, memory, s3, or postgres)", flags.storage)
 		}
 	}
 	if visited["data"] {
@@ -250,6 +311,16 @@ func resolveRuntimeSettings(flags serveFlags, visited map[string]bool, cfg confi
 			return runtimeSettings{}, err
 		}
 		rt.S3 = resolvedS3
+	}
+	if rt.Storage == "postgres" {
+		if cfg.Storage == nil || cfg.Storage.Postgres == nil {
+			return runtimeSettings{}, errors.New("storage postgres requires storage.postgres configuration in -config YAML")
+		}
+		resolvedPG, err := cfg.Storage.Postgres.Resolve(getenv)
+		if err != nil {
+			return runtimeSettings{}, err
+		}
+		rt.Postgres = resolvedPG
 	}
 
 	if cfg.Server != nil {
@@ -351,7 +422,7 @@ func runServe(args []string, stderr io.Writer) error {
 		resolveSSHUser = basicAuth.PrincipalForUser
 	}
 	keyCacheTTL := time.Duration(0)
-	if rt.Storage == "s3" {
+	if rt.Storage == "s3" || rt.Storage == "postgres" {
 		keyCacheTTL = 5 * time.Second
 	}
 	userKeyStore := auth.NewStorageKeyStore(st.userKeys, resolveSSHUser, keyCacheTTL)
@@ -755,8 +826,8 @@ func resolveAPTSigner(aptCfg *config.APTConfig, rt runtimeSettings) (*apt.Signer
 	if rt.Storage == "sqlite" && rt.DataDir != "" {
 		return apt.LoadOrCreateSigner(filepath.Join(rt.DataDir, "apt-signing-key.asc"))
 	}
-	if rt.Storage == "s3" {
-		slog.Warn("packages.apt.signing_key_file is unset with S3 storage; generating ephemeral per-instance APT signing key")
+	if rt.Storage == "s3" || rt.Storage == "postgres" {
+		slog.Warn("packages.apt.signing_key_file is unset with stateless storage; generating ephemeral per-instance APT signing key", "storage", rt.Storage)
 	}
 	signer, _, err := apt.GenerateSigner("", "")
 	return signer, err
@@ -769,8 +840,8 @@ func resolveSSHHostKey(rt runtimeSettings) (ssh.Signer, error) {
 	if rt.Storage == "sqlite" && rt.DataDir != "" {
 		return gitpkg.LoadOrCreateHostKey(filepath.Join(rt.DataDir, "ssh_host_ed25519_key"))
 	}
-	if rt.Storage == "s3" {
-		slog.Warn("server.ssh.host_key_file is unset with S3 storage; generating ephemeral per-instance SSH host key")
+	if rt.Storage == "s3" || rt.Storage == "postgres" {
+		slog.Warn("server.ssh.host_key_file is unset with stateless storage; generating ephemeral per-instance SSH host key", "storage", rt.Storage)
 	}
 	signer, _, err := gitpkg.GenerateHostKey()
 	return signer, err
@@ -873,6 +944,58 @@ func openRegistryWithNamespace(rt runtimeSettings, cfg config.Config, requireNam
 			readyCheck:    s3ReadyCheck,
 			closeBackends: func() error { return nil },
 		}, nil
+
+	case "postgres":
+		bucket, err := rt.Postgres.Blobs.OpenBucket()
+		if err != nil {
+			return openedStorage{}, err
+		}
+		autoMigrate := rt.Postgres.AutoMigrate
+		openCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		backend, err := postgres.New(openCtx, rt.Postgres.DSN, bucket, &postgres.Options{
+			Prefix:          rt.Postgres.Blobs.Prefix,
+			PartSize:        rt.Postgres.Blobs.PartSize,
+			Concurrency:     rt.Postgres.Blobs.Concurrency,
+			RedirectTTL:     rt.Postgres.Blobs.RedirectTTL,
+			MaxConns:        rt.Postgres.MaxConns,
+			MinConns:        rt.Postgres.MinConns,
+			MaxConnLifetime: rt.Postgres.MaxConnLifetime,
+			MaxConnIdleTime: rt.Postgres.MaxConnIdleTime,
+			AutoMigrate:     &autoMigrate,
+		})
+		if err != nil {
+			return openedStorage{}, fmt.Errorf("storage.postgres: %w", err)
+		}
+		labels, err := storage.NewCachedLabelStore(backend, 5*time.Second)
+		if err != nil {
+			return openedStorage{}, errors.Join(err, backend.Close())
+		}
+		hosted := storage.NewNamespaceRegistry(storage.NewHostedRegistry(backend, labels), requireNamespace)
+		sparse := backend.SparseView()
+		newCache := func(namespace string) (oci.Registry, error) {
+			name, id := storage.ParseUpstreamCacheNamespace(namespace)
+			return storage.NewNamespaceRegistry(storage.NewCacheRegistry(sparse, labels, name, id), requireNamespace), nil
+		}
+		registry, err := cfg.Wrap(hosted, newCache)
+		if err != nil {
+			return openedStorage{}, errors.Join(err, backend.Close())
+		}
+		return openedStorage{
+			registry:      registry,
+			hosted:        hosted,
+			localRaw:      backend,
+			catalog:       storage.NewNamespaceCatalogSearch(backend, requireNamespace),
+			manifests:     storage.NewNamespaceManifestSearch(backend, requireNamespace),
+			labels:        labels,
+			userKeys:      backend,
+			pullRequests:  storage.NewNamespacePullRequestStore(backend, requireNamespace),
+			ciRuns:        storage.NewNamespaceCIStore(backend, requireNamespace),
+			gc:            backend,
+			newCache:      newCache,
+			readyCheck:    backend.Ping,
+			closeBackends: backend.Close,
+		}, nil
 	}
 
 	var sqliteOpts *sqlite.Options
@@ -921,8 +1044,8 @@ func resolveUISessionSecret(rt runtimeSettings) ([]byte, error) {
 	if rt.Storage == "sqlite" && rt.DataDir != "" {
 		return ui.LoadOrCreateSessionSecret(filepath.Join(rt.DataDir, "ui_session.key"))
 	}
-	if rt.Storage == "s3" {
-		slog.Warn("ui.session_secret_file is unset with S3 storage; generating ephemeral per-instance UI session secret")
+	if rt.Storage == "s3" || rt.Storage == "postgres" {
+		slog.Warn("ui.session_secret_file is unset with stateless storage; generating ephemeral per-instance UI session secret", "storage", rt.Storage)
 	}
 	return nil, nil
 }

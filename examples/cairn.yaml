@@ -2,12 +2,12 @@
 # on 127.0.0.1:5000.
 version: 1
 
-# Storage backend: configure at most one of sqlite, memory, or s3
-# (default: sqlite in ./data). See examples/s3.yaml for full S3 options.
+# Storage backend: configure at most one of sqlite, memory, s3, or postgres
+# (default: sqlite in ./data). See examples/s3.yaml and examples/postgres.yaml.
 storage:
   sqlite:
     dir: /data
-  # Optional background garbage collection (enabled by default on SQLite).
+  # Optional background garbage collection (enabled by default on SQLite & Postgres).
   # Reclaims unreachable/superseded manifests, unreferenced blobs, and stale uploads.
   gc:
     enabled: true
@@ -17,6 +17,14 @@ storage:
   # s3:
   #   bucket: my-cairn-registry
   #   region: us-east-1
+  # postgres:
+  #   dsn_env: DATABASE_URL
+  #   auto_migrate: true
+  #   blobs:
+  #     bucket: my-cairn-blobs
+  #     redirect_ttl: 5m
+  #     auth:
+  #       gcs: {}
 
 # Network listener (default: HTTP on 127.0.0.1:5000).
 # Put a reverse proxy (for example Caddy) in front for TLS or private tailnet exposure.

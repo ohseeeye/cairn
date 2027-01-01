@@ -102,6 +102,7 @@ func TestResolveRuntimeSettingsYAMLAndCLIOverrides(t *testing.T) {
 func TestResolveRuntimeSettingsValidationErrors(t *testing.T) {
 	cases := [][]string{
 		{"-storage", "s3"},
+		{"-storage", "postgres"},
 		{"-storage", "bogus"},
 		{"-data", ""},
 		{"-listen", "5000"},
@@ -245,6 +246,27 @@ storage:
 	}
 	if !strings.Contains(stdout.String(), "storage=s3, server=http, auth=none") {
 		t.Fatalf("unexpected validate s3 output: %q", stdout.String())
+	}
+
+	pgPath := filepath.Join(dir, "postgres.yaml")
+	if err := os.WriteFile(pgPath, []byte(`version: 1
+storage:
+  postgres:
+    dsn_env: DATABASE_URL
+    blobs:
+      bucket: cairn-blobs
+      redirect_ttl: 5m
+      auth:
+        gcs: {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := run([]string{"validate", "-config", pgPath}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("validate postgres failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "storage=postgres, server=http, auth=none") {
+		t.Fatalf("unexpected validate postgres output: %q", stdout.String())
 	}
 
 	invalidPath := filepath.Join(dir, "invalid.yaml")
