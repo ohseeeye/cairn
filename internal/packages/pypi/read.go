@@ -301,7 +301,7 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, projNam
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// 1. Check local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)

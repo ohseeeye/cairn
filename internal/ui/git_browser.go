@@ -478,7 +478,7 @@ func (h *handler) buildRepoHeader(r *http.Request, p auth.Principal, st *gitpkg.
 			releasesURL = "/packages/generic/" + genRepo
 		}
 	}
-	_, _, isPublic, userLabels := h.extractLabelMeta(ociRepo)
+	_, _, isPublic, userLabels := h.extractLabelMeta(ctx, ociRepo)
 	return gitRepoHeader{
 		DisplayName:   displayName,
 		OCIRepo:       ociRepo,

@@ -97,7 +97,7 @@ func (h *handler) keyOwnerForPrincipal(p auth.Principal) (owner string, openMode
 	if h.opts.Auth == nil {
 		return "", true
 	}
-	return p.Username, false
+	return p.KeyOwner(), false
 }
 
 func (h *handler) renderProfilePage(w http.ResponseWriter, r *http.Request, p auth.Principal) {

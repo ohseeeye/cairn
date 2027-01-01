@@ -211,6 +211,17 @@ func (m *sessionManager) resolvePrincipal(r *http.Request, a *auth.BasicAuthenti
 	if a == nil {
 		return auth.Principal{FullAccess: true}, true
 	}
+	// When multi-tenant gateway auth is active, always authenticate via the
+	// gateway JWT so tenant boundaries are enforced per-request and never
+	// bypassed by a stale browser session cookie.
+	if a.HasGateway() {
+		if p, ok := a.AuthenticateRequest(r); ok {
+			return p, true
+		}
+		if a.RequiresNamespace() {
+			return auth.Principal{}, false
+		}
+	}
 	// 1. Check signed browser session cookie first.
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		if payload, ok := m.verify(c.Value); ok {

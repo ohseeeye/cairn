@@ -12,7 +12,7 @@ import (
 )
 
 func (h *handler) handleUpstreamList(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc string) {
-	key := u.Name + "\x00list\x00" + modPath
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00list\x00"+modPath)
 	body, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		return packages.FetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@v/list", u.URL, modEsc), maxModBytes, "")
 	})
@@ -24,7 +24,7 @@ func (h *handler) handleUpstreamList(w http.ResponseWriter, r *http.Request, u *
 }
 
 func (h *handler) handleUpstreamLatest(w http.ResponseWriter, r *http.Request, u *packages.Upstream, modPath, modEsc string) {
-	key := u.Name + "\x00latest\x00" + modPath
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00latest\x00"+modPath)
 	body, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		raw, err := packages.FetchUpstreamBytes(ctx, u, fmt.Sprintf("%s/%s/@latest", u.URL, modEsc), maxModBytes, "")
 		if err != nil {
@@ -56,7 +56,7 @@ func (h *handler) handleUpstreamVersionAsset(w http.ResponseWriter, r *http.Requ
 	}
 
 	// 2. Cache miss: singleflight-fill the immutable version (.info, .mod, .zip) into u.Cache.
-	key := u.Name + "\x00" + modPath + "\x00" + version
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00"+modPath+"\x00"+version)
 	_, err = h.fillFlight.Do(r.Context(), key, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, h.fillVersionFromUpstream(ctx, u, modPath, modEsc, version, verEsc, repo)
 	})

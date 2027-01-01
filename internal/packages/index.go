@@ -345,7 +345,7 @@ func ListRepos(ctx context.Context, deps Deps, principal auth.Principal, moduleN
 			if !principal.Can(s.Name, auth.ActionPull) {
 				continue
 			}
-			if excludeCached && deps.Labels != nil && deps.Labels.IsCached(s.Name) {
+			if excludeCached && deps.Labels != nil && deps.Labels.IsCachedContext(ctx, s.Name) {
 				continue
 			}
 			seen[s.Name] = struct{}{}
@@ -361,7 +361,7 @@ func ListRepos(ctx context.Context, deps Deps, principal auth.Principal, moduleN
 			if !principal.Can(name, auth.ActionPull) {
 				continue
 			}
-			if excludeCached && deps.Labels != nil && deps.Labels.IsCached(name) {
+			if excludeCached && deps.Labels != nil && deps.Labels.IsCachedContext(ctx, name) {
 				continue
 			}
 			seen[name] = struct{}{}

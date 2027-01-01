@@ -36,15 +36,25 @@ var (
 )
 
 // UserKey represents a single user-owned SSH or OpenPGP public key stored in
-// Cairn's forge storage.
+// Cairn's forge storage, scoped by (Namespace, UserID).
 type UserKey struct {
 	ID          string    `json:"id"`
+	Namespace   string    `json:"namespace,omitempty"`
+	UserID      string    `json:"user_id,omitempty"`
 	Username    string    `json:"username"`
 	Kind        string    `json:"kind"`        // "ssh" or "gpg"
 	Name        string    `json:"name"`        // human label, e.g. "Framework laptop"
 	Fingerprint string    `json:"fingerprint"` // SSH SHA256:... or GPG primary key fingerprint hex
 	PublicKey   string    `json:"public_key"`  // normalized OpenSSH line or ASCII-armored PGP block
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// EffectiveOwner returns the stable owner identifier (UserID if set, else Username).
+func (k UserKey) EffectiveOwner() string {
+	if k.UserID != "" {
+		return k.UserID
+	}
+	return k.Username
 }
 
 // UserKeyStore persists user SSH and OpenPGP public keys outside static YAML
@@ -81,8 +91,13 @@ func NewOCIUserKeyStore(reg oci.Registry) *OCIUserKeyStore {
 	return &OCIUserKeyStore{reg: reg}
 }
 
+func (s *OCIUserKeyStore) repoForContext(ctx context.Context) string {
+	return ScopeRepo(NamespaceFromContext(ctx), ociUserKeysRepo)
+}
+
 func (s *OCIUserKeyStore) load(ctx context.Context) ([]UserKey, oci.Digest, error) {
-	mr, err := s.reg.GetTag(ctx, ociUserKeysRepo, ociUserKeysTag)
+	repo := s.repoForContext(ctx)
+	mr, err := s.reg.GetTag(ctx, repo, ociUserKeysTag)
 	if err != nil {
 		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
 			return nil, "", nil
@@ -97,9 +112,9 @@ func (s *OCIUserKeyStore) load(ctx context.Context) ([]UserKey, oci.Digest, erro
 	}
 	var m oci.IndexOrManifest
 	if err := json.Unmarshal(raw, &m); err != nil || m.Config == nil {
-		return nil, "", fmt.Errorf("corrupt %s manifest", ociUserKeysRepo)
+		return nil, "", fmt.Errorf("corrupt %s manifest", repo)
 	}
-	br, err := s.reg.GetBlob(ctx, ociUserKeysRepo, m.Config.Digest)
+	br, err := s.reg.GetBlob(ctx, repo, m.Config.Digest)
 	if err != nil {
 		return nil, "", err
 	}
@@ -110,7 +125,7 @@ func (s *OCIUserKeyStore) load(ctx context.Context) ([]UserKey, oci.Digest, erro
 	}
 	var doc ociUserKeysDoc
 	if err := json.Unmarshal(cfgRaw, &doc); err != nil {
-		return nil, "", fmt.Errorf("decode %s config: %w", ociUserKeysRepo, err)
+		return nil, "", fmt.Errorf("decode %s config: %w", repo, err)
 	}
 	return doc.Keys, desc.Digest, nil
 }
@@ -119,6 +134,7 @@ func (s *OCIUserKeyStore) mutate(ctx context.Context, fn func(keys []UserKey) ([
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	repo := s.repoForContext(ctx)
 	var lastErr error
 	for range ociUserKeysCASRetries {
 		keys, prevDigest, err := s.load(ctx)
@@ -142,7 +158,7 @@ func (s *OCIUserKeyStore) mutate(ctx context.Context, fn func(keys []UserKey) ([
 			Digest:    oci.Digest("sha256:" + hex.EncodeToString(cfgSum[:])),
 			Size:      int64(len(cfgBytes)),
 		}
-		if _, err := s.reg.PushBlob(ctx, ociUserKeysRepo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
+		if _, err := s.reg.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(cfgBytes)); err != nil {
 			return err
 		}
 		m := oci.IndexOrManifest{
@@ -155,7 +171,7 @@ func (s *OCIUserKeyStore) mutate(ctx context.Context, fn func(keys []UserKey) ([
 		if err != nil {
 			return err
 		}
-		if _, err := PushManifestCAS(ctx, s.reg, ociUserKeysRepo, mBytes, oci.MediaTypeImageManifest, ociUserKeysTag, prevDigest); err != nil {
+		if _, err := PushManifestCAS(ctx, s.reg, repo, mBytes, oci.MediaTypeImageManifest, ociUserKeysTag, prevDigest); err != nil {
 			if errors.Is(err, oci.ErrPreconditionFailed) {
 				lastErr = err
 				continue
@@ -167,14 +183,14 @@ func (s *OCIUserKeyStore) mutate(ctx context.Context, fn func(keys []UserKey) ([
 	return fmt.Errorf("concurrent user key update failed after %d retries: %w", ociUserKeysCASRetries, lastErr)
 }
 
-func (s *OCIUserKeyStore) ListUserKeys(ctx context.Context, username string) ([]UserKey, error) {
+func (s *OCIUserKeyStore) ListUserKeys(ctx context.Context, owner string) ([]UserKey, error) {
 	keys, _, err := s.load(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var out []UserKey
 	for _, k := range keys {
-		if username != "" && k.Username != username {
+		if owner != "" && k.EffectiveOwner() != owner && k.Username != owner {
 			continue
 		}
 		out = append(out, k)
@@ -192,6 +208,12 @@ func (s *OCIUserKeyStore) ListUserKeys(ctx context.Context, username string) ([]
 }
 
 func (s *OCIUserKeyStore) AddUserKey(ctx context.Context, key UserKey) (UserKey, error) {
+	if key.Namespace == "" {
+		key.Namespace = NamespaceFromContext(ctx)
+	}
+	if key.UserID == "" {
+		key.UserID = key.Username
+	}
 	if key.CreatedAt.IsZero() {
 		key.CreatedAt = time.Now().UTC()
 	}
@@ -209,12 +231,12 @@ func (s *OCIUserKeyStore) AddUserKey(ctx context.Context, key UserKey) (UserKey,
 	return key, nil
 }
 
-func (s *OCIUserKeyStore) DeleteUserKey(ctx context.Context, username, id string) error {
+func (s *OCIUserKeyStore) DeleteUserKey(ctx context.Context, owner, id string) error {
 	return s.mutate(ctx, func(keys []UserKey) ([]UserKey, bool, error) {
 		next := make([]UserKey, 0, len(keys))
 		deleted := false
 		for _, cur := range keys {
-			if cur.ID == id && (username == "" || cur.Username == username) {
+			if cur.ID == id && (owner == "" || cur.EffectiveOwner() == owner || cur.Username == owner) {
 				deleted = true
 				continue
 			}

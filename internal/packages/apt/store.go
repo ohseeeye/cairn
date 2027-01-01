@@ -478,7 +478,11 @@ func (h *handler) syncReleaseMetaFiles(
 	}
 
 	// Regenerate Release / InRelease / Release.gpg from meta.Files descriptors.
-	relFiles, err := renderReleaseMetadataFiles(meta.Dist, h.origin, h.label, archs, comps, meta.Files, h.signer, time.Now().UTC())
+	signer, err := h.signerForContext(ctx)
+	if err != nil {
+		return err
+	}
+	relFiles, err := renderReleaseMetadataFiles(meta.Dist, h.origin, h.label, archs, comps, meta.Files, signer, time.Now().UTC())
 	if err != nil {
 		return err
 	}

@@ -595,7 +595,7 @@ func (h *handler) handleDistDownload(w http.ResponseWriter, r *http.Request, tai
 	}
 
 	// 1. Check hosted version first (skip if labeled origin=cached so upstream cache path runs cleanly).
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		if served, err := h.tryServeZip(w, r, h.deps.Registry, repo, pkgName, version); err != nil {
 			h.deps.Logger.ErrorContext(r.Context(), "composer: serve hosted zip", "repo", repo, "version", version, "error", err)

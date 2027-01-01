@@ -29,7 +29,7 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request, pp parsedPat
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// O(1) version-tag fast path for hosted release artifacts (avoids loading _index JSON).
 	if !isCached && pp.kind == kindArtifactFile && !strings.HasSuffix(pp.version, "-SNAPSHOT") {

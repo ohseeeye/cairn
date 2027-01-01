@@ -180,6 +180,16 @@ func Load(filename string) (Config, error) {
 	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
 		cfg.Auth.Basic.HtpasswdFile = filepath.Join(baseDir, cfg.Auth.Basic.HtpasswdFile)
 	}
+	if cfg.Auth != nil && cfg.Auth.Gateway != nil {
+		if cfg.Auth.Gateway.PublicKeyFile != "" && !filepath.IsAbs(cfg.Auth.Gateway.PublicKeyFile) {
+			cfg.Auth.Gateway.PublicKeyFile = filepath.Join(baseDir, cfg.Auth.Gateway.PublicKeyFile)
+		}
+		for kid, p := range cfg.Auth.Gateway.PublicKeyFiles {
+			if p != "" && !filepath.IsAbs(p) {
+				cfg.Auth.Gateway.PublicKeyFiles[kid] = filepath.Join(baseDir, p)
+			}
+		}
+	}
 	if cfg.Server != nil && cfg.Server.SSH != nil && cfg.Server.SSH.HostKeyFile != "" && !filepath.IsAbs(cfg.Server.SSH.HostKeyFile) {
 		cfg.Server.SSH.HostKeyFile = filepath.Join(baseDir, cfg.Server.SSH.HostKeyFile)
 	}
@@ -249,6 +259,9 @@ func (cfg Config) Validate() error {
 	if cfg.CI != nil {
 		if err := cfg.CI.Validate(); err != nil {
 			return fmt.Errorf("ci: %w", err)
+		}
+		if cfg.CI.Enabled && cfg.Auth != nil && cfg.Auth.Gateway != nil {
+			return errors.New("ci: compose CI cannot be enabled together with multi-tenant auth.gateway")
 		}
 	}
 	names := make(map[string]bool)

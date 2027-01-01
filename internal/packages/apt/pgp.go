@@ -2,8 +2,11 @@ package apt
 
 import (
 	"bytes"
+	"context"
 	"crypto"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,18 +14,26 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"github.com/ohseeeye/cairn/internal/storage"
+	"github.com/ohseeeye/oci"
 )
 
 const (
 	defaultKeyName  = "Cairn APT Repository"
 	defaultKeyEmail = "apt@cairn.local"
 	defaultRSABits  = 3072
+
+	ociAPTKeyRepo         = "cairn-internal/apt-signing-key"
+	ociAPTKeyTag          = "_key"
+	ociAPTKeyArtifactType = "application/vnd.ohseeeye.cairn.apt-key.v1"
+	ociAPTKeyConfigType   = "application/vnd.ohseeeye.cairn.apt-key.v1+pgp"
 )
 
 // Signer signs Debian APT Release metadata (InRelease clearsign and Release.gpg
@@ -246,6 +257,131 @@ func (s *Signer) SignRelease(release []byte) (inRelease []byte, releaseGPG []byt
 		detachBuf.WriteByte('\n')
 	}
 	return clearBuf.Bytes(), detachBuf.Bytes(), nil
+}
+
+// NamespaceSignerStore lazily generates and persists one OpenPGP signing key
+// per tenant namespace inside rawReg at ns/<ns>/cairn-internal/apt-signing-key:_key
+// using CAS so concurrent replicas converge on the same key.
+type NamespaceSignerStore struct {
+	rawReg oci.Registry
+
+	mu      sync.Mutex
+	signers map[string]*Signer
+}
+
+// NewNamespaceSignerStore creates a per-namespace APT PGP key store backed by rawReg.
+func NewNamespaceSignerStore(rawReg oci.Registry) *NamespaceSignerStore {
+	if rawReg == nil {
+		return nil
+	}
+	return &NamespaceSignerStore{
+		rawReg:  rawReg,
+		signers: make(map[string]*Signer),
+	}
+}
+
+// SignerForNamespace returns the dedicated OpenPGP [Signer] for ns, loading it
+// from storage or generating and persisting one via CAS on first use.
+func (s *NamespaceSignerStore) SignerForNamespace(ctx context.Context, ns string) (*Signer, error) {
+	if err := storage.ValidateNamespace(ns); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if existing := s.signers[ns]; existing != nil {
+		s.mu.Unlock()
+		return existing, nil
+	}
+	s.mu.Unlock()
+
+	repo := storage.ScopeRepo(ns, ociAPTKeyRepo)
+	if signer, ok, err := s.loadFromRegistry(ctx, repo); err != nil {
+		return nil, err
+	} else if ok {
+		s.mu.Lock()
+		s.signers[ns] = signer
+		s.mu.Unlock()
+		return signer, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing := s.signers[ns]; existing != nil {
+		return existing, nil
+	}
+	if signer, ok, err := s.loadFromRegistry(ctx, repo); err != nil {
+		return nil, err
+	} else if ok {
+		s.signers[ns] = signer
+		return signer, nil
+	}
+
+	signer, privArmor, err := GenerateSigner(fmt.Sprintf("%s - %s", defaultKeyName, ns), fmt.Sprintf("apt+%s@cairn.local", ns))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(privArmor)
+	cfgDesc := oci.Descriptor{
+		MediaType: ociAPTKeyConfigType,
+		Digest:    oci.Digest("sha256:" + hex.EncodeToString(sum[:])),
+		Size:      int64(len(privArmor)),
+	}
+	if _, err := s.rawReg.PushBlob(ctx, repo, cfgDesc, bytes.NewReader(privArmor)); err != nil {
+		return nil, fmt.Errorf("persist namespace APT key blob: %w", err)
+	}
+	mBytes, err := json.Marshal(oci.IndexOrManifest{
+		SchemaVersion: 2,
+		MediaType:     oci.MediaTypeImageManifest,
+		ArtifactType:  ociAPTKeyArtifactType,
+		Config:        &cfgDesc,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := storage.PushManifestCAS(ctx, s.rawReg, repo, mBytes, oci.MediaTypeImageManifest, ociAPTKeyTag, ""); err != nil {
+		if errors.Is(err, oci.ErrPreconditionFailed) {
+			// Another replica beat us; load the winning key.
+			if loaded, ok, lerr := s.loadFromRegistry(ctx, repo); lerr == nil && ok {
+				s.signers[ns] = loaded
+				return loaded, nil
+			}
+		}
+		return nil, fmt.Errorf("persist namespace APT key manifest: %w", err)
+	}
+	s.signers[ns] = signer
+	return signer, nil
+}
+
+func (s *NamespaceSignerStore) loadFromRegistry(ctx context.Context, repo string) (*Signer, bool, error) {
+	mr, err := s.rawReg.GetTag(ctx, repo, ociAPTKeyTag)
+	if err != nil {
+		if errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	raw, readErr := storage.ReadAllBounded(mr, 1<<20)
+	_ = mr.Close()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	var m oci.IndexOrManifest
+	if err := json.Unmarshal(raw, &m); err != nil || m.Config == nil {
+		return nil, false, fmt.Errorf("corrupt %s manifest", repo)
+	}
+	br, err := s.rawReg.GetBlob(ctx, repo, m.Config.Digest)
+	if err != nil {
+		return nil, false, err
+	}
+	keyRaw, readErr := storage.ReadAllBounded(br, 1<<20)
+	_ = br.Close()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	signer, err := LoadSignerFromBytes(keyRaw)
+	if err != nil {
+		return nil, false, err
+	}
+	return signer, true, nil
 }
 
 // RunGenerateKey implements the "cairn generate-apt-key" CLI subcommand.

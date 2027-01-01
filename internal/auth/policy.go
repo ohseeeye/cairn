@@ -169,7 +169,7 @@ func (p Principal) Can(repo string, action Action) bool {
 			if !loadedLbls {
 				loadedLbls = true
 				if p.labelLookup != nil {
-					repoLabels = p.labelLookup(repo)
+					repoLabels = p.labelLookup(storage.ScopeRepo(p.Namespace, repo))
 				}
 			}
 			if !matchLabels(perm.Labels, repoLabels) {

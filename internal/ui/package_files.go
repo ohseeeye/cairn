@@ -664,7 +664,7 @@ func (h *handler) handlePackageSubroute(w http.ResponseWriter, r *http.Request, 
 	rawBase := pkgURL + "/-/raw/" + url.PathEscape(version)
 	ociURL := "/_oci/" + repo + ":" + packages.EncodeCacheTag("v", version)
 	settingsURL := pkgURL + "/-/settings"
-	showSettings := h.canAccessRepoSettings(p, repo) || h.isMirrored(repo)
+	showSettings := h.canAccessRepoSettings(p, repo) || h.isMirrored(r.Context(), repo)
 
 	// Check if subPath refers to a file first.
 	if subPath != "" {

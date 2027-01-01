@@ -34,7 +34,7 @@ func (h *handler) fetchUpstreamConfig(ctx context.Context, u *packages.Upstream)
 	if ttl == 0 {
 		ttl = 5 * time.Minute
 	}
-	return h.configCache.GetOrFetch(ctx, u.Name, ttl, true, func(fetchCtx context.Context) (*upstreamConfig, error) {
+	return h.configCache.GetOrFetch(ctx, packages.ScopedCacheKey(ctx, u.Name), ttl, true, func(fetchCtx context.Context) (*upstreamConfig, error) {
 		targetURL := u.URL + "/config.json"
 		raw, err := packages.FetchUpstreamBytes(fetchCtx, u, targetURL, maxMetaBytes, "")
 		if err != nil {
@@ -55,7 +55,7 @@ func (h *handler) fetchUpstreamConfig(ctx context.Context, u *packages.Upstream)
 }
 
 func (h *handler) fetchUpstreamSparseIndex(ctx context.Context, u *packages.Upstream, lowerCrate, sparsePath string) ([]byte, error) {
-	key := u.Name + "\x00index\x00" + lowerCrate
+	key := packages.ScopedCacheKey(ctx, u.Name+"\x00index\x00"+lowerCrate)
 	raw, err := h.indexCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
 		targetURL := u.URL + "/" + sparsePath
 		return packages.FetchUpstreamBytes(fetchCtx, u, targetURL, maxIndexBytes, "")
@@ -63,11 +63,11 @@ func (h *handler) fetchUpstreamSparseIndex(ctx context.Context, u *packages.Upst
 	if err != nil {
 		return nil, err
 	}
-	h.recordIndexChecksums(u.Name, lowerCrate, raw)
+	h.recordIndexChecksums(ctx, u.Name, lowerCrate, raw)
 	return raw, nil
 }
 
-func (h *handler) recordIndexChecksums(upstreamName, lowerCrate string, raw []byte) {
+func (h *handler) recordIndexChecksums(ctx context.Context, upstreamName, lowerCrate string, raw []byte) {
 	captured := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -81,7 +81,7 @@ func (h *handler) recordIndexChecksums(upstreamName, lowerCrate string, raw []by
 			Cksum string `json:"cksum"`
 		}
 		if err := json.Unmarshal(line, &entry); err == nil && entry.Vers != "" && entry.Cksum != "" {
-			captured[cksumCacheKey(upstreamName, lowerCrate, entry.Vers)] = strings.ToLower(entry.Cksum)
+			captured[packages.ScopedCacheKey(ctx, cksumCacheKey(upstreamName, lowerCrate, entry.Vers))] = strings.ToLower(entry.Cksum)
 		}
 	}
 	for k, v := range captured {
@@ -112,7 +112,7 @@ func (h *handler) handleUpstreamDownload(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 2. Cache miss: singleflight download and persist into u.Cache.
-	key := cksumCacheKey(u.Name, lowerCrate, version)
+	key := packages.ScopedCacheKey(r.Context(), cksumCacheKey(u.Name, lowerCrate, version))
 	_, err := h.fillFlight.Do(r.Context(), key, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, h.fillCrateFromUpstream(ctx, u, crateName, lowerCrate, repo, version, tag)
 	})
@@ -164,7 +164,7 @@ func (h *handler) fillCrateFromUpstream(ctx context.Context, u *packages.Upstrea
 		return err
 	}
 
-	key := cksumCacheKey(u.Name, lowerCrate, version)
+	key := packages.ScopedCacheKey(ctx, cksumCacheKey(u.Name, lowerCrate, version))
 	wantCksum, _ := h.checksums.Get(key)
 
 	if wantCksum == "" {

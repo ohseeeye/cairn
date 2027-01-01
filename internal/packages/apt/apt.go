@@ -17,6 +17,7 @@
 package apt
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/ohseeeye/cairn/internal/auth"
 	"github.com/ohseeeye/cairn/internal/packages"
+	"github.com/ohseeeye/cairn/internal/storage"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/pkg/ociref"
 )
@@ -70,16 +72,20 @@ const (
 
 // Options configures the Debian/APT registry module.
 type Options struct {
-	Signer *Signer
-	Origin string
-	Label  string
+	Signer           *Signer
+	NamespaceSigners *NamespaceSignerStore
+	SharedKey        bool
+	Origin           string
+	Label            string
 }
 
 // Module implements [packages.Module] for Debian/Ubuntu APT repositories.
 type Module struct {
-	signer *Signer
-	origin string
-	label  string
+	signer           *Signer
+	namespaceSigners *NamespaceSignerStore
+	sharedKey        bool
+	origin           string
+	label            string
 }
 
 var _ packages.Module = (*Module)(nil)
@@ -92,6 +98,8 @@ func NewWithOptions(opts *Options) *Module {
 	}
 	if opts != nil {
 		m.signer = opts.Signer
+		m.namespaceSigners = opts.NamespaceSigners
+		m.sharedKey = opts.SharedKey
 		if strings.TrimSpace(opts.Origin) != "" {
 			m.origin = strings.TrimSpace(opts.Origin)
 		}
@@ -108,10 +116,12 @@ func (*Module) ArtifactType() string { return ArtifactType }
 
 func (m *Module) Handler(deps packages.Deps) http.Handler {
 	return &handler{
-		deps:   deps,
-		signer: m.signer,
-		origin: m.origin,
-		label:  m.label,
+		deps:             deps,
+		signer:           m.signer,
+		namespaceSigners: m.namespaceSigners,
+		sharedKey:        m.sharedKey,
+		origin:           m.origin,
+		label:            m.label,
 	}
 }
 
@@ -168,10 +178,19 @@ func EncodeAPTTag(s string) string {
 }
 
 type handler struct {
-	deps   packages.Deps
-	signer *Signer
-	origin string
-	label  string
+	deps             packages.Deps
+	signer           *Signer
+	namespaceSigners *NamespaceSignerStore
+	sharedKey        bool
+	origin           string
+	label            string
+}
+
+func (h *handler) signerForContext(ctx context.Context) (*Signer, error) {
+	if ns := storage.NamespaceFromContext(ctx); ns != "" && !h.sharedKey && h.namespaceSigners != nil {
+		return h.namespaceSigners.SignerForNamespace(ctx, ns)
+	}
+	return h.signer, nil
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -202,11 +221,21 @@ func (h *handler) handlePublicKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if h.signer == nil {
+	signer, err := h.signerForContext(r.Context())
+	if err != nil {
+		h.deps.Logger.Error("apt resolve signing key failed", "error", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if signer == nil {
 		http.Error(w, "APT signing key is not configured", http.StatusNotFound)
 		return
 	}
-	packages.WriteBytes(w, r, "application/pgp-keys", "public, max-age=3600", h.signer.PublicKeyArmor())
+	cacheControl := "public, max-age=3600"
+	if storage.NamespaceFromContext(r.Context()) != "" {
+		cacheControl = "private, max-age=3600"
+	}
+	packages.WriteBytes(w, r, "application/pgp-keys", cacheControl, signer.PublicKeyArmor())
 }
 
 func (h *handler) handleDists(w http.ResponseWriter, r *http.Request, sub string) {

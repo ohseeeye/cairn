@@ -387,7 +387,7 @@ func (h *handler) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	if len(initLabels) > 0 && h.opts.Labels != nil && p.FullAccess {
-		_ = h.opts.Labels.SetLabels(r.Context(), ociRepo, initLabels)
+		_ = h.opts.Labels.SetLabelsContext(r.Context(), ociRepo, initLabels)
 	}
 	redirectWithFlash(w, r, redirectURL, "msg", "Created repository "+displayName)
 }

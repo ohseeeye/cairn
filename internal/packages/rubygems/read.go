@@ -38,7 +38,7 @@ func (h *handler) handleNames(w http.ResponseWriter, r *http.Request) {
 			if !p.Can(sum.Name, auth.ActionPull) {
 				continue
 			}
-			if h.deps.Labels != nil && h.deps.Labels.IsCached(sum.Name) {
+			if h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), sum.Name) {
 				continue
 			}
 			if sum.Annotations["org.opencontainers.image.version"] == "" {
@@ -132,7 +132,7 @@ func (h *handler) handleInfo(w http.ResponseWriter, r *http.Request, gemName str
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			if hasActiveVersion(idx) {
@@ -167,7 +167,7 @@ func (h *handler) handleDownloadGem(w http.ResponseWriter, r *http.Request, file
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		// 1. O(1) version-tag fast path for hosted gems (avoids loading _index JSON).
 		fullVer := FullVersion(ver, plat)
@@ -224,7 +224,7 @@ func (h *handler) handleGemJSON(w http.ResponseWriter, r *http.Request, gemName 
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			if !hasActiveVersion(idx) {
@@ -270,7 +270,7 @@ func (h *handler) handleVersionsJSON(w http.ResponseWriter, r *http.Request, gem
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			if !hasActiveVersion(idx) {
@@ -389,7 +389,7 @@ func (h *handler) handleQuickGemspec(w http.ResponseWriter, r *http.Request, rel
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		if idx, _, err := h.readIndex(r.Context(), repo); err == nil && idx != nil {
 			http.NotFound(w, r)

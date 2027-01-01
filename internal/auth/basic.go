@@ -91,13 +91,27 @@ func (c *credCache) put(key [32]byte, p Principal) {
 // Principal identifies an authenticated (or anonymous) caller attached to a
 // request context along with its effective repository permissions.
 type Principal struct {
+	Namespace   string
+	UserID      string
 	Username    string
 	TokenName   string
+	Tagged      bool
+	Tags        []string
 	Anonymous   bool
 	ViaProxy    bool
 	FullAccess  bool
 	Permissions []Permission
 	labelLookup func(repo string) map[string]string
+}
+
+// KeyOwner returns the stable per-namespace owner identifier for user SSH/GPG
+// keys: immutable UserID (e.g. "ts:56317844550325451") when present, falling
+// back to Username in single-tenant / on-prem mode.
+func (p Principal) KeyOwner() string {
+	if p.UserID != "" {
+		return p.UserID
+	}
+	return p.Username
 }
 
 type principalContextKey struct{}
@@ -153,6 +167,7 @@ type AuthenticatorOptions struct {
 	Users                []User
 	Tokens               []Token
 	Proxy                *ProxyAuthOptions
+	Gateway              *GatewayAuthOptions
 	AnonymousPermissions []Permission
 	LabelLookup          func(repo string) map[string]string
 }
@@ -279,6 +294,7 @@ type BasicAuthenticator struct {
 	users       map[string]compiledUser
 	tokens      []compiledToken
 	proxy       *compiledProxy
+	gateway     *compiledGateway
 	anonymous   *Principal
 	dummy       Verifier
 	labelLookup func(repo string) map[string]string
@@ -314,8 +330,8 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(opts.Users) == 0 && len(opts.Tokens) == 0 && opts.Proxy == nil {
-		return nil, errors.New("at least one of users, tokens, or proxy auth is required")
+	if len(opts.Users) == 0 && len(opts.Tokens) == 0 && opts.Proxy == nil && opts.Gateway == nil {
+		return nil, errors.New("at least one of users, tokens, proxy, or gateway auth is required")
 	}
 
 	users := make(map[string]compiledUser, len(opts.Users))
@@ -412,6 +428,11 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		}
 	}
 
+	gateway, err := compileGateway(opts.Gateway)
+	if err != nil {
+		return nil, err
+	}
+
 	var anon *Principal
 	if len(opts.AnonymousPermissions) > 0 {
 		if err := ValidatePermissions(opts.AnonymousPermissions); err != nil {
@@ -438,6 +459,7 @@ func NewAuthenticator(opts AuthenticatorOptions) (*BasicAuthenticator, error) {
 		users:       users,
 		tokens:      tokens,
 		proxy:       proxy,
+		gateway:     gateway,
 		anonymous:   anon,
 		dummy:       dummy,
 		labelLookup: opts.LabelLookup,
@@ -613,11 +635,18 @@ func (a *BasicAuthenticator) HasProxy() bool {
 	return a.proxy != nil
 }
 
-// IsTrustedProxy reports whether r originated from a loopback peer or a CIDR
-// listed in auth.proxy.trusted_cidrs.
+// IsTrustedProxy reports whether r originated from a loopback peer, a CIDR
+// listed in auth.proxy.trusted_cidrs / auth.gateway.trusted_cidrs, or carries
+// a cryptographically verified gateway JWT.
 func (a *BasicAuthenticator) IsTrustedProxy(r *http.Request) bool {
 	if r == nil {
 		return false
+	}
+	if storage.IsTrustedProxyContext(r.Context()) {
+		return true
+	}
+	if _, ok := verifiedGatewayPrincipalFromContext(r.Context()); ok {
+		return true
 	}
 	remoteIP, ok := parseRemoteIP(r.RemoteAddr)
 	if !ok {
@@ -626,7 +655,13 @@ func (a *BasicAuthenticator) IsTrustedProxy(r *http.Request) bool {
 	if remoteIP.IsLoopback() {
 		return true
 	}
-	return a != nil && a.proxy != nil && a.proxy.trusts(remoteIP)
+	if a != nil && a.proxy != nil && a.proxy.trusts(remoteIP) {
+		return true
+	}
+	if a != nil && a.gateway != nil && len(a.gateway.trustedCIDRs) > 0 && a.gateway.trustsIP(remoteIP) {
+		return true
+	}
+	return false
 }
 
 // MintEphemeralToken creates a short-lived, memory-only API token scoped to
@@ -821,12 +856,26 @@ func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
 }
 
 // AuthenticateRequest resolves the caller's [Principal] in strict precedence:
-//  1. Explicit credentials (Authorization Basic/Bearer/Cargo token or X-NuGet-ApiKey)
-//  2. Trusted reverse-proxy identity header (only when RemoteAddr matches trusted_cidrs)
-//  3. Configured anonymous permissions
+//  1. Verified gateway Ed25519 JWT (mandatory when auth.gateway.require_namespace is true)
+//  2. Explicit credentials (Authorization Basic/Bearer/Cargo token or X-NuGet-ApiKey)
+//  3. Trusted reverse-proxy identity header (only when RemoteAddr matches trusted_cidrs)
+//  4. Configured anonymous permissions
 //
-// Invalid explicit credentials are never downgraded to proxy or anonymous.
+// Invalid explicit or gateway credentials are never downgraded.
 func (a *BasicAuthenticator) AuthenticateRequest(r *http.Request) (Principal, bool) {
+	if p, ok := verifiedGatewayPrincipalFromContext(r.Context()); ok {
+		return a.attachLabels(p), true
+	}
+	if a.gateway != nil {
+		p, present, ok := a.authenticateGateway(r)
+		if ok {
+			return p, true
+		}
+		if present || a.gateway.requireNamespace {
+			return Principal{}, false
+		}
+	}
+
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	apiKey := strings.TrimSpace(r.Header.Get("X-NuGet-ApiKey"))
 
@@ -936,7 +985,11 @@ func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, r
 	}
 	switch status {
 	case http.StatusOK:
-		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
+		ctx := WithPrincipal(r.Context(), p)
+		if p.Namespace != "" {
+			ctx = storage.WithNamespace(ctx, p.Namespace)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	case http.StatusForbidden:
 		ociserver.DeniedError("insufficient permissions").ServeHTTP(w, r)
 	default:

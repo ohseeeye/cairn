@@ -444,7 +444,7 @@ func (h *handler) handleList(w http.ResponseWriter, r *http.Request, modEsc stri
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
-	if h.deps.Labels != nil && h.deps.Labels.IsCached(repo) {
+	if h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo) {
 		if u := packages.MatchUpstream(h.upstreams, modPath); u != nil {
 			h.handleUpstreamList(w, r, u, modPath, modEsc)
 			return
@@ -494,7 +494,7 @@ func (h *handler) handleLatest(w http.ResponseWriter, r *http.Request, modEsc st
 	if _, ok := packages.Authorize(w, r, h.deps.Auth, repo, auth.ActionPull, nil); !ok {
 		return
 	}
-	if h.deps.Labels != nil && h.deps.Labels.IsCached(repo) {
+	if h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo) {
 		if u := packages.MatchUpstream(h.upstreams, modPath); u != nil {
 			h.handleUpstreamLatest(w, r, u, modPath, modEsc)
 			return
@@ -562,7 +562,7 @@ func (h *handler) handleVersionAsset(w http.ResponseWriter, r *http.Request, mod
 	}
 
 	// 1. Local hosted storage always takes precedence.
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 	if !isCached {
 		served, err := h.tryServeVersionAsset(w, r, h.deps.Registry, modPath, repo, version, kind, true)
 		if err != nil {

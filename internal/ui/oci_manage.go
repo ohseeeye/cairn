@@ -35,8 +35,8 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		return
 	}
 
-	isCached := h.opts.Labels != nil && h.opts.Labels.IsCached(repo)
-	isMirrored := h.isMirrored(repo)
+	isCached := h.opts.Labels != nil && h.opts.Labels.IsCachedContext(r.Context(), repo)
+	isMirrored := h.isMirrored(r.Context(), repo)
 	if (isCached || isMirrored) && (action == "retag" || action == "delete-tag" || action == "delete-manifest") {
 		http.Error(w, "cannot mutate cached or mirrored repository", http.StatusForbidden)
 		return
@@ -157,7 +157,7 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		}
 		cleanupCtx := context.WithoutCancel(r.Context())
 		if h.opts.Labels != nil {
-			_ = h.opts.Labels.DeleteRepoLabels(cleanupCtx, repo)
+			_ = h.opts.Labels.DeleteRepoLabelsContext(cleanupCtx, repo)
 		}
 		if h.opts.PullRequests != nil {
 			_ = h.opts.PullRequests.DeleteRepoPullRequests(cleanupCtx, repo)
@@ -188,15 +188,15 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 		op := strings.TrimSpace(r.FormValue("op"))
 		switch op {
 		case "toggle-public":
-			cur := h.opts.Labels.LookupLabels(repo)
+			cur := h.opts.Labels.LookupLabelsContext(r.Context(), repo)
 			if cur[storage.LabelVisibility] == "public" {
-				if err := h.opts.Labels.DeleteLabel(r.Context(), repo, storage.LabelVisibility); err != nil {
+				if err := h.opts.Labels.DeleteLabelContext(r.Context(), repo, storage.LabelVisibility); err != nil {
 					redirectWith(next, "err", "failed to update visibility: "+err.Error())
 					return
 				}
 				redirectWith(next, "msg", "Repository set to private")
 			} else {
-				if err := h.opts.Labels.SetLabel(r.Context(), repo, storage.LabelVisibility, "public"); err != nil {
+				if err := h.opts.Labels.SetLabelContext(r.Context(), repo, storage.LabelVisibility, "public"); err != nil {
 					redirectWith(next, "err", "failed to update visibility: "+err.Error())
 					return
 				}
@@ -209,7 +209,7 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 				redirectWith(next, "err", fmt.Sprintf("label key %q is reserved", key))
 				return
 			}
-			if err := h.opts.Labels.SetLabel(r.Context(), repo, key, val); err != nil {
+			if err := h.opts.Labels.SetLabelContext(r.Context(), repo, key, val); err != nil {
 				redirectWith(next, "err", err.Error())
 				return
 			}
@@ -220,7 +220,7 @@ func (h *handler) handleOCIManage(w http.ResponseWriter, r *http.Request, p auth
 				redirectWith(next, "err", fmt.Sprintf("label key %q is reserved", key))
 				return
 			}
-			if err := h.opts.Labels.DeleteLabel(r.Context(), repo, key); err != nil {
+			if err := h.opts.Labels.DeleteLabelContext(r.Context(), repo, key); err != nil {
 				redirectWith(next, "err", err.Error())
 				return
 			}

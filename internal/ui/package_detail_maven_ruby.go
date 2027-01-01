@@ -55,7 +55,7 @@ func (h *handler) loadMavenDetail(ctx context.Context, repo, baseURL string) (pa
 	raw, err := h.readIndexConfig(ctx, repo)
 	if err != nil {
 		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
-			h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			h.opts.Labels != nil && h.opts.Labels.IsCachedContext(ctx, repo) {
 			return h.loadCachedMavenDetail(ctx, repo, baseURL)
 		}
 		return packageDetailData{}, err
@@ -228,7 +228,7 @@ func (h *handler) loadRubyGemsDetail(ctx context.Context, repo, baseURL string) 
 	raw, err := h.readIndexConfig(ctx, repo)
 	if err != nil {
 		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
-			h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			h.opts.Labels != nil && h.opts.Labels.IsCachedContext(ctx, repo) {
 			return h.loadCachedRubyGemsDetail(ctx, repo, baseURL)
 		}
 		return packageDetailData{}, err

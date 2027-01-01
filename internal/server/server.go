@@ -20,6 +20,10 @@ import (
 
 // Options configures optional HTTP server behavior.
 type Options struct {
+	// RequestMiddleware, when non-nil, wraps all application routes (/v2, /pkg,
+	// /git, UI) while leaving /healthz and /readyz probes unauthenticated.
+	RequestMiddleware func(http.Handler) http.Handler
+
 	// Authorizer, when non-nil, supplies HTTP authentication and authorization
 	// for built-in /v2 OCI routes via ociserver.WithAuthorizer.
 	Authorizer ociserver.Authorizer
@@ -79,21 +83,15 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	}
 	var pkgHandler, gitHandler, uiHandler http.Handler
 	var readyCheck func(context.Context) error
+	var reqMW func(http.Handler) http.Handler
 	if opts != nil {
 		pkgHandler = opts.PackagesHandler
 		gitHandler = opts.GitHandler
 		uiHandler = opts.UIHandler
 		readyCheck = opts.ReadyCheck
+		reqMW = opts.RequestMiddleware
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/healthz":
-			serveHealth(w, r, nil)
-			return
-		case "/readyz":
-			serveHealth(w, r, readyCheck)
-			return
-		}
+	var appHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
 			if isBlockedV2StagingRequest(r) {
 				http.NotFound(w, r)
@@ -119,6 +117,20 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 			return
 		}
 		http.NotFound(w, r)
+	})
+	if reqMW != nil {
+		appHandler = reqMW(appHandler)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			serveHealth(w, r, nil)
+			return
+		case "/readyz":
+			serveHealth(w, r, readyCheck)
+			return
+		}
+		appHandler.ServeHTTP(w, r)
 	}), nil
 }
 

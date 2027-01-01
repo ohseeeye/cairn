@@ -33,14 +33,18 @@ const (
 	StagingRepoPrefix = "cairn-staging/"
 )
 
-// IsInternalRepo reports whether repo is a reserved Cairn internal metadata repository.
+// IsInternalRepo reports whether repo is a reserved Cairn internal metadata
+// repository (either bare or under a tenant namespace prefix ns/<ns>/).
 func IsInternalRepo(repo string) bool {
-	return repo == "cairn-internal" || strings.HasPrefix(repo, InternalRepoPrefix)
+	_, bare, _ := StripAnyNamespace(repo)
+	return bare == "cairn-internal" || strings.HasPrefix(bare, InternalRepoPrefix)
 }
 
-// IsStagingRepo reports whether repo is a reserved Cairn upload staging repository.
+// IsStagingRepo reports whether repo is a reserved Cairn upload staging
+// repository (either bare or under a tenant namespace prefix ns/<ns>/).
 func IsStagingRepo(repo string) bool {
-	return repo == "cairn-staging" || strings.HasPrefix(repo, StagingRepoPrefix)
+	_, bare, _ := StripAnyNamespace(repo)
+	return bare == "cairn-staging" || strings.HasPrefix(bare, StagingRepoPrefix)
 }
 
 // IsSystemLabelKey reports whether key is managed automatically by Cairn and
@@ -344,6 +348,41 @@ func (c *CachedLabelStore) DeleteRepoLabels(ctx context.Context, repo string) er
 	c.loadedAt = c.now()
 	c.mu.Unlock()
 	return nil
+}
+
+// LookupLabelsContext scopes repo to the namespace on ctx before looking up labels.
+func (c *CachedLabelStore) LookupLabelsContext(ctx context.Context, repo string) map[string]string {
+	return c.LookupLabels(ScopeRepo(NamespaceFromContext(ctx), repo))
+}
+
+// IsCachedContext reports whether repo (scoped to ctx's namespace) is labeled origin=cached.
+func (c *CachedLabelStore) IsCachedContext(ctx context.Context, repo string) bool {
+	return c.IsCached(ScopeRepo(NamespaceFromContext(ctx), repo))
+}
+
+// IsMirroredContext reports whether repo (scoped to ctx's namespace) is labeled origin=mirrored.
+func (c *CachedLabelStore) IsMirroredContext(ctx context.Context, repo string) bool {
+	return c.IsMirrored(ScopeRepo(NamespaceFromContext(ctx), repo))
+}
+
+// SetLabelContext validates and sets a single label on repo scoped to ctx's namespace.
+func (c *CachedLabelStore) SetLabelContext(ctx context.Context, repo, key, value string) error {
+	return c.SetLabel(ctx, ScopeRepo(NamespaceFromContext(ctx), repo), key, value)
+}
+
+// SetLabelsContext validates and merges labels onto repo scoped to ctx's namespace.
+func (c *CachedLabelStore) SetLabelsContext(ctx context.Context, repo string, labels map[string]string) error {
+	return c.SetLabels(ctx, ScopeRepo(NamespaceFromContext(ctx), repo), labels)
+}
+
+// DeleteLabelContext removes key from repo scoped to ctx's namespace.
+func (c *CachedLabelStore) DeleteLabelContext(ctx context.Context, repo, key string) error {
+	return c.DeleteLabel(ctx, ScopeRepo(NamespaceFromContext(ctx), repo), key)
+}
+
+// DeleteRepoLabelsContext removes all labels for repo scoped to ctx's namespace.
+func (c *CachedLabelStore) DeleteRepoLabelsContext(ctx context.Context, repo string) error {
+	return c.DeleteRepoLabels(ctx, ScopeRepo(NamespaceFromContext(ctx), repo))
 }
 
 // ClearCachedLabels strips system cache labels (origin, upstream, upstream_id)

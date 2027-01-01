@@ -32,18 +32,18 @@ func gemChecksumKey(upstreamName, gemName, fullVer string) string {
 }
 
 func (h *handler) fetchUpstreamInfoBytes(ctx context.Context, u *packages.Upstream, gemName string) ([]byte, error) {
-	key := u.Name + "\x00info\x00" + gemName
+	key := packages.ScopedCacheKey(ctx, u.Name+"\x00info\x00"+gemName)
 	raw, err := h.metaCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
 		return fetchUpstreamBytes(fetchCtx, u, u.URL+"/info/"+gemName, maxIndexBytes)
 	})
 	if err != nil {
 		return nil, err
 	}
-	h.recordInfoChecksums(u.Name, gemName, raw)
+	h.recordInfoChecksums(ctx, u.Name, gemName, raw)
 	return raw, nil
 }
 
-func (h *handler) recordInfoChecksums(upstreamName, gemName string, raw []byte) {
+func (h *handler) recordInfoChecksums(ctx context.Context, upstreamName, gemName string, raw []byte) {
 	captured := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
@@ -64,7 +64,7 @@ func (h *handler) recordInfoChecksums(upstreamName, gemName string, raw []byte) 
 				cksum = strings.ToLower(strings.TrimSpace(cksum))
 				if len(cksum) == 64 {
 					if _, err := hex.DecodeString(cksum); err == nil {
-						captured[gemChecksumKey(upstreamName, gemName, fullVer)] = cksum
+						captured[packages.ScopedCacheKey(ctx, gemChecksumKey(upstreamName, gemName, fullVer))] = cksum
 					}
 				}
 			}
@@ -85,7 +85,7 @@ func (h *handler) handleUpstreamInfo(w http.ResponseWriter, r *http.Request, u *
 }
 
 func (h *handler) handleUpstreamVersions(w http.ResponseWriter, r *http.Request, u *packages.Upstream, localAppend string) {
-	key := u.Name + "\x00versions"
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00versions")
 	raw, err := h.metaCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		return fetchUpstreamBytes(ctx, u, u.URL+"/versions", maxIndexBytes)
 	})
@@ -107,7 +107,7 @@ func (h *handler) handleUpstreamVersions(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *handler) handleUpstreamPassthrough(w http.ResponseWriter, r *http.Request, u *packages.Upstream, relPath, contentType string) {
-	key := u.Name + "\x00raw\x00" + relPath
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00raw\x00"+relPath)
 	raw, err := h.metaCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		return fetchUpstreamBytes(ctx, u, u.URL+"/"+relPath, maxIndexBytes)
 	})
@@ -131,12 +131,12 @@ func (h *handler) handleUpstreamGem(w http.ResponseWriter, r *http.Request, u *p
 	}
 
 	// 2. Singleflight-stream upstream .gem into u.Cache.
-	sfKey := u.Name + "\x00gem\x00" + repo + "\x00" + fullVer
+	sfKey := packages.ScopedCacheKey(r.Context(), u.Name+"\x00gem\x00"+repo+"\x00"+fullVer)
 	desc, err := h.gemSF.Do(r.Context(), sfKey, func(ctx context.Context) (oci.Descriptor, error) {
 		if existing, ok := findCachedGemLayer(ctx, u.Cache, repo, fullVer); ok {
 			return existing, nil
 		}
-		ckKey := gemChecksumKey(u.Name, gemName, fullVer)
+		ckKey := packages.ScopedCacheKey(ctx, gemChecksumKey(u.Name, gemName, fullVer))
 		wantSHA256, _ := h.checksums.Get(ckKey)
 		if wantSHA256 == "" {
 			if _, err := h.fetchUpstreamInfoBytes(ctx, u, gemName); err == nil {

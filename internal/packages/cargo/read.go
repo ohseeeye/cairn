@@ -44,7 +44,7 @@ func (h *handler) handleSparseIndex(w http.ResponseWriter, r *http.Request, idxR
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// 1. Local hosted index first.
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
@@ -105,7 +105,7 @@ func (h *handler) handleDownload(w http.ResponseWriter, r *http.Request, crateNa
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// 1. O(1) version-tag fast path for hosted crates (avoids loading _index JSON).
 	if !isCached {
