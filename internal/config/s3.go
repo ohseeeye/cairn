@@ -63,10 +63,12 @@ type S3StaticAuthConfig struct {
 }
 
 // S3GCSAuthConfig uses keyless GCP Workload Identity OAuth2 Bearer tokens from
-// the GCE metadata server against the GCS S3-compatible XML API.
+// the GCE metadata server against the GCS S3-compatible XML API, and supports
+// keyless GCS V4 signed URLs via IAM Credentials signBlob when redirect_ttl > 0.
 type S3GCSAuthConfig struct {
 	ServiceAccount   string `yaml:"service_account"`
 	MetadataEndpoint string `yaml:"metadata_endpoint"`
+	IAMEndpoint      string `yaml:"iam_endpoint"`
 }
 
 // S3NoAuthConfig disables request signing (intended for local development
@@ -190,6 +192,11 @@ func (s S3StorageConfig) validateAuth() error {
 				return fmt.Errorf("auth.gcs: invalid metadata_endpoint %q: %w", gcs.MetadataEndpoint, err)
 			}
 		}
+		if gcs.IAMEndpoint != "" {
+			if err := validateHTTPURL(gcs.IAMEndpoint); err != nil {
+				return fmt.Errorf("auth.gcs: invalid iam_endpoint %q: %w", gcs.IAMEndpoint, err)
+			}
+		}
 	case "none":
 		if s.Endpoint == "" {
 			return errors.New("endpoint is required when auth.none is configured")
@@ -308,13 +315,21 @@ func (s S3StorageConfig) Resolve(getenv func(string) string) (*ResolvedS3Config,
 			resolved.Endpoint = DefaultGCSEndpoint
 		}
 		var gceOpts *pailauth.GCEMetadataOptions
-		if s.Auth != nil && s.Auth.GCS != nil && (s.Auth.GCS.ServiceAccount != "" || s.Auth.GCS.MetadataEndpoint != "") {
-			gceOpts = &pailauth.GCEMetadataOptions{
-				ServiceAccount: s.Auth.GCS.ServiceAccount,
-				Endpoint:       s.Auth.GCS.MetadataEndpoint,
+		var gcsOpts *GCSAuthorizerOptions
+		if s.Auth != nil && s.Auth.GCS != nil {
+			if s.Auth.GCS.ServiceAccount != "" || s.Auth.GCS.MetadataEndpoint != "" {
+				gceOpts = &pailauth.GCEMetadataOptions{
+					ServiceAccount: s.Auth.GCS.ServiceAccount,
+					Endpoint:       s.Auth.GCS.MetadataEndpoint,
+				}
+			}
+			gcsOpts = &GCSAuthorizerOptions{
+				ServiceAccount:   s.Auth.GCS.ServiceAccount,
+				MetadataEndpoint: s.Auth.GCS.MetadataEndpoint,
+				IAMEndpoint:      s.Auth.GCS.IAMEndpoint,
 			}
 		}
-		resolved.Authorizer = pailauth.Bearer(pailauth.GCEMetadata(gceOpts))
+		resolved.Authorizer = NewGCSAuthorizer(pailauth.GCEMetadata(gceOpts), gcsOpts)
 
 	case "none":
 		resolved.Authorizer = pailauth.NoAuth()

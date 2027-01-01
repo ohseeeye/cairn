@@ -1,0 +1,67 @@
+# Example configuration for deploying Cairn on Google Cloud Run with
+# PostgreSQL (Cloud SQL / AlloyDB / Neon) for metadata and Google Cloud Storage
+# (or Cloudflare R2 later) for blobs via pail-go.
+version: 1
+
+storage:
+  postgres:
+    # Configure exactly one of dsn_env, dsn_file, or dsn.
+    # For Cloud Run + Cloud SQL Unix socket:
+    #   postgres://cairn:PASSWORD@/cairn?host=/cloudsql/PROJECT:REGION:INSTANCE
+    dsn_env: DATABASE_URL
+    # dsn_file: /run/secrets/postgres-dsn
+    # dsn: postgres://cairn:cairn@127.0.0.1:5432/cairn?sslmode=disable
+
+    max_conns: 16
+    min_conns: 2
+    max_conn_lifetime: 30m
+    max_conn_idle_time: 5m
+
+    # Automatically apply embedded schema migrations on startup (default: true).
+    # Protected by a PostgreSQL advisory lock so concurrent Cloud Run cold starts
+    # are safe. Set false to run `cairn migrate -config cairn.yaml` out-of-band.
+    auto_migrate: true
+
+    blobs:
+      bucket: my-cairn-blobs
+      prefix: cairn
+      part_size: 8MiB
+      concurrency: 4
+      # Presigned 307 GET redirects for /v2 blobs, /pkg downloads, and /git bundles.
+      redirect_ttl: 5m
+
+      # Option 1: Keyless GCP Workload Identity (Cloud Run service account).
+      # Uses GCE metadata OAuth2 Bearer tokens for GCS XML API requests and
+      # IAM Credentials signBlob for GCS V4 signed URLs (requires
+      # roles/iam.serviceAccountTokenCreator or iam.serviceAccounts.signBlob).
+      auth:
+        gcs:
+          service_account: default
+
+      # Option 2: GCS HMAC interoperability keys (fast local SigV4 presigning,
+      # zero IAM RPCs per GET redirect) — or Cloudflare R2 later by changing
+      # endpoint, bucket, and credentials:
+      # endpoint: https://storage.googleapis.com
+      # region: auto
+      # auth:
+      #   static:
+      #     access_key_id: GOOG1E...
+      #     secret_access_key_file: /run/secrets/gcs-hmac-secret
+
+  gc:
+    enabled: true
+    interval: 1h
+    grace_period: 1h
+
+server:
+  shutdown_timeout: 30s
+  http:
+    listen: 0.0.0.0:8080
+
+ui:
+  enabled: true
+  allow_manage: true
+  session_ttl: 24h
+  # Recommended for multi-replica Cloud Run deployments so browser login
+  # sessions stay valid across instances:
+  # session_secret_file: /run/secrets/ui-session-secret

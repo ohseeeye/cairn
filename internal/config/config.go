@@ -37,12 +37,14 @@ type Config struct {
 }
 
 // StorageConfig selects the registry storage backend. At most one of SQLite,
-// Memory, or S3 may be configured; omitting storage defaults to SQLite in ./data.
+// Memory, S3, or Postgres may be configured; omitting storage defaults to
+// SQLite in ./data.
 type StorageConfig struct {
-	SQLite *SQLiteStorageConfig `yaml:"sqlite"`
-	Memory *MemoryStorageConfig `yaml:"memory"`
-	S3     *S3StorageConfig     `yaml:"s3"`
-	GC     *GCConfig            `yaml:"gc"`
+	SQLite   *SQLiteStorageConfig   `yaml:"sqlite"`
+	Memory   *MemoryStorageConfig   `yaml:"memory"`
+	S3       *S3StorageConfig       `yaml:"s3"`
+	Postgres *PostgresStorageConfig `yaml:"postgres"`
+	GC       *GCConfig              `yaml:"gc"`
 }
 
 // GCConfig configures background garbage collection for backends that implement
@@ -202,6 +204,21 @@ func Load(filename string) (Config, error) {
 			st.SessionTokenFile = filepath.Join(baseDir, st.SessionTokenFile)
 		}
 	}
+	if cfg.Storage != nil && cfg.Storage.Postgres != nil {
+		pg := cfg.Storage.Postgres
+		if pg.DSNFile != "" && !filepath.IsAbs(pg.DSNFile) {
+			pg.DSNFile = filepath.Join(baseDir, pg.DSNFile)
+		}
+		if pg.Blobs != nil && pg.Blobs.Auth != nil && pg.Blobs.Auth.Static != nil {
+			st := pg.Blobs.Auth.Static
+			if st.SecretAccessKeyFile != "" && !filepath.IsAbs(st.SecretAccessKeyFile) {
+				st.SecretAccessKeyFile = filepath.Join(baseDir, st.SecretAccessKeyFile)
+			}
+			if st.SessionTokenFile != "" && !filepath.IsAbs(st.SessionTokenFile) {
+				st.SessionTokenFile = filepath.Join(baseDir, st.SessionTokenFile)
+			}
+		}
+	}
 	cfg.Packages.resolvePaths(baseDir)
 	cfg.Mirrors.resolvePaths(baseDir)
 	return cfg, nil
@@ -301,8 +318,11 @@ func (s StorageConfig) Validate() error {
 	if s.S3 != nil {
 		configured++
 	}
+	if s.Postgres != nil {
+		configured++
+	}
 	if configured > 1 {
-		return errors.New("configure at most one of sqlite, memory, or s3")
+		return errors.New("configure at most one of sqlite, memory, s3, or postgres")
 	}
 	if s.SQLite != nil && s.SQLite.Dir != "" && strings.TrimSpace(s.SQLite.Dir) == "" {
 		return errors.New("sqlite.dir must not be whitespace")
@@ -313,6 +333,11 @@ func (s StorageConfig) Validate() error {
 	if s.S3 != nil {
 		if err := s.S3.Validate(); err != nil {
 			return fmt.Errorf("s3: %w", err)
+		}
+	}
+	if s.Postgres != nil {
+		if err := s.Postgres.Validate(); err != nil {
+			return fmt.Errorf("postgres: %w", err)
 		}
 	}
 	if s.GC != nil {
