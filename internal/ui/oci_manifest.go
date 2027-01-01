@@ -268,8 +268,8 @@ func (h *handler) handleOCIManifest(w http.ResponseWriter, r *http.Request, p au
 		mediaType = desc.MediaType
 	}
 
-	isCached := h.opts.Labels != nil && h.opts.Labels.IsCached(repo)
-	isMirrored := h.isMirrored(repo)
+	isCached := h.opts.Labels != nil && h.opts.Labels.IsCachedContext(r.Context(), repo)
+	isMirrored := h.isMirrored(r.Context(), repo)
 	isInternalTag := tag == "_index" || tag == "_refs"
 	data := ociManifestPageData{
 		basePageData:  h.baseData(r, p, repo+":"+refLabel+" · OCI", "oci"),

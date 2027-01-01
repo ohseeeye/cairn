@@ -71,7 +71,7 @@ func (h *handler) routeFlatContainer(w http.ResponseWriter, r *http.Request, res
 }
 
 func (h *handler) handleFlatVersions(w http.ResponseWriter, r *http.Request, lowerID, repo string) {
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -100,7 +100,7 @@ func (h *handler) handleFlatVersions(w http.ResponseWriter, r *http.Request, low
 }
 
 func (h *handler) handleFlatArtifact(w http.ResponseWriter, r *http.Request, lowerID, repo, lowerVer string, isNuspec bool) {
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// 1. O(1) version-tag fast path for hosted artifacts (avoids loading _index JSON).
 	if !isCached {
@@ -230,7 +230,7 @@ func (h *handler) routeRegistration(w http.ResponseWriter, r *http.Request, rest
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	idx, _, err := h.loadIndex(r.Context(), h.deps.Registry, repo)
 	if err != nil {
@@ -412,7 +412,7 @@ func (h *handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 			if !principal.Can(sum.Name, auth.ActionPull) {
 				continue
 			}
-			if h.deps.Labels != nil && h.deps.Labels.IsCached(sum.Name) {
+			if h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), sum.Name) {
 				continue
 			}
 			if _, hasStable := sum.Annotations[annotationLatestStable]; hasStable || sum.Annotations[annotationLatestPrerelease] != "" {

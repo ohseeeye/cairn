@@ -34,7 +34,7 @@ func (h *handler) fetchUpstreamService(ctx context.Context, u *packages.Upstream
 	if ttl == 0 {
 		ttl = 5 * time.Minute
 	}
-	return h.serviceCache.GetOrFetch(ctx, u.Name, ttl, true, func(fetchCtx context.Context) (*upstreamService, error) {
+	return h.serviceCache.GetOrFetch(ctx, packages.ScopedCacheKey(ctx, u.Name), ttl, true, func(fetchCtx context.Context) (*upstreamService, error) {
 		raw, err := fetchUpstreamBytes(fetchCtx, u, u.URL, maxIndexBytes)
 		if err != nil {
 			return nil, err
@@ -72,7 +72,7 @@ func (h *handler) fetchUpstreamService(ctx context.Context, u *packages.Upstream
 }
 
 func (h *handler) handleUpstreamFlatVersions(w http.ResponseWriter, r *http.Request, u *packages.Upstream, lowerID string) {
-	key := u.Name + "\x00versions\x00" + lowerID
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00versions\x00"+lowerID)
 	versions, err := h.versionsCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]string, error) {
 		svc, err := h.fetchUpstreamService(ctx, u)
 		if err != nil {
@@ -115,7 +115,7 @@ func (h *handler) handleUpstreamFlatArtifact(w http.ResponseWriter, r *http.Requ
 	}
 
 	// 2. Cache miss: singleflight download .nupkg, extract .nuspec, persist both in u.Cache.
-	key := u.Name + "\x00pkg\x00" + lowerID + "\x00" + lowerVer
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00pkg\x00"+lowerID+"\x00"+lowerVer)
 	_, err := h.fillFlight.Do(r.Context(), key, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, h.fillPackageFromUpstream(ctx, u, lowerID, repo, lowerVer, tag)
 	})

@@ -128,7 +128,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			} else if ecoKey != "oci" && !isInternalAPTDistRepo(summary.Name, summary.ArtifactTypes) {
 				forgeURL = "/packages/" + ecoKey + "/" + summary.Name
 			}
-			isCached, upstream, isPublic, _ := h.extractLabelMeta(summary.Name)
+			isCached, upstream, isPublic, _ := h.extractLabelMeta(r.Context(), summary.Name)
 			allRows = append(allRows, ociRepoListRow{
 				Repo:         summary.Name,
 				DisplayName:  displayName,
@@ -139,7 +139,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				TagsURL:      "/_oci/" + summary.Name + "/tags/list",
 				ForgeURL:     forgeURL,
 				IsCached:     isCached,
-				IsMirrored:   h.isMirrored(summary.Name),
+				IsMirrored:   h.isMirrored(r.Context(), summary.Name),
 				Upstream:     upstream,
 				IsPublic:     isPublic,
 			})
@@ -164,7 +164,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 			} else if ecoKey != "oci" && !isInternalAPTDistRepo(repoName, nil) {
 				forgeURL = "/packages/" + ecoKey + "/" + repoName
 			}
-			isCached, upstream, isPublic, _ := h.extractLabelMeta(repoName)
+			isCached, upstream, isPublic, _ := h.extractLabelMeta(r.Context(), repoName)
 			allRows = append(allRows, ociRepoListRow{
 				Repo:        repoName,
 				DisplayName: displayName,
@@ -173,7 +173,7 @@ func (h *handler) handleOCIRepos(w http.ResponseWriter, r *http.Request, p auth.
 				TagsURL:     "/_oci/" + repoName + "/tags/list",
 				ForgeURL:    forgeURL,
 				IsCached:    isCached,
-				IsMirrored:  h.isMirrored(repoName),
+				IsMirrored:  h.isMirrored(r.Context(), repoName),
 				Upstream:    upstream,
 				IsPublic:    isPublic,
 			})
@@ -519,8 +519,8 @@ func (h *handler) handleOCITagsList(w http.ResponseWriter, r *http.Request, p au
 		nextPageURL = baseTagsURL + "?page=" + strconv.Itoa(page+1)
 	}
 
-	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
-	isMirrored := h.isMirrored(repo)
+	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(r.Context(), repo)
+	isMirrored := h.isMirrored(r.Context(), repo)
 	data := ociTagsPageData{
 		basePageData:  h.baseData(r, p, repo+" · OCI", "oci"),
 		Repo:          repo,

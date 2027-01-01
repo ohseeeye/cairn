@@ -161,9 +161,9 @@ func TestSchemaVersion1AndUnsupportedRejected(t *testing.T) {
 		_ = r.Close()
 		t.Fatal(err)
 	}
-	if version != 1 {
+	if version != 2 {
 		_ = r.Close()
-		t.Fatalf("user_version = %d; want 1", version)
+		t.Fatalf("user_version = %d; want 2", version)
 	}
 	if err := r.SetLabels(t.Context(), "acme/app", map[string]string{"visibility": "public"}); err != nil {
 		_ = r.Close()

@@ -22,7 +22,7 @@ func (h *handler) handleUpstreamMetadata(w http.ResponseWriter, r *http.Request,
 	if pp.checksumAlgo != "" {
 		xmlRel = strings.TrimSuffix(xmlRel, "."+pp.checksumAlgo)
 	}
-	key := u.Name + "\x00meta\x00" + xmlRel
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00meta\x00"+xmlRel)
 	raw, err := h.metaCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		targetURL := u.URL + "/" + xmlRel
 		return fetchUpstreamBytes(ctx, u, targetURL, maxMetadataBytes)
@@ -61,7 +61,7 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 
 	// 2. Sidecar checksum request for a file not yet cached: fetch checksum from upstream.
 	if pp.checksumAlgo != "" {
-		key := u.Name + "\x00cksum\x00" + pp.rawRel
+		key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00cksum\x00"+pp.rawRel)
 		raw, err := h.metaCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 			return fetchUpstreamBytes(ctx, u, u.URL+"/"+pp.rawRel, maxChecksumBytes)
 		})
@@ -74,7 +74,7 @@ func (h *handler) handleUpstreamFile(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	// 3. Singleflight-stream the artifact file from upstream into u.Cache.
-	sfKey := u.Name + "\x00file\x00" + repo + "\x00" + pp.version + "\x00" + pp.filename
+	sfKey := packages.ScopedCacheKey(r.Context(), u.Name+"\x00file\x00"+repo+"\x00"+pp.version+"\x00"+pp.filename)
 	desc, err := h.fileSF.Do(r.Context(), sfKey, func(ctx context.Context) (oci.Descriptor, error) {
 		if existing, ok := findCachedLayer(ctx, u.Cache, repo, pp.version, pp.filename); ok {
 			return existing, nil

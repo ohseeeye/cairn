@@ -96,15 +96,18 @@ CREATE TABLE repo_labels (
 CREATE INDEX repo_labels_kv ON repo_labels(label_key, label_value, repo);
 CREATE TABLE user_keys (
     id TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT '',
     username TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('ssh', 'gpg')),
     name TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     public_key TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    UNIQUE(kind, fingerprint)
+    UNIQUE(namespace, kind, fingerprint)
 );
-CREATE INDEX user_keys_username ON user_keys(username, created_at DESC);
+CREATE INDEX user_keys_ns_user ON user_keys(namespace, user_id, created_at DESC);
+CREATE INDEX user_keys_username ON user_keys(namespace, username, created_at DESC);
 CREATE TABLE pull_requests (
     repo TEXT NOT NULL,
     number INTEGER NOT NULL,
@@ -174,4 +177,4 @@ CREATE TABLE ci_jobs (
     PRIMARY KEY (repo, run_number, name),
     FOREIGN KEY (repo, run_number) REFERENCES ci_runs(repo, number) ON DELETE CASCADE
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

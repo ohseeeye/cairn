@@ -29,7 +29,7 @@ func fileCacheTag(filename string) string {
 }
 
 func (h *handler) fetchUpstreamSimpleProject(ctx context.Context, u *packages.Upstream, norm string) (*simpleProject, error) {
-	key := u.Name + "\x00simple\x00" + norm
+	key := packages.ScopedCacheKey(ctx, u.Name+"\x00simple\x00"+norm)
 	proj, err := h.indexCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) (*simpleProject, error) {
 		targetURL := fmt.Sprintf("%s/%s/", u.URL, url.PathEscape(norm))
 		return fetchAndParseUpstreamSimple(fetchCtx, u, targetURL, norm)
@@ -37,11 +37,11 @@ func (h *handler) fetchUpstreamSimpleProject(ctx context.Context, u *packages.Up
 	if err != nil {
 		return nil, err
 	}
-	h.recordUpstreamFileRefs(u.Name, norm, proj)
+	h.recordUpstreamFileRefs(ctx, u.Name, norm, proj)
 	return proj, nil
 }
 
-func (h *handler) recordUpstreamFileRefs(upstreamName, norm string, proj *simpleProject) {
+func (h *handler) recordUpstreamFileRefs(ctx context.Context, upstreamName, norm string, proj *simpleProject) {
 	if proj == nil || len(proj.Files) == 0 {
 		return
 	}
@@ -49,7 +49,7 @@ func (h *handler) recordUpstreamFileRefs(upstreamName, norm string, proj *simple
 		if f.Filename == "" || f.URL == "" {
 			continue
 		}
-		h.fileRefs.Set(fileCacheMapKey(upstreamName, norm, f.Filename), upstreamFileRef{
+		h.fileRefs.Set(packages.ScopedCacheKey(ctx, fileCacheMapKey(upstreamName, norm, f.Filename)), upstreamFileRef{
 			URL:    f.URL,
 			SHA256: strings.ToLower(f.Hashes["sha256"]),
 		}, time.Hour)
@@ -103,7 +103,7 @@ func (h *handler) handleUpstreamDownload(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 2. Cache miss: singleflight download and persist into u.Cache.
-	key := fileCacheMapKey(u.Name, norm, filename)
+	key := packages.ScopedCacheKey(r.Context(), fileCacheMapKey(u.Name, norm, filename))
 	_, err := h.fillFlight.Do(r.Context(), key, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, h.fillFileFromUpstream(ctx, u, norm, repo, filename, tag)
 	})
@@ -150,7 +150,7 @@ func (h *handler) fillFileFromUpstream(ctx context.Context, u *packages.Upstream
 		return nil
 	}
 
-	key := fileCacheMapKey(u.Name, norm, filename)
+	key := packages.ScopedCacheKey(ctx, fileCacheMapKey(u.Name, norm, filename))
 	ref, ok := h.fileRefs.Get(key)
 
 	if !ok || ref.URL == "" {

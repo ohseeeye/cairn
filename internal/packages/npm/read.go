@@ -126,7 +126,7 @@ func (h *handler) handleTarball(w http.ResponseWriter, r *http.Request, pkgName,
 		return
 	}
 
-	isCached := h.deps.Labels != nil && h.deps.Labels.IsCached(repo)
+	isCached := h.deps.Labels != nil && h.deps.Labels.IsCachedContext(r.Context(), repo)
 
 	// 1. O(1) version-tag fast path for hosted tarballs when version can be parsed from "<pkg>-<ver>.tgz".
 	if !isCached {

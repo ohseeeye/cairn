@@ -17,7 +17,7 @@ func (h *handler) handleUpstreamMetadata(w http.ResponseWriter, r *http.Request,
 	if isDev {
 		suffix = "~dev.json"
 	}
-	key := u.Name + "\x00p2\x00" + pkgName + suffix
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00p2\x00"+pkgName+suffix)
 	raw, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		targetURL := fmt.Sprintf("%s/p2/%s%s", u.URL, pkgName, suffix)
 		return fetchUpstreamBytes(ctx, u, targetURL, maxUpstreamJSON)
@@ -28,7 +28,7 @@ func (h *handler) handleUpstreamMetadata(w http.ResponseWriter, r *http.Request,
 	}
 
 	baseURL := packages.ExternalBaseURL(r, h.deps.ExternalURL)
-	rewritten, err := h.rewriteUpstreamMetadata(u.Name, pkgName, baseURL, raw)
+	rewritten, err := h.rewriteUpstreamMetadata(r.Context(), u.Name, pkgName, baseURL, raw)
 	if err != nil {
 		h.deps.Logger.WarnContext(r.Context(), "composer: rewrite upstream metadata", "upstream", u.Name, "package", pkgName, "error", err)
 		writeComposerError(w, http.StatusBadGateway, "bad gateway")
@@ -38,7 +38,7 @@ func (h *handler) handleUpstreamMetadata(w http.ResponseWriter, r *http.Request,
 	packages.WriteBytes(w, r, "application/json", "no-cache", rewritten)
 }
 
-func (h *handler) rewriteUpstreamMetadata(upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
+func (h *handler) rewriteUpstreamMetadata(ctx context.Context, upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func (h *handler) rewriteUpstreamMetadata(upstreamName, pkgName, baseURL string,
 			// Leave non-zip distributions (for example rare git-only or tar dists) untouched.
 			continue
 		}
-		captured[distMapKey(upstreamName, pkgName, ver)] = upstreamDist{
+		captured[packages.ScopedCacheKey(ctx, distMapKey(upstreamName, pkgName, ver))] = upstreamDist{
 			URL:    origURL,
 			SHA1:   shasum,
 			Format: "zip",
@@ -104,13 +104,13 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	// 2. Resolve upstream dist URL (hydrating from metadata if not yet seen in memory).
-	dKey := distMapKey(u.Name, pkgName, version)
+	dKey := packages.ScopedCacheKey(r.Context(), distMapKey(u.Name, pkgName, version))
 	distInfo, ok := h.distURLs.Get(dKey)
 	if !ok {
 		for _, suffix := range []string{".json", "~dev.json"} {
 			raw, err := fetchUpstreamBytes(r.Context(), u, fmt.Sprintf("%s/p2/%s%s", u.URL, pkgName, suffix), maxUpstreamJSON)
 			if err == nil {
-				_, _ = h.rewriteUpstreamMetadata(u.Name, pkgName, packages.ExternalBaseURL(r, h.deps.ExternalURL), raw)
+				_, _ = h.rewriteUpstreamMetadata(r.Context(), u.Name, pkgName, packages.ExternalBaseURL(r, h.deps.ExternalURL), raw)
 				distInfo, ok = h.distURLs.Get(dKey)
 				if ok {
 					break
@@ -124,7 +124,7 @@ func (h *handler) handleUpstreamDist(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	// 3. Singleflight-stream upstream zip into u.Cache.
-	sfKey := u.Name + "\x00dist\x00" + repo + "\x00" + version
+	sfKey := packages.ScopedCacheKey(r.Context(), u.Name+"\x00dist\x00"+repo+"\x00"+version)
 	_, err := h.distSF.Do(r.Context(), sfKey, func(ctx context.Context) (oci.Descriptor, error) {
 		tag := packages.EncodeCacheTag("v", version)
 		if desc, err := u.Cache.ResolveTag(ctx, repo, tag); err == nil {

@@ -352,9 +352,20 @@ func AuthorizeRepo(
 	return false
 }
 
+// ScopedCacheKey prefixes key with "<namespace>\x00" when ctx carries a tenant
+// namespace so in-memory package caches and singleflight groups never collide
+// across tenants. In single-tenant mode (empty namespace) key is returned verbatim.
+func ScopedCacheKey(ctx context.Context, key string) string {
+	if ns := storage.NamespaceFromContext(ctx); ns != "" {
+		return ns + "\x00" + key
+	}
+	return key
+}
+
 // ExternalBaseURL resolves the externally visible scheme://host for generating
 // self-referential package URLs behind a reverse proxy. X-Forwarded-Proto and
-// X-Forwarded-Host are only honored when r originates from a loopback peer.
+// X-Forwarded-Host are honored when r originates from a loopback peer or carries
+// a verified gateway/proxy context.
 func ExternalBaseURL(r *http.Request, configured string) string {
 	return ExternalBaseURLForProxy(r, configured, nil)
 }
@@ -369,7 +380,7 @@ func ExternalBaseURLForProxy(r *http.Request, configured string, trustProxy func
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	trusted := isLoopbackRemoteAddr(r.RemoteAddr) || (trustProxy != nil && trustProxy(r))
+	trusted := storage.IsTrustedProxyContext(r.Context()) || isLoopbackRemoteAddr(r.RemoteAddr) || (trustProxy != nil && trustProxy(r))
 	if trusted {
 		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
 			first, _, _ := strings.Cut(proto, ",")

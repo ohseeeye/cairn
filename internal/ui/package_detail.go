@@ -133,7 +133,7 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 	}
 	if err != nil {
 		if (errors.Is(err, oci.ErrNameUnknown) || errors.Is(err, oci.ErrManifestUnknown)) &&
-			eco != "git" && eco != "apt" && h.opts.Labels != nil && h.opts.Labels.IsCached(repo) {
+			eco != "git" && eco != "apt" && h.opts.Labels != nil && h.opts.Labels.IsCachedContext(r.Context(), repo) {
 			detail, err = h.loadCachedPackageDetail(r.Context(), eco, repo, baseURL)
 		}
 	}
@@ -169,8 +169,8 @@ func (h *handler) handlePackageDetail(w http.ResponseWriter, r *http.Request, p 
 		}
 	}
 
-	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repo)
-	isMirrored := h.isMirrored(repo)
+	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(r.Context(), repo)
+	isMirrored := h.isMirrored(r.Context(), repo)
 	hasMermaid := detail.HasMermaid
 	detail.basePageData = h.baseData(r, p, detail.DisplayName+" ("+detail.EcoLabel+")", "catalog")
 	detail.HasMermaid = hasMermaid

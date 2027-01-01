@@ -11,6 +11,13 @@ import (
 	"github.com/ohseeeye/oci/ociserver"
 )
 
+// NamespaceRegistry wraps reg so every OCI operation is transparently scoped
+// under "ns/<namespace>/" based on the tenant namespace attached to ctx.
+// When requireNamespace is true, calls without a namespace fail closed.
+func NamespaceRegistry(reg oci.Registry, requireNamespace bool) oci.Registry {
+	return storage.NewNamespaceRegistry(reg, requireNamespace)
+}
+
 // ScopeRegistry wraps reg so every operation enforces the repository
 // permissions of the [Principal] attached to ctx (falling back to configured
 // anonymous permissions when no principal is on ctx). Optional [oci.TagHistory]

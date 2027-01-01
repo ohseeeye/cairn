@@ -126,9 +126,11 @@ func New(dir string, opts *Options) (*Registry, error) {
 		case 0:
 			return sqlitex.ExecuteScript(conn, schema, nil)
 		case 1:
+			return migrateV1ToV2(conn)
+		case 2:
 			return nil
 		default:
-			return fmt.Errorf("unsupported metadata schema version %d (expected 1)", version)
+			return fmt.Errorf("unsupported metadata schema version %d (expected 2)", version)
 		}
 	})
 	if err != nil {

@@ -31,6 +31,7 @@ type PackagesConfig struct {
 type APTConfig struct {
 	Enabled        *bool  `yaml:"enabled"`
 	SigningKeyFile string `yaml:"signing_key_file"`
+	SharedKey      bool   `yaml:"shared_key"`
 	Origin         string `yaml:"origin"`
 	Label          string `yaml:"label"`
 }

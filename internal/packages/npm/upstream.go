@@ -16,7 +16,7 @@ import (
 )
 
 func (h *handler) handleUpstreamPackument(w http.ResponseWriter, r *http.Request, u *packages.Upstream, pkgName string) {
-	key := u.Name + "\x00pack\x00" + pkgName
+	key := packages.ScopedCacheKey(r.Context(), u.Name+"\x00pack\x00"+pkgName)
 	raw, err := h.indexCache.GetOrFetch(r.Context(), key, u.IndexTTL, u.FallbackOnError, func(ctx context.Context) ([]byte, error) {
 		targetURL := fmt.Sprintf("%s/%s", u.URL, escapeUpstreamPkg(pkgName))
 		return packages.FetchUpstreamBytes(ctx, u, targetURL, maxPackumentBytes, "application/json")
@@ -29,7 +29,7 @@ func (h *handler) handleUpstreamPackument(w http.ResponseWriter, r *http.Request
 	// Rewrite every version's dist.tarball URL to point back through Cairn so
 	// tarball downloads are cached and served locally.
 	baseURL := packages.ExternalBaseURL(r, h.deps.ExternalURL)
-	rewritten, err := h.rewritePackumentTarballs(u.Name, pkgName, baseURL, raw)
+	rewritten, err := h.rewritePackumentTarballs(r.Context(), u.Name, pkgName, baseURL, raw)
 	if err != nil {
 		h.deps.Logger.WarnContext(r.Context(), "npm: rewrite upstream packument", "upstream", u.Name, "package", pkgName, "error", err)
 		writeNPMError(w, http.StatusBadGateway, "bad gateway")
@@ -39,7 +39,7 @@ func (h *handler) handleUpstreamPackument(w http.ResponseWriter, r *http.Request
 	packages.WriteBytes(w, r, "application/json", "no-cache", rewritten)
 }
 
-func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
+func (h *handler) rewritePackumentTarballs(ctx context.Context, upstreamName, pkgName, baseURL string, raw []byte) ([]byte, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -74,7 +74,7 @@ func (h *handler) rewritePackumentTarballs(upstreamName, pkgName, baseURL string
 			continue
 		}
 		shasum, _ := dist["shasum"].(string)
-		captured[tarballCacheMapKey(upstreamName, pkgName, filename)] = upstreamTarballRef{
+		captured[packages.ScopedCacheKey(ctx, tarballCacheMapKey(upstreamName, pkgName, filename))] = upstreamTarballRef{
 			URL:  origURL,
 			SHA1: strings.TrimSpace(shasum),
 		}
@@ -108,7 +108,7 @@ func (h *handler) handleUpstreamTarball(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// 2. Cache miss: singleflight download and persist into u.Cache.
-	key := tarballCacheMapKey(u.Name, pkgName, filename)
+	key := packages.ScopedCacheKey(r.Context(), tarballCacheMapKey(u.Name, pkgName, filename))
 	_, err := h.fillFlight.Do(r.Context(), key, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, h.fillTarballFromUpstream(ctx, u, pkgName, repo, filename, tag)
 	})
@@ -151,15 +151,16 @@ func (h *handler) fillTarballFromUpstream(ctx context.Context, u *packages.Upstr
 		return nil
 	}
 
-	ref, _ := h.tarballURLs.Get(tarballCacheMapKey(u.Name, pkgName, filename))
+	refKey := packages.ScopedCacheKey(ctx, tarballCacheMapKey(u.Name, pkgName, filename))
+	ref, _ := h.tarballURLs.Get(refKey)
 	if ref.URL == "" {
 		// Best-effort hydrate URL and expected shasum from upstream packument when cache is cold.
-		key := u.Name + "\x00pack\x00" + pkgName
+		key := packages.ScopedCacheKey(ctx, u.Name+"\x00pack\x00"+pkgName)
 		if raw, err := h.indexCache.GetOrFetch(ctx, key, u.IndexTTL, u.FallbackOnError, func(fetchCtx context.Context) ([]byte, error) {
 			return packages.FetchUpstreamBytes(fetchCtx, u, fmt.Sprintf("%s/%s", u.URL, escapeUpstreamPkg(pkgName)), maxPackumentBytes, "application/json")
 		}); err == nil {
-			_, _ = h.rewritePackumentTarballs(u.Name, pkgName, u.URL, raw)
-			ref, _ = h.tarballURLs.Get(tarballCacheMapKey(u.Name, pkgName, filename))
+			_, _ = h.rewritePackumentTarballs(ctx, u.Name, pkgName, u.URL, raw)
+			ref, _ = h.tarballURLs.Get(refKey)
 		}
 	}
 	targetURL := ref.URL

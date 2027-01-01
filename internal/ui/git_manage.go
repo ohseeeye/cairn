@@ -109,7 +109,7 @@ func (h *handler) handleGitNewRepoSubmit(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if makePublic && h.opts.Labels != nil && p.FullAccess {
-		_ = h.opts.Labels.SetLabel(r.Context(), ociRepo, storage.LabelVisibility, "public")
+		_ = h.opts.Labels.SetLabelContext(r.Context(), ociRepo, storage.LabelVisibility, "public")
 	}
 	redirectWithFlash(w, r, "/git/"+displayName, "msg", "Created repository "+displayName)
 }
@@ -136,7 +136,7 @@ func (h *handler) renderGitSettings(
 		basePageData: h.baseData(r, p, "Settings · "+displayName, "catalog"),
 		Repo:         header,
 		Branches:     branches,
-		Settings:     h.buildRepoSettings(p, ociRepo, displayName, "Git repository", header.BasePath+"/-/settings", "/?type=git", true),
+		Settings:     h.buildRepoSettings(r.Context(), p, ociRepo, displayName, "Git repository", header.BasePath+"/-/settings", "/?type=git", true),
 	}
 	renderTemplate(w, r, gitSettingsTmpl, data)
 }
@@ -206,7 +206,7 @@ func (h *handler) handleGitManagePost(w http.ResponseWriter, r *http.Request, p 
 			return
 		}
 		if h.opts.Labels != nil {
-			_ = h.opts.Labels.DeleteRepoLabels(r.Context(), ociRepo)
+			_ = h.opts.Labels.DeleteRepoLabelsContext(r.Context(), ociRepo)
 		}
 		if h.opts.PullRequests != nil {
 			_ = h.opts.PullRequests.DeleteRepoPullRequests(r.Context(), ociRepo)

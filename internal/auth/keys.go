@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ohseeeye/cairn/internal/storage"
@@ -77,21 +78,27 @@ func ParseSinglePGPKey(raw string) (entity *openpgp.Entity, fingerprint, normali
 	return el[0], fp, trimmed + "\n", nil
 }
 
-// StorageKeyStore implements [KeyStore] on top of Cairn's persistent
-// [storage.UserKeyStore] (SQLite user_keys or internal OCI manifest on S3),
-// keeping user key management cleanly separated from static YAML config.
-type StorageKeyStore struct {
-	store       storage.UserKeyStore
-	resolveUser func(username string) (Principal, bool)
-	ttl         time.Duration
-
+type nsKeyCache struct {
 	mu        sync.RWMutex
-	sshOwner  map[string]string // SSH SHA256 fingerprint -> username
+	sshOwner  map[string]string // SSH SHA256 fingerprint -> display username
 	pgpKeys   []OwnedPGPKey
 	loadedAt  time.Time
 	lastErrAt time.Time
 	loaded    bool
 	refreshMu sync.Mutex
+}
+
+// StorageKeyStore implements [KeyStore] on top of Cairn's persistent
+// [storage.UserKeyStore] (SQLite user_keys or internal OCI manifest on S3),
+// keeping user key management cleanly separated from static YAML config and
+// isolated per tenant namespace.
+type StorageKeyStore struct {
+	store       storage.UserKeyStore
+	resolveUser func(username string) (Principal, bool)
+	ttl         time.Duration
+
+	cachesMu sync.RWMutex
+	caches   map[string]*nsKeyCache
 }
 
 const keyRefreshErrorBackoff = 5 * time.Second
@@ -111,10 +118,30 @@ func NewStorageKeyStore(store storage.UserKeyStore, resolveUser func(username st
 		store:       store,
 		resolveUser: resolveUser,
 		ttl:         ttl,
+		caches:      make(map[string]*nsKeyCache),
 	}
 }
 
+func (s *StorageKeyStore) cacheFor(ns string) *nsKeyCache {
+	s.cachesMu.RLock()
+	c := s.caches[ns]
+	s.cachesMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	s.cachesMu.Lock()
+	defer s.cachesMu.Unlock()
+	if c = s.caches[ns]; c != nil {
+		return c
+	}
+	c = &nsKeyCache{}
+	s.caches[ns] = c
+	return c
+}
+
 func (s *StorageKeyStore) refresh(ctx context.Context) error {
+	ns := storage.NamespaceFromContext(ctx)
+	c := s.cacheFor(ns)
 	keys, err := s.store.ListUserKeys(ctx, "")
 	if err != nil {
 		return err
@@ -122,64 +149,71 @@ func (s *StorageKeyStore) refresh(ctx context.Context) error {
 	sshOwner := make(map[string]string)
 	var pgpKeys []OwnedPGPKey
 	for _, k := range keys {
+		owner := k.Username
+		if owner == "" {
+			owner = k.UserID
+		}
 		switch k.Kind {
 		case storage.UserKeyKindSSH:
-			if k.Fingerprint != "" && k.Username != "" {
-				sshOwner[k.Fingerprint] = k.Username
+			if k.Fingerprint != "" && owner != "" {
+				sshOwner[k.Fingerprint] = owner
 			}
 		case storage.UserKeyKindGPG:
 			if ent, _, _, err := ParseSinglePGPKey(k.PublicKey); err == nil {
-				pgpKeys = append(pgpKeys, OwnedPGPKey{Owner: k.Username, Entity: ent})
+				pgpKeys = append(pgpKeys, OwnedPGPKey{Owner: owner, Entity: ent})
 			}
 		}
 	}
-	s.mu.Lock()
-	s.sshOwner = sshOwner
-	s.pgpKeys = pgpKeys
-	s.loadedAt = time.Now()
-	s.lastErrAt = time.Time{}
-	s.loaded = true
-	s.mu.Unlock()
+	c.mu.Lock()
+	c.sshOwner = sshOwner
+	c.pgpKeys = pgpKeys
+	c.loadedAt = time.Now()
+	c.lastErrAt = time.Time{}
+	c.loaded = true
+	c.mu.Unlock()
 	return nil
 }
 
-func (s *StorageKeyStore) ensureLoaded(ctx context.Context) {
+func (s *StorageKeyStore) ensureLoaded(ctx context.Context) *nsKeyCache {
+	ns := storage.NamespaceFromContext(ctx)
+	c := s.cacheFor(ns)
 	now := time.Now()
-	s.mu.RLock()
-	loaded := s.loaded
-	need := !loaded || (s.ttl > 0 && now.Sub(s.loadedAt) >= s.ttl)
-	inBackoff := !s.lastErrAt.IsZero() && now.Sub(s.lastErrAt) < keyRefreshErrorBackoff
-	s.mu.RUnlock()
+	c.mu.RLock()
+	loaded := c.loaded
+	need := !loaded || (s.ttl > 0 && now.Sub(c.loadedAt) >= s.ttl)
+	inBackoff := !c.lastErrAt.IsZero() && now.Sub(c.lastErrAt) < keyRefreshErrorBackoff
+	c.mu.RUnlock()
 	if !need || inBackoff {
-		return
+		return c
 	}
 
 	if loaded {
-		if !s.refreshMu.TryLock() {
-			return
+		if !c.refreshMu.TryLock() {
+			return c
 		}
 	} else {
-		s.refreshMu.Lock()
+		c.refreshMu.Lock()
 	}
-	defer s.refreshMu.Unlock()
+	defer c.refreshMu.Unlock()
 
 	now = time.Now()
-	s.mu.RLock()
-	need = !s.loaded || (s.ttl > 0 && now.Sub(s.loadedAt) >= s.ttl)
-	inBackoff = !s.lastErrAt.IsZero() && now.Sub(s.lastErrAt) < keyRefreshErrorBackoff
-	s.mu.RUnlock()
+	c.mu.RLock()
+	need = !c.loaded || (s.ttl > 0 && now.Sub(c.loadedAt) >= s.ttl)
+	inBackoff = !c.lastErrAt.IsZero() && now.Sub(c.lastErrAt) < keyRefreshErrorBackoff
+	c.mu.RUnlock()
 	if !need || inBackoff {
-		return
+		return c
 	}
 
 	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	err := s.refresh(refreshCtx)
 	cancel()
 	if err != nil {
-		s.mu.Lock()
-		s.lastErrAt = time.Now()
-		s.mu.Unlock()
+		c.mu.Lock()
+		c.lastErrAt = time.Now()
+		c.mu.Unlock()
 	}
+	return c
 }
 
 // AuthenticateSSHKey resolves pub via persistent storage and maps its owning
@@ -196,38 +230,42 @@ func (s *StorageKeyStore) AuthenticateSSHKey(ctx context.Context, pub ssh.Public
 }
 
 // LookupSSHSigner returns the username owning pub, if registered in storage
-// and still belonging to an active user in auth configuration.
+// within ctx's namespace (and still active in single-tenant auth config).
 func (s *StorageKeyStore) LookupSSHSigner(ctx context.Context, pub ssh.PublicKey) (string, bool) {
 	if s == nil || pub == nil {
 		return "", false
 	}
-	s.ensureLoaded(ctx)
+	c := s.ensureLoaded(ctx)
 	fp := ssh.FingerprintSHA256(pub)
-	s.mu.RLock()
-	owner, ok := s.sshOwner[fp]
-	s.mu.RUnlock()
+	c.mu.RLock()
+	owner, ok := c.sshOwner[fp]
+	c.mu.RUnlock()
 	if !ok {
 		return "", false
 	}
-	if _, active := s.resolveUser(owner); !active {
-		return "", false
+	if storage.NamespaceFromContext(ctx) == "" {
+		if _, active := s.resolveUser(owner); !active {
+			return "", false
+		}
 	}
 	return owner, true
 }
 
-// PGPKeyRing returns all stored trusted OpenPGP public keys whose owners are
-// still active users in auth configuration.
+// PGPKeyRing returns all stored trusted OpenPGP public keys in ctx's namespace.
 func (s *StorageKeyStore) PGPKeyRing(ctx context.Context) []OwnedPGPKey {
 	if s == nil {
 		return nil
 	}
-	s.ensureLoaded(ctx)
-	s.mu.RLock()
-	raw := make([]OwnedPGPKey, len(s.pgpKeys))
-	copy(raw, s.pgpKeys)
-	s.mu.RUnlock()
+	c := s.ensureLoaded(ctx)
+	c.mu.RLock()
+	raw := make([]OwnedPGPKey, len(c.pgpKeys))
+	copy(raw, c.pgpKeys)
+	c.mu.RUnlock()
 	if len(raw) == 0 {
 		return nil
+	}
+	if storage.NamespaceFromContext(ctx) != "" {
+		return raw
 	}
 	out := make([]OwnedPGPKey, 0, len(raw))
 	for _, k := range raw {
@@ -247,14 +285,38 @@ func (s *StorageKeyStore) ResolveSignerPrincipal(username string) (Principal, bo
 	return s.resolveUser(username)
 }
 
-// ListKeys returns keys owned by username (or all keys when username is "").
-func (s *StorageKeyStore) ListKeys(ctx context.Context, username string) ([]storage.UserKey, error) {
-	return s.store.ListUserKeys(ctx, username)
+// ListKeys returns keys owned by owner within ctx's namespace (or all keys in
+// that namespace when owner is "").
+func (s *StorageKeyStore) ListKeys(ctx context.Context, owner string) ([]storage.UserKey, error) {
+	return s.store.ListUserKeys(ctx, owner)
 }
 
-// AddSSHKey validates rawPubKey, persists it under username, and updates the cache.
-func (s *StorageKeyStore) AddSSHKey(ctx context.Context, username, name, rawPubKey string) (storage.UserKey, error) {
-	if err := ValidateUsername(username); err != nil {
+func validateKeyOwner(owner string) error {
+	if owner == "" {
+		return errors.New("key owner must not be empty")
+	}
+	for _, r := range owner {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("invalid key owner %q", owner)
+		}
+	}
+	return nil
+}
+
+func keyDisplayUsername(ctx context.Context, owner string) string {
+	if p, ok := PrincipalFromContext(ctx); ok && p.Username != "" {
+		return p.Username
+	}
+	return owner
+}
+
+// AddSSHKey validates rawPubKey, persists it under (namespace, owner), and updates the cache.
+func (s *StorageKeyStore) AddSSHKey(ctx context.Context, owner, name, rawPubKey string) (storage.UserKey, error) {
+	if storage.NamespaceFromContext(ctx) == "" {
+		if err := ValidateUsername(owner); err != nil {
+			return storage.UserKey{}, err
+		}
+	} else if err := validateKeyOwner(owner); err != nil {
 		return storage.UserKey{}, err
 	}
 	_, fp, comment, norm, err := ParseSingleSSHKey(rawPubKey)
@@ -277,7 +339,9 @@ func (s *StorageKeyStore) AddSSHKey(ctx context.Context, username, name, rawPubK
 	}
 	added, err := s.store.AddUserKey(ctx, storage.UserKey{
 		ID:          id,
-		Username:    username,
+		Namespace:   storage.NamespaceFromContext(ctx),
+		UserID:      owner,
+		Username:    keyDisplayUsername(ctx, owner),
 		Kind:        storage.UserKeyKindSSH,
 		Name:        name,
 		Fingerprint: fp,
@@ -292,9 +356,13 @@ func (s *StorageKeyStore) AddSSHKey(ctx context.Context, username, name, rawPubK
 }
 
 // AddGPGKey validates an ASCII-armored OpenPGP public key, persists it under
-// username, and updates the cache.
-func (s *StorageKeyStore) AddGPGKey(ctx context.Context, username, name, rawArmored string) (storage.UserKey, error) {
-	if err := ValidateUsername(username); err != nil {
+// (namespace, owner), and updates the cache.
+func (s *StorageKeyStore) AddGPGKey(ctx context.Context, owner, name, rawArmored string) (storage.UserKey, error) {
+	if storage.NamespaceFromContext(ctx) == "" {
+		if err := ValidateUsername(owner); err != nil {
+			return storage.UserKey{}, err
+		}
+	} else if err := validateKeyOwner(owner); err != nil {
 		return storage.UserKey{}, err
 	}
 	ent, fp, norm, err := ParseSinglePGPKey(rawArmored)
@@ -320,7 +388,9 @@ func (s *StorageKeyStore) AddGPGKey(ctx context.Context, username, name, rawArmo
 	}
 	added, err := s.store.AddUserKey(ctx, storage.UserKey{
 		ID:          id,
-		Username:    username,
+		Namespace:   storage.NamespaceFromContext(ctx),
+		UserID:      owner,
+		Username:    keyDisplayUsername(ctx, owner),
 		Kind:        storage.UserKeyKindGPG,
 		Name:        name,
 		Fingerprint: fp,
@@ -334,10 +404,10 @@ func (s *StorageKeyStore) AddGPGKey(ctx context.Context, username, name, rawArmo
 	return added, nil
 }
 
-// DeleteKey removes key id owned by username (or any owner if username is "")
-// and refreshes the in-memory cache.
-func (s *StorageKeyStore) DeleteKey(ctx context.Context, username, id string) error {
-	if err := s.store.DeleteUserKey(ctx, username, id); err != nil {
+// DeleteKey removes key id owned by owner within ctx's namespace (or any owner
+// within that namespace if owner is "") and refreshes the in-memory cache.
+func (s *StorageKeyStore) DeleteKey(ctx context.Context, owner, id string) error {
+	if err := s.store.DeleteUserKey(ctx, owner, id); err != nil {
 		return err
 	}
 	_ = s.refresh(ctx)

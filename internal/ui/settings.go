@@ -70,12 +70,13 @@ type ociSettingsPageData struct {
 }
 
 func (h *handler) buildRepoSettings(
+	ctx context.Context,
 	p auth.Principal,
 	ociRepo, displayName, artifactKind, settingsURL, deleteNextURL string,
 	isGit bool,
 ) repoSettingsData {
-	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(ociRepo)
-	isMirrored := h.isMirrored(ociRepo)
+	isCached, upstream, isPublic, userLabels := h.extractLabelMeta(ctx, ociRepo)
+	isMirrored := h.isMirrored(ctx, ociRepo)
 	canEditLabels := h.opts.AllowManage && h.opts.Labels != nil && p.FullAccess
 	canDelete := h.opts.AllowManage && !isMirrored && p.Can(ociRepo, auth.ActionDelete)
 	return repoSettingsData{
@@ -175,7 +176,7 @@ func (h *handler) handlePackageSettings(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	settings := h.buildRepoSettings(p, repo, displayName, artifactKind, settingsURL, deleteNext, false)
+	settings := h.buildRepoSettings(r.Context(), p, repo, displayName, artifactKind, settingsURL, deleteNext, false)
 	data := pkgSettingsPageData{
 		basePageData: h.baseData(r, p, "Settings · "+displayName, "catalog"),
 		Ecosystem:    eco,
@@ -238,7 +239,7 @@ func (h *handler) handleOCISettings(w http.ResponseWriter, r *http.Request, p au
 		artifactKind = ecoLabel + " package"
 	}
 
-	settings := h.buildRepoSettings(p, repo, repo, artifactKind, settingsURL, "/_oci", ecoKey == "git")
+	settings := h.buildRepoSettings(r.Context(), p, repo, repo, artifactKind, settingsURL, "/_oci", ecoKey == "git")
 	data := ociSettingsPageData{
 		basePageData: h.baseData(r, p, "Settings · "+repo+" · OCI", "oci"),
 		Repo:         repo,

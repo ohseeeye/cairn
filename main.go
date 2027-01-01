@@ -40,6 +40,7 @@ import (
 	"github.com/ohseeeye/cairn/internal/ui"
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociserver"
 	pail "github.com/ohseeeye/pail-go"
 	"golang.org/x/crypto/ssh"
 )
@@ -336,7 +337,8 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	st, err := openRegistry(rt, cfg)
+	requireNS := basicAuth != nil && basicAuth.RequiresNamespace()
+	st, err := openRegistryWithNamespace(rt, cfg, requireNS)
 	if err != nil {
 		return err
 	}
@@ -354,7 +356,7 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	userKeyStore := auth.NewStorageKeyStore(st.userKeys, resolveSSHUser, keyCacheTTL)
 
-	pkgRouter, err := buildPackageRouter(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
+	pkgRouter, err := buildPackageRouterWithRaw(cfg, rt, st.hosted, st.localRaw, st.catalog, st.manifests, st.labels, st.newCache, basicAuth)
 	if err != nil {
 		return errors.Join(err, st.closeBackends())
 	}
@@ -467,7 +469,7 @@ func runServe(args []string, stderr io.Writer) error {
 		OnDeleteRepository: func(delCtx context.Context, repo string) {
 			cleanupCtx := context.WithoutCancel(delCtx)
 			if st.labels != nil {
-				_ = st.labels.DeleteRepoLabels(cleanupCtx, repo)
+				_ = st.labels.DeleteRepoLabelsContext(cleanupCtx, repo)
 			}
 			if st.pullRequests != nil {
 				_ = st.pullRequests.DeleteRepoPullRequests(cleanupCtx, repo)
@@ -583,6 +585,22 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	if basicAuth != nil {
 		srvOpts.Authorizer = basicAuth
+		if basicAuth.HasGateway() {
+			srvOpts.RequestMiddleware = func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					req, ok := basicAuth.PrepareGatewayRequest(r)
+					if !ok {
+						if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
+							ociserver.UnauthorizedError(basicAuth.Challenge()).ServeHTTP(w, r)
+							return
+						}
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+						return
+					}
+					next.ServeHTTP(w, req)
+				})
+			}
+		}
 	}
 	if rt.UIEnabled {
 		uiHandler, err := buildUIHandler(cfg, rt, st.hosted, st.catalog, st.manifests, st.labels, basicAuth, userKeyStore, st.pullRequests, st.ciRuns, ciMgr, gcRunner, mirrorRunner)
@@ -624,6 +642,20 @@ func buildPackageRouter(
 	cfg config.Config,
 	rt runtimeSettings,
 	registry oci.Registry,
+	catalog storage.CatalogSearch,
+	manifests storage.ManifestSearch,
+	labels *storage.CachedLabelStore,
+	newCache config.CacheFactory,
+	basicAuth *auth.BasicAuthenticator,
+) (*packages.Router, error) {
+	return buildPackageRouterWithRaw(cfg, rt, registry, registry, catalog, manifests, labels, newCache, basicAuth)
+}
+
+func buildPackageRouterWithRaw(
+	cfg config.Config,
+	rt runtimeSettings,
+	registry oci.Registry,
+	rawRegistry oci.Registry,
 	catalog storage.CatalogSearch,
 	manifests storage.ManifestSearch,
 	labels *storage.CachedLabelStore,
@@ -694,10 +726,14 @@ func buildPackageRouter(
 		if err != nil {
 			return nil, fmt.Errorf("packages.apt: %w", err)
 		}
-		aptOpts := &apt.Options{Signer: aptSigner}
+		aptOpts := &apt.Options{
+			Signer:           aptSigner,
+			NamespaceSigners: apt.NewNamespaceSignerStore(rawRegistry),
+		}
 		if aptCfg != nil {
 			aptOpts.Origin = aptCfg.Origin
 			aptOpts.Label = aptCfg.Label
+			aptOpts.SharedKey = aptCfg.SharedKey
 		}
 		modules = append(modules, apt.NewWithOptions(aptOpts))
 	}
@@ -757,6 +793,10 @@ type openedStorage struct {
 }
 
 func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) {
+	return openRegistryWithNamespace(rt, cfg, false)
+}
+
+func openRegistryWithNamespace(rt runtimeSettings, cfg config.Config, requireNamespace bool) (openedStorage, error) {
 	switch rt.Storage {
 	case "memory":
 		raw := ocimem.NewWithConfig(&ocimem.Config{AllowSparseManifests: true})
@@ -764,10 +804,10 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		if err != nil {
 			return openedStorage{}, err
 		}
-		hosted := storage.NewHostedRegistry(raw, labels)
+		hosted := storage.NewNamespaceRegistry(storage.NewHostedRegistry(raw, labels), requireNamespace)
 		newCache := func(namespace string) (oci.Registry, error) {
 			name, id := storage.ParseUpstreamCacheNamespace(namespace)
-			return storage.NewCacheRegistry(raw, labels, name, id), nil
+			return storage.NewNamespaceRegistry(storage.NewCacheRegistry(raw, labels, name, id), requireNamespace), nil
 		}
 		registry, err := cfg.Wrap(hosted, newCache)
 		if err != nil {
@@ -779,8 +819,8 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      raw,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(raw),
-			pullRequests:  storage.NewOCIPullRequestStore(raw),
-			ciRuns:        storage.NewOCICIStore(raw),
+			pullRequests:  storage.NewNamespacePullRequestStore(storage.NewOCIPullRequestStore(raw), requireNamespace),
+			ciRuns:        storage.NewNamespaceCIStore(storage.NewOCICIStore(raw), requireNamespace),
 			newCache:      newCache,
 			closeBackends: func() error { return nil },
 		}, nil
@@ -799,10 +839,10 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			return openedStorage{}, fmt.Errorf("storage.s3: %w", err)
 		}
 		labels := storage.NewLazyCachedLabelStore(storage.NewOCILabelStore(rawHosted), 5*time.Second)
-		hosted := storage.NewHostedRegistry(rawHosted, labels)
+		hosted := storage.NewNamespaceRegistry(storage.NewHostedRegistry(rawHosted, labels), requireNamespace)
 		newCache := func(namespace string) (oci.Registry, error) {
 			name, id := storage.ParseUpstreamCacheNamespace(namespace)
-			return storage.NewCacheRegistry(rawSparse, labels, name, id), nil
+			return storage.NewNamespaceRegistry(storage.NewCacheRegistry(rawSparse, labels, name, id), requireNamespace), nil
 		}
 		registry, err := cfg.Wrap(hosted, newCache)
 		if err != nil {
@@ -827,8 +867,8 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 			localRaw:      rawHosted,
 			labels:        labels,
 			userKeys:      storage.NewOCIUserKeyStore(rawHosted),
-			pullRequests:  storage.NewOCIPullRequestStore(rawHosted),
-			ciRuns:        storage.NewOCICIStore(rawHosted),
+			pullRequests:  storage.NewNamespacePullRequestStore(storage.NewOCIPullRequestStore(rawHosted), requireNamespace),
+			ciRuns:        storage.NewNamespaceCIStore(storage.NewOCICIStore(rawHosted), requireNamespace),
 			newCache:      newCache,
 			readyCheck:    s3ReadyCheck,
 			closeBackends: func() error { return nil },
@@ -847,11 +887,11 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 	if err != nil {
 		return openedStorage{}, errors.Join(err, backend.Close())
 	}
-	hosted := storage.NewHostedRegistry(backend, labels)
+	hosted := storage.NewNamespaceRegistry(storage.NewHostedRegistry(backend, labels), requireNamespace)
 	sparse := backend.SparseView()
 	newCache := func(namespace string) (oci.Registry, error) {
 		name, id := storage.ParseUpstreamCacheNamespace(namespace)
-		return storage.NewCacheRegistry(sparse, labels, name, id), nil
+		return storage.NewNamespaceRegistry(storage.NewCacheRegistry(sparse, labels, name, id), requireNamespace), nil
 	}
 	registry, err := cfg.Wrap(hosted, newCache)
 	if err != nil {
@@ -861,12 +901,12 @@ func openRegistry(rt runtimeSettings, cfg config.Config) (openedStorage, error) 
 		registry:      registry,
 		hosted:        hosted,
 		localRaw:      backend,
-		catalog:       backend,
-		manifests:     backend,
+		catalog:       storage.NewNamespaceCatalogSearch(backend, requireNamespace),
+		manifests:     storage.NewNamespaceManifestSearch(backend, requireNamespace),
 		labels:        labels,
 		userKeys:      backend,
-		pullRequests:  backend,
-		ciRuns:        backend,
+		pullRequests:  storage.NewNamespacePullRequestStore(backend, requireNamespace),
+		ciRuns:        storage.NewNamespaceCIStore(backend, requireNamespace),
 		gc:            backend,
 		newCache:      newCache,
 		readyCheck:    backend.Ping,

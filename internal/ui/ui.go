@@ -199,7 +199,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r = r.WithContext(auth.WithPrincipal(r.Context(), principal))
+	ctx := auth.WithPrincipal(r.Context(), principal)
+	if principal.Namespace != "" {
+		ctx = storage.WithNamespace(ctx, principal.Namespace)
+	}
+	r = r.WithContext(ctx)
 
 	switch {
 	case r.URL.Path == "/":

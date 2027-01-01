@@ -244,11 +244,11 @@ type filterTab struct {
 	URL    string
 }
 
-func (h *handler) extractLabelMeta(repo string) (isCached bool, upstream string, isPublic bool, userLabels []labelPill) {
+func (h *handler) extractLabelMeta(ctx context.Context, repo string) (isCached bool, upstream string, isPublic bool, userLabels []labelPill) {
 	if h.opts.Labels == nil {
 		return false, "", false, nil
 	}
-	lbls := h.opts.Labels.LookupLabels(repo)
+	lbls := h.opts.Labels.LookupLabelsContext(ctx, repo)
 	if len(lbls) == 0 {
 		return false, "", false, nil
 	}
@@ -274,8 +274,8 @@ func (h *handler) extractLabelMeta(repo string) (isCached bool, upstream string,
 	return isCached, upstream, isPublic, userLabels
 }
 
-func (h *handler) isMirrored(repo string) bool {
-	return h.opts.Labels != nil && h.opts.Labels.IsMirrored(repo)
+func (h *handler) isMirrored(ctx context.Context, repo string) bool {
+	return h.opts.Labels != nil && h.opts.Labels.IsMirroredContext(ctx, repo)
 }
 
 func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -301,7 +301,7 @@ func (h *handler) handleCatalog(w http.ResponseWriter, r *http.Request, p auth.P
 	if hasLabelFilter && labelKey != "" && labelVal != "" {
 		matched := make([]catalogItem, 0, len(items))
 		for _, it := range items {
-			lbls := h.opts.Labels.LookupLabels(it.Repo)
+			lbls := h.opts.Labels.LookupLabelsContext(r.Context(), it.Repo)
 			if lbls[labelKey] == labelVal {
 				matched = append(matched, it)
 			}
@@ -556,7 +556,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + summary.Name
 			}
-			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(summary.Name)
+			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(ctx, summary.Name)
 			tagCount := summary.TagCount
 			if !isCached && ecoKey != "oci" && ecoKey != "go" && tagCount > 0 {
 				// Exclude internal _index / _refs tag from displayed version count.
@@ -575,7 +575,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				DetailURL:     detailURL,
 				OCIURL:        "/_oci/" + summary.Name + "/tags/list",
 				IsCached:      isCached,
-				IsMirrored:    h.isMirrored(summary.Name),
+				IsMirrored:    h.isMirrored(ctx, summary.Name),
 				Upstream:      upstream,
 				IsPublic:      isPublic,
 				UserLabels:    userLabels,
@@ -600,7 +600,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 			} else if ecoKey != "oci" {
 				detailURL = "/packages/" + ecoKey + "/" + repoName
 			}
-			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(repoName)
+			isCached, upstream, isPublic, userLabels := h.extractLabelMeta(ctx, repoName)
 			items = append(items, catalogItem{
 				Repo:        repoName,
 				DisplayName: displayName,
@@ -609,7 +609,7 @@ func (h *handler) loadCatalogItems(ctx context.Context, p auth.Principal, q stri
 				DetailURL:   detailURL,
 				OCIURL:      "/_oci/" + repoName + "/tags/list",
 				IsCached:    isCached,
-				IsMirrored:  h.isMirrored(repoName),
+				IsMirrored:  h.isMirrored(ctx, repoName),
 				Upstream:    upstream,
 				IsPublic:    isPublic,
 				UserLabels:  userLabels,
